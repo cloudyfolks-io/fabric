@@ -9,8 +9,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -148,4 +150,53 @@ func TestHealthCheckVIPReleasedAfterLastUserDisablesChecks(t *testing.T) {
 	require.NoError(t, controller.gcProbeVIP(subnet))
 	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
 	require.True(t, k8serrors.IsNotFound(err), "disabled Services still hold the VIP")
+}
+
+func TestHealthCheckVIPReclaimsUnallocatedReservation(t *testing.T) {
+	const subnet = "tenant-subnet"
+	ctx := context.Background()
+	fixture, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	controller := fixture.fakeController
+	vips := controller.config.FabricClient.FabricV1().Vips()
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app", UID: "gone"}}
+	_, err = controller.getHealthCheckVip(subnet, "192.0.2.10", service)
+	require.ErrorContains(t, err, "is not ready")
+	vip, err := vips.Get(ctx, subnet, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Contains(t, vip.Finalizers, util.FabricControllerFinalizer)
+
+	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
+	require.NoError(t, controller.gcProbeVIP(subnet))
+	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
+	require.True(t, k8serrors.IsNotFound(err), "unallocated VIP remained after its Service disappeared")
+}
+
+func TestHealthCheckVIPSkipsAllocationAfterDeletionStarts(t *testing.T) {
+	const subnet = "gone-subnet"
+	ctx := context.Background()
+	fixture, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	controller := fixture.fakeController
+	vips := controller.config.FabricClient.FabricV1().Vips()
+	cached := &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        subnet,
+			UID:         "vip-uid",
+			Annotations: map[string]string{probeVIPUsersAnnotation: `{"default/app":"service-uid"}`},
+			Finalizers:  []string{util.FabricControllerFinalizer},
+		},
+		Spec: fabricv1.VipSpec{Subnet: subnet},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(cached))
+	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
+	terminating := cached.DeepCopy()
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	_, err = vips.Create(ctx, terminating, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Any attempt to allocate would fail because the subnet no longer exists.
+	require.NoError(t, controller.handleAddVirtualIP(subnet))
 }

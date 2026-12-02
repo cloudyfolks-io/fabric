@@ -79,6 +79,19 @@ func (c *Controller) handleAddVirtualIP(key string) error {
 		klog.Error(err)
 		return err
 	}
+	if isManagedProbeVIP(cachedVip) && cachedVip.Status.Mac == "" {
+		// Collection can start before allocation. Do not rely on the informer snapshot.
+		c.subnetKeyMutex.LockKey(key)
+		defer func() { _ = c.subnetKeyMutex.UnlockKey(key) }()
+		cachedVip, err = c.liveProbeVIP(cachedVip)
+		if err != nil || cachedVip == nil || !cachedVip.DeletionTimestamp.IsZero() {
+			return err
+		}
+		cachedVip, err = c.ensureProbeVIPFinalizer(cachedVip)
+		if err != nil {
+			return err
+		}
+	}
 	if cachedVip.Status.Mac != "" {
 		if cachedVip.Spec.Type == util.SwitchLBRuleVip {
 			_, err := c.reconcileSwitchLBVipPort(cachedVip)
@@ -174,6 +187,14 @@ func (c *Controller) handleUpdateVirtualIP(key string) error {
 	vip := cachedVip.DeepCopy()
 
 	if !vip.DeletionTimestamp.IsZero() {
+		if isManagedProbeVIP(vip) {
+			c.subnetKeyMutex.LockKey(key)
+			defer func() { _ = c.subnetKeyMutex.UnlockKey(key) }()
+			vip, err = c.liveProbeVIP(vip)
+			if err != nil || vip == nil || vip.DeletionTimestamp.IsZero() {
+				return err
+			}
+		}
 		klog.Infof("handle deleting vip %s", vip.Name)
 
 		if vip.Spec.Type != "" {

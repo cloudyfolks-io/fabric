@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
@@ -20,6 +21,33 @@ import (
 
 // Only VIPs created with this annotation are eligible for probe cleanup.
 const probeVIPUsersAnnotation = "fabric.cloudyfolks.io/probe-vip-users"
+
+func isManagedProbeVIP(vip *fabricv1.Vip) bool {
+	_, managed := vip.Annotations[probeVIPUsersAnnotation]
+	return managed && vip.Name == vip.Spec.Subnet && vip.Spec.Namespace == "" && vip.Spec.Type == "" &&
+		len(vip.Spec.Selector) == 0 && len(vip.Spec.AttachSubnets) == 0
+}
+
+func (c *Controller) liveProbeVIP(cached *fabricv1.Vip) (*fabricv1.Vip, error) {
+	vip, err := c.config.FabricClient.FabricV1().Vips().Get(context.Background(), cached.Name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if vip.UID != cached.UID || !isManagedProbeVIP(vip) {
+		return nil, nil
+	}
+	return vip, nil
+}
+
+func (c *Controller) ensureProbeVIPFinalizer(vip *fabricv1.Vip) (*fabricv1.Vip, error) {
+	if !controllerutil.AddFinalizer(vip, util.FabricControllerFinalizer) {
+		return vip, nil
+	}
+	return c.config.FabricClient.FabricV1().Vips().Update(context.Background(), vip, metav1.UpdateOptions{})
+}
 
 // The caller holds the subnet lock through OVN programming, so cleanup cannot
 // run between registering a Service and programming its health check.
@@ -40,6 +68,7 @@ func (c *Controller) getHealthCheckVip(subnet, frontendIP string, service *corev
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        subnet,
 				Annotations: map[string]string{probeVIPUsersAnnotation: string(users)},
+				Finalizers:  []string{util.FabricControllerFinalizer},
 			},
 			Spec: fabricv1.VipSpec{Subnet: subnet},
 		}, metav1.CreateOptions{})
@@ -52,9 +81,9 @@ func (c *Controller) getHealthCheckVip(subnet, frontendIP string, service *corev
 		if !vip.DeletionTimestamp.IsZero() || vip.Spec.Subnet != subnet {
 			return "", fmt.Errorf("health-check VIP %s is terminating or belongs to a different subnet", subnet)
 		}
-		if encoded, managed := vip.Annotations[probeVIPUsersAnnotation]; managed {
+		if isManagedProbeVIP(vip) {
 			var users map[string]types.UID
-			if err := json.Unmarshal([]byte(encoded), &users); err != nil || len(users) == 0 {
+			if err := json.Unmarshal([]byte(vip.Annotations[probeVIPUsersAnnotation]), &users); err != nil || len(users) == 0 {
 				return "", fmt.Errorf("invalid health-check VIP users on %s", subnet)
 			}
 			if users[key] != service.UID {
@@ -89,7 +118,7 @@ func (c *Controller) gcProbeVIPs() {
 		return
 	}
 	for _, vip := range vips {
-		if _, managed := vip.Annotations[probeVIPUsersAnnotation]; !managed {
+		if !isManagedProbeVIP(vip) {
 			continue
 		}
 		if err := c.gcProbeVIP(vip.Name); err != nil {
@@ -111,15 +140,12 @@ func (c *Controller) gcProbeVIP(subnet string) error {
 		}
 		return err
 	}
-	encoded, managed := vip.Annotations[probeVIPUsersAnnotation]
-	// Wait for the VIP controller to finish allocating the address and installing its finalizer.
-	if !managed || vip.Spec.Subnet != subnet || !vip.DeletionTimestamp.IsZero() || vip.Status.Mac == "" ||
-		vip.Labels[util.IPReservedLabel] != "" {
+	if !isManagedProbeVIP(vip) || !vip.DeletionTimestamp.IsZero() || vip.Labels[util.IPReservedLabel] != "" {
 		return nil
 	}
 
 	var users map[string]types.UID
-	if err := json.Unmarshal([]byte(encoded), &users); err != nil || len(users) == 0 {
+	if err := json.Unmarshal([]byte(vip.Annotations[probeVIPUsersAnnotation]), &users); err != nil || len(users) == 0 {
 		return fmt.Errorf("invalid health-check VIP users on %s", subnet)
 	}
 	previousCount := len(users)
@@ -142,6 +168,11 @@ func (c *Controller) gcProbeVIP(subnet string) error {
 			return check.ExternalIDs[util.SwitchLBRuleSubnet] == subnet
 		})
 		if err != nil || len(checks) != 0 {
+			return err
+		}
+		// Earlier managed VIPs may have reserved IPAM before publishing a MAC.
+		vip, err = c.ensureProbeVIPFinalizer(vip)
+		if err != nil {
 			return err
 		}
 		err = vips.Delete(ctx, subnet, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
