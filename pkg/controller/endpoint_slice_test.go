@@ -31,9 +31,10 @@ func TestHealthCheckedServiceWithoutBackendsDoesNotReserveVIP(t *testing.T) {
 	const subnet = "tenant-subnet"
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
-			Name:      "app",
-			UID:       "service-uid",
+			Namespace:       "default",
+			Name:            "app",
+			UID:             "service-uid",
+			ResourceVersion: "1",
 			Annotations: map[string]string{
 				util.SwitchLBRuleVipsAnnotation: "192.0.2.15",
 				util.ServiceHealthCheck:         "true",
@@ -52,15 +53,38 @@ func TestHealthCheckedServiceWithoutBackendsDoesNotReserveVIP(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc},
 		Status:     fabricv1.VpcStatus{TCPLoadBalancer: "tcp"},
 	}
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}})
-	require.NoError(t, err)
-	fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
-	fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil).MaxTimes(1)
+	fixture := &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}}
+	t.Run("unchanged Service", func(t *testing.T) {
+		fc, err := newFakeControllerWithOptions(t, fixture)
+		require.NoError(t, err)
+		fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+		fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil).MaxTimes(1)
 
-	reconcileErr := fc.fakeController.handleUpdateEndpointSlice("default/app")
-	_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
-	require.True(t, apierrors.IsNotFound(err), "empty listener reserved a health-check VIP")
-	require.NoError(t, reconcileErr)
+		reconcileErr := fc.fakeController.handleUpdateEndpointSlice("default/app")
+		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
+		require.True(t, apierrors.IsNotFound(err), "empty listener reserved a health-check VIP")
+		require.NoError(t, reconcileErr)
+	})
+
+	t.Run("Service opts out before probe programming", func(t *testing.T) {
+		fc, err := newFakeControllerWithOptions(t, fixture)
+		require.NoError(t, err)
+		disabled := service.DeepCopy()
+		disabled.ResourceVersion = "2"
+		disabled.Annotations[util.ServiceHealthCheck] = "false"
+		client := fc.fakeController.config.KubeClient.(*fake.Clientset)
+		gets := 0
+		client.PrependReactor("get", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+			gets++
+			if gets == 1 {
+				return false, nil, nil
+			}
+			return true, disabled, nil
+		})
+
+		err = fc.fakeController.handleUpdateEndpointSlice("default/app")
+		require.ErrorContains(t, err, "changed before its health checks could be applied")
+	})
 }
 
 func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {

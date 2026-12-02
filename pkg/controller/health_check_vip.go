@@ -128,12 +128,12 @@ func (c *Controller) gcProbeVIP(subnet string) error {
 		if err != nil || namespace == "" || name == "" || uid == "" {
 			return fmt.Errorf("invalid health-check VIP user %q on %s", key, subnet)
 		}
-		// A live Service can resume probing after its endpoints or OVN rows disappear.
+		// An enabled Service can resume probing after its endpoints or OVN rows disappear.
 		service, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil && !k8serrors.IsNotFound(err) {
 			return err
 		}
-		if k8serrors.IsNotFound(err) || service.UID != uid {
+		if k8serrors.IsNotFound(err) || service.UID != uid || serviceHealthChecksDisabled(service) {
 			delete(users, key)
 		}
 	}
