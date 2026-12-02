@@ -342,22 +342,6 @@ func (c *Controller) handleSubnetFinalizer(subnet *fabricv1.Subnet) (*fabricv1.S
 	return subnet, false, nil
 }
 
-func (c *Controller) deleteHealthCheckVip(subnetName string) error {
-	vip, err := c.virtualIpsLister.Get(subnetName)
-	if err != nil || vip.Spec.Subnet != subnetName {
-		return nil
-	}
-	if !vip.DeletionTimestamp.IsZero() {
-		return nil
-	}
-	klog.Infof("delete health check vip %s of deleting subnet %s", vip.Name, subnetName)
-	if err = c.config.FabricClient.FabricV1().Vips().Delete(context.Background(), vip.Name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
-		klog.Errorf("failed to delete health check vip %s, %v", vip.Name, err)
-		return err
-	}
-	return nil
-}
-
 func (c *Controller) validateVpcBySubnet(subnet *fabricv1.Subnet) (*fabricv1.Vpc, error) {
 	vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
 	if err != nil {
@@ -543,9 +527,6 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 	klog.V(3).Infof("handle add or update subnet %s", cachedSubnet.Name)
 
 	if !cachedSubnet.DeletionTimestamp.IsZero() {
-		if err = c.deleteHealthCheckVip(cachedSubnet.Name); err != nil {
-			return err
-		}
 		_, _, err = c.handleSubnetFinalizer(cachedSubnet.DeepCopy())
 		return err
 	}

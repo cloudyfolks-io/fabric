@@ -23,8 +23,45 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
+
+func TestHealthCheckedServiceWithoutBackendsDoesNotReserveVIP(t *testing.T) {
+	const subnet = "tenant-subnet"
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "app",
+			UID:       "service-uid",
+			Annotations: map[string]string{
+				util.SwitchLBRuleVipsAnnotation: "192.0.2.15",
+				util.ServiceHealthCheck:         "true",
+				util.LogicalSwitchAnnotation:    subnet,
+				util.LogicalRouterAnnotation:    util.DefaultVpc,
+				util.VpcAnnotation:              util.DefaultVpc,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: corev1.ClusterIPNone,
+			Ports:     []corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc},
+		Status:     fabricv1.VpcStatus{TCPLoadBalancer: "tcp"},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}})
+	require.NoError(t, err)
+	fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil).MaxTimes(1)
+
+	reconcileErr := fc.fakeController.handleUpdateEndpointSlice("default/app")
+	_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "empty listener reserved a health-check VIP")
+	require.NoError(t, reconcileErr)
+}
 
 func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {
 	service := &corev1.Service{

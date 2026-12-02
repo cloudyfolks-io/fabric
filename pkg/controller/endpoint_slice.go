@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -221,6 +220,11 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		}
 	}
 
+	if !ignoreHealthCheck {
+		c.subnetKeyMutex.LockKey(subnetName)
+		defer func() { _ = c.subnetKeyMutex.UnlockKey(subnetName) }()
+	}
+
 	for _, lbVip := range lbVips {
 		skipHealthCheck := ignoreHealthCheck || !slices.Contains(annotationVips, lbVip)
 		for _, port := range svc.Spec.Ports {
@@ -243,31 +247,23 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 				ipPortMapping, externals map[string]string
 			)
 
-			if !skipHealthCheck {
-				if checkIP, err = c.getHealthCheckVip(subnetName, lbVip); err != nil {
-					klog.Error(err)
-					return err
-				}
-				externals = map[string]string{
-					util.SwitchLBRuleSubnet: subnetName,
-				}
-			}
-
-			if isPreferLocalBackend {
-				checkIP = util.MasqueradeCheckIP
-			}
-
 			backends = c.getEndpointBackend(endpointSlices, port, lbVip)
-
-			if !skipHealthCheck || isPreferLocalBackend {
-				ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
-				if err != nil {
-					err := fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
-					return err
-				}
-			}
-
 			if len(backends) != 0 {
+				if !skipHealthCheck {
+					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
+						return err
+					}
+					externals = map[string]string{util.SwitchLBRuleSubnet: subnetName}
+				}
+				if isPreferLocalBackend {
+					checkIP = util.MasqueradeCheckIP
+				}
+				if !skipHealthCheck || isPreferLocalBackend {
+					ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
+					if err != nil {
+						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
+					}
+				}
 				vip = util.JoinHostPort(lbVip, port.Port)
 				klog.Infof("add vip endpoint %s, backends %v to LB %s", vip, backends, lb)
 				if err = c.OVNNbClient.LoadBalancerAddVip(lb, vip, backends...); err != nil {
@@ -738,66 +734,6 @@ func (c *Controller) findVpcAndSubnetWithNoTargets(endpointSlices []*discoveryv1
 	}
 
 	return vpcName, subnetName
-}
-
-func (c *Controller) getHealthCheckVip(subnetName, lbVip string) (string, error) {
-	var (
-		needCreateHealthCheckVip bool
-		checkVip                 *fabricv1.Vip
-		checkIP                  string
-		err                      error
-	)
-	vipName := subnetName
-	checkVip, err = c.virtualIpsLister.Get(vipName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			needCreateHealthCheckVip = true
-		} else {
-			klog.Errorf("failed to get health check vip %s, %v", vipName, err)
-			return "", err
-		}
-	}
-	if needCreateHealthCheckVip {
-		vip := &fabricv1.Vip{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: vipName,
-			},
-			Spec: fabricv1.VipSpec{
-				Subnet: subnetName,
-			},
-		}
-		if _, err = c.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip, metav1.CreateOptions{}); err != nil {
-			klog.Errorf("failed to create health check vip %s, %v", vipName, err)
-			return "", err
-		}
-
-		time.Sleep(1 * time.Second)
-		checkVip, err = c.virtualIpsLister.Get(vipName)
-		if err != nil {
-			klog.Errorf("failed to get health check vip %s, %v", vipName, err)
-			return "", err
-		}
-	}
-
-	if checkVip.Status.V4ip == "" && checkVip.Status.V6ip == "" {
-		err = fmt.Errorf("vip %s is not ready", vipName)
-		klog.Error(err)
-		return "", err
-	}
-
-	switch util.CheckProtocol(lbVip) {
-	case fabricv1.ProtocolIPv4:
-		checkIP = checkVip.Status.V4ip
-	case fabricv1.ProtocolIPv6:
-		checkIP = checkVip.Status.V6ip
-	}
-	if checkIP == "" {
-		err = fmt.Errorf("failed to get health check vip subnet %s", vipName)
-		klog.Error(err)
-		return "", err
-	}
-
-	return checkIP, nil
 }
 
 func (c *Controller) getEndpointBackend(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) (backends []string) {

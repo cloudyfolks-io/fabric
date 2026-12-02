@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -205,6 +204,7 @@ func setupHandleDelSLRTest(t *testing.T, vpcName, subnetName, slrName, namespace
 
 	vip := &fabricv1.Vip{
 		ObjectMeta: metav1.ObjectMeta{Name: subnetName},
+		Spec:       fabricv1.VipSpec{Subnet: subnetName},
 	}
 	_, err = ctrl.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip, metav1.CreateOptions{})
 	require.NoError(t, err)
@@ -242,14 +242,9 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 
 		fc.mockOvnClient.EXPECT().DeleteLoadBalancerHealthChecks(gomock.Any()).Return(nil)
 
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
-
 		info := &SwitchLBRuleInfo{Name: slrName, Namespace: namespace, Vips: []string{vip1}}
 		err := fc.fakeController.handleDelSwitchLBRule(info)
 		require.NoError(t, err)
-
-		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnetName, metav1.GetOptions{})
-		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted", subnetName)
 	})
 
 	t.Run("LBHC referenced by same VPC LB should be cleaned up", func(t *testing.T) {
@@ -272,14 +267,13 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 		fc.mockOvnClient.EXPECT().LoadBalancerDeleteHealthCheck(tcpLBName, lbhcUUID1).Return(nil)
 		fc.mockOvnClient.EXPECT().LoadBalancerDeleteIPPortMapping(tcpLBName, vip1).Return(nil)
 		fc.mockOvnClient.EXPECT().DeleteLoadBalancerHealthChecks(gomock.Any()).Return(nil)
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
 
 		info := &SwitchLBRuleInfo{Name: slrName, Namespace: namespace, Vips: []string{vip1}}
 		err := fc.fakeController.handleDelSwitchLBRule(info)
 		require.NoError(t, err)
 
 		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnetName, metav1.GetOptions{})
-		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted", subnetName)
+		require.NoError(t, err, "cleanup must leave an unowned VIP alone")
 	})
 
 	t.Run("LBHC referenced by other VPC LB should not be cleaned up", func(t *testing.T) {
@@ -300,14 +294,6 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 			}}, nil,
 		)
 
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(
-			[]ovnnb.LoadBalancerHealthCheck{{
-				UUID:        lbhcUUID1,
-				Vip:         vip1,
-				ExternalIDs: map[string]string{util.SwitchLBRuleSubnet: subnetName},
-			}}, nil,
-		)
-
 		info := &SwitchLBRuleInfo{Name: slrName, Namespace: namespace, Vips: []string{vip1}}
 		err := fc.fakeController.handleDelSwitchLBRule(info)
 		require.NoError(t, err)
@@ -316,10 +302,8 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 		require.NoError(t, err, "VIP %s should still exist (other VPC owns the LBHC)", subnetName)
 	})
 
-	t.Run("no LBHC found should fallback to service annotation subnet", func(t *testing.T) {
+	t.Run("no LBHC found leaves an unowned VIP on the declared subnet", func(t *testing.T) {
 		fc := setupHandleDelSLRTest(t, vpcName, subnetName, slrName, namespace, tcpLBName)
-
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
 
 		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
 
@@ -328,7 +312,7 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnetName, metav1.GetOptions{})
-		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted via fallback path", subnetName)
+		require.NoError(t, err, "the subnet annotation does not prove VIP ownership")
 	})
 
 	t.Run("service missing from lister falls back to info.Subnet", func(t *testing.T) {
@@ -340,20 +324,28 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 		require.NoError(t, fc.fakeInformers.serviceInformer.Informer().GetStore().Delete(svc))
 		require.NoError(t, fc.fakeController.config.KubeClient.CoreV1().Services(namespace).Delete(context.Background(), svcName, metav1.DeleteOptions{}))
 
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
+		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(
+			[]ovnnb.LoadBalancerHealthCheck{{
+				UUID:        lbhcUUID1,
+				Vip:         vip1,
+				ExternalIDs: map[string]string{util.SwitchLBRuleSubnet: subnetName},
+			}}, nil,
+		)
+		fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).Return(nil, nil)
+		fc.mockOvnClient.EXPECT().DeleteLoadBalancerHealthChecks(gomock.Any()).Return(nil)
 
 		info := &SwitchLBRuleInfo{
 			Name:      slrName,
 			Namespace: namespace,
 			Subnet:    subnetName,
+			VPC:       vpcName,
 			Vips:      []string{vip1},
 		}
 		err = fc.fakeController.handleDelSwitchLBRule(info)
 		require.NoError(t, err)
 
 		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnetName, metav1.GetOptions{})
-		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted via info.Subnet fallback", subnetName)
+		require.NoError(t, err, "fallback cleans OVN state without claiming the VIP")
 	})
 
 	t.Run("service missing from lister still honours info.VPC scoping", func(t *testing.T) {
@@ -376,14 +368,6 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 			[]ovnnb.LoadBalancer{{
 				Name:        "vpc-other-tcp-load",
 				HealthCheck: []string{lbhcUUID1},
-			}}, nil,
-		)
-
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(
-			[]ovnnb.LoadBalancerHealthCheck{{
-				UUID:        lbhcUUID1,
-				Vip:         vip1,
-				ExternalIDs: map[string]string{util.SwitchLBRuleSubnet: subnetName},
 			}}, nil,
 		)
 
@@ -416,13 +400,8 @@ func Test_handleDelSwitchLBRule(t *testing.T) {
 
 		fc.mockOvnClient.EXPECT().DeleteLoadBalancerHealthChecks(gomock.Any()).Return(nil)
 
-		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
-
 		info := &SwitchLBRuleInfo{Name: slrName, Namespace: namespace, Vips: []string{vip1, vip2}}
 		err := fc.fakeController.handleDelSwitchLBRule(info)
 		require.NoError(t, err)
-
-		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnetName, metav1.GetOptions{})
-		require.True(t, k8serrors.IsNotFound(err), "VIP %s should have been deleted", subnetName)
 	})
 }

@@ -302,7 +302,6 @@ func (c *Controller) cleanupRouterLBVips(vpcLBNames set.Set[string], vips []stri
 		return err
 	}
 
-	vipSubnets := make(map[string]struct{})
 	lbhcUUIDsToDelete := set.New[string]()
 	for _, lbhc := range lbhcs {
 		lbs, e := c.OVNNbClient.ListLoadBalancers(
@@ -337,11 +336,6 @@ func (c *Controller) cleanupRouterLBVips(vpcLBNames set.Set[string], vips []stri
 		if (belongsToThisVpc || vpcLBNames == nil) && !referencedByOtherVpc {
 			lbhcUUIDsToDelete.Insert(lbhc.UUID)
 		}
-		if belongsToThisVpc || vpcLBNames == nil {
-			if vip, ex := lbhc.ExternalIDs[util.SwitchLBRuleSubnet]; ex && vip != "" {
-				vipSubnets[vip] = struct{}{}
-			}
-		}
 	}
 
 	if lbhcUUIDsToDelete.Len() > 0 {
@@ -355,22 +349,6 @@ func (c *Controller) cleanupRouterLBVips(vpcLBNames set.Set[string], vips []stri
 		}
 	}
 
-	for vip := range vipSubnets {
-		remaining, e := c.OVNNbClient.ListLoadBalancerHealthChecks(
-			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhc.ExternalIDs[util.SwitchLBRuleSubnet] == vip
-			},
-		)
-		if e != nil && !k8serrors.IsNotFound(e) {
-			klog.Errorf("failed to list remaining LBHCs for health-check vip %s: %v", vip, e)
-			continue
-		}
-		if len(remaining) == 0 {
-			if e = c.config.FabricClient.FabricV1().Vips().Delete(context.Background(), vip, metav1.DeleteOptions{}); e != nil && !k8serrors.IsNotFound(e) {
-				klog.Errorf("failed to delete health-check vip %s: %v", vip, e)
-			}
-		}
-	}
 	return nil
 }
 

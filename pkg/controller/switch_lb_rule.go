@@ -243,11 +243,6 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		return nil
 	}
 
-	var (
-		lbhcs []ovnnb.LoadBalancerHealthCheck
-		vips  map[string]struct{}
-	)
-
 	name := generateSvcName(info.Name)
 
 	subnetForVip := ""
@@ -310,16 +305,16 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		}
 	}
 
-	if lbhcs, err = c.OVNNbClient.ListLoadBalancerHealthChecks(
+	lbhcs, err := c.OVNNbClient.ListLoadBalancerHealthChecks(
 		func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
 			return slices.Contains(info.Vips, lbhc.Vip)
 		},
-	); err != nil && !k8serrors.IsNotFound(err) {
+	)
+	if err != nil && !k8serrors.IsNotFound(err) {
 		klog.Errorf("failed to list load balancer health checks matched vips %s, err: %v", info.Vips, err)
 		return err
 	}
 
-	vips = make(map[string]struct{})
 	lbhcUUIDsToDelete := set.New[string]()
 
 	for _, lbhc := range lbhcs {
@@ -364,16 +359,6 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		if (belongsToThisVpc || vpcLBNames == nil) && !referencedByOtherVpc {
 			lbhcUUIDsToDelete.Insert(lbhc.UUID)
 		}
-		if belongsToThisVpc || vpcLBNames == nil {
-			if vip, ex := lbhc.ExternalIDs[util.SwitchLBRuleSubnet]; ex && vip != "" {
-				vips[vip] = struct{}{}
-			}
-		}
-	}
-
-	if len(vips) == 0 && subnetForVip != "" {
-		klog.Infof("handleDelSwitchLBRule %s: no LBHC found for vips %v, falling back to subnet %s from service annotation", info.Name, info.Vips, subnetForVip)
-		vips[subnetForVip] = struct{}{}
 	}
 
 	if lbhcUUIDsToDelete.Len() > 0 {
@@ -384,25 +369,6 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		); err != nil && !k8serrors.IsNotFound(err) {
 			klog.Errorf("delete load balancer health checks matched vip %s, err: %v", info.Vips, err)
 			return err
-		}
-	}
-
-	for vip := range vips {
-		if lbhcs, err = c.OVNNbClient.ListLoadBalancerHealthChecks(
-			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhc.ExternalIDs[util.SwitchLBRuleSubnet] == vip
-			},
-		); err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to list load balancer, err: %v", err)
-			return err
-		}
-
-		if len(lbhcs) == 0 {
-			err = c.config.FabricClient.FabricV1().Vips().Delete(context.Background(), vip, metav1.DeleteOptions{})
-			if err != nil && !k8serrors.IsNotFound(err) {
-				klog.Errorf("failed to delete vip %s for load balancer health check, err: %v", vip, err)
-				return err
-			}
 		}
 	}
 
