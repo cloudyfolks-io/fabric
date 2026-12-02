@@ -24,7 +24,13 @@ import (
 )
 
 func (c *Controller) enqueueAddVirtualIP(obj any) {
-	key := cache.MetaObjectToName(obj.(*fabricv1.Vip)).String()
+	vip := obj.(*fabricv1.Vip)
+	key := cache.MetaObjectToName(vip).String()
+	if isManagedProbeVIP(vip) && !vip.DeletionTimestamp.IsZero() {
+		klog.Infof("resume cleanup for probe vip %s", key)
+		c.updateVirtualIPQueue.Add(key)
+		return
+	}
 	klog.Infof("enqueue add vip %s", key)
 	c.addVirtualIPQueue.Add(key)
 }
@@ -188,12 +194,7 @@ func (c *Controller) handleUpdateVirtualIP(key string) error {
 
 	if !vip.DeletionTimestamp.IsZero() {
 		if isManagedProbeVIP(vip) {
-			c.subnetKeyMutex.LockKey(key)
-			defer func() { _ = c.subnetKeyMutex.UnlockKey(key) }()
-			vip, err = c.liveProbeVIP(vip)
-			if err != nil || vip == nil || vip.DeletionTimestamp.IsZero() {
-				return err
-			}
+			return c.handleDelProbeVIP(vip)
 		}
 		klog.Infof("handle deleting vip %s", vip.Name)
 

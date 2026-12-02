@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -15,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -36,7 +39,7 @@ func (c *Controller) liveProbeVIP(cached *fabricv1.Vip) (*fabricv1.Vip, error) {
 	if err != nil {
 		return nil, err
 	}
-	if vip.UID != cached.UID || !isManagedProbeVIP(vip) {
+	if vip.UID == "" || vip.UID != cached.UID || !isManagedProbeVIP(vip) {
 		return nil, nil
 	}
 	return vip, nil
@@ -47,6 +50,30 @@ func (c *Controller) ensureProbeVIPFinalizer(vip *fabricv1.Vip) (*fabricv1.Vip, 
 		return vip, nil
 	}
 	return c.config.FabricClient.FabricV1().Vips().Update(context.Background(), vip, metav1.UpdateOptions{})
+}
+
+func (c *Controller) handleDelProbeVIP(cached *fabricv1.Vip) error {
+	c.subnetKeyMutex.LockKey(cached.Name)
+	defer func() { _ = c.subnetKeyMutex.UnlockKey(cached.Name) }()
+
+	vip, err := c.liveProbeVIP(cached)
+	if err != nil || vip == nil || vip.DeletionTimestamp.IsZero() {
+		return err
+	}
+	if !controllerutil.RemoveFinalizer(vip, util.FabricControllerFinalizer) {
+		return nil
+	}
+
+	// Probes only reserve IPAM. Their namespace-free NIC may have an old provider suffix.
+	baseNIC := ovs.PodNameToPortName(vip.Name, "", util.OvnProvider)
+	c.ipam.ReleaseMatchingPodAddresses(vip.Name, vip.Spec.Subnet, func(nic string) bool {
+		return nic == baseNIC || strings.HasPrefix(nic, baseNIC+".")
+	})
+	if _, err := c.config.FabricClient.FabricV1().Vips().Update(context.Background(), vip, metav1.UpdateOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	c.updateSubnetStatusQueue.AddAfter(vip.Spec.Subnet, 300*time.Millisecond)
+	return nil
 }
 
 // The caller holds the subnet lock through OVN programming, so cleanup cannot
@@ -105,7 +132,7 @@ func (c *Controller) getHealthCheckVip(subnet, frontendIP string, service *corev
 	if util.CheckProtocol(frontendIP) == fabricv1.ProtocolIPv6 {
 		ip = vip.Status.V6ip
 	}
-	if ip == "" {
+	if ip == "" || (isManagedProbeVIP(vip) && vip.Status.Mac == "") {
 		return "", fmt.Errorf("health-check VIP %s is not ready", subnet)
 	}
 	return ip, nil
