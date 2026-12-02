@@ -64,6 +64,16 @@ then rerun the failed base-update sender to reconcile existing fixed checks.
 Upgrade the branch-bound executor and catalog on each release before accepting
 fresh approvals there.
 
+## Managed health-check VIP rollback
+
+Before rolling back to a controller without managed probe VIP cleanup, stop
+creating new probes and drain the existing managed probes with the current
+controller. Managed VIPs carry `fabric.cloudyfolks.io/probe-vip-users`.
+Resolve pending allocations or remove their consumers, then wait for the
+controller to clear terminating managed VIPs and their
+`fabric.cloudyfolks.io/controller` finalizers. Leave finalizer removal to the
+controller so it can release the corresponding IPAM reservations first.
+
 ## Cut a release
 
 1. Set the new version in `VERSION`, for example `v1.1.0`.

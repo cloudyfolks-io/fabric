@@ -165,6 +165,11 @@ func TestHealthCheckVIPReclaimsUnallocatedReservation(t *testing.T) {
 	vip, err := vips.Get(ctx, subnet, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Contains(t, vip.Finalizers, util.FabricControllerFinalizer)
+	vip.Status.V4ip = "10.0.0.10"
+	_, err = vips.Update(ctx, vip, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = controller.getHealthCheckVip(subnet, "192.0.2.10", service)
+	require.ErrorContains(t, err, "is not ready", "an address alone does not make a managed probe ready")
 
 	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
 	require.NoError(t, controller.gcProbeVIP(subnet))
@@ -199,4 +204,110 @@ func TestHealthCheckVIPSkipsAllocationAfterDeletionStarts(t *testing.T) {
 
 	// Any attempt to allocate would fail because the subnet no longer exists.
 	require.NoError(t, controller.handleAddVirtualIP(subnet))
+}
+
+func TestHealthCheckVIPInformerAddOnRestart(t *testing.T) {
+	fixture, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	controller := fixture.fakeController
+	controller.addVirtualIPQueue = newTypedRateLimitingQueue[string]("TestAddVirtualIP", nil)
+	controller.updateVirtualIPQueue = newTypedRateLimitingQueue[string]("TestUpdateVirtualIP", nil)
+	t.Cleanup(controller.addVirtualIPQueue.ShutDown)
+	t.Cleanup(controller.updateVirtualIPQueue.ShutDown)
+
+	now := metav1.Now()
+	terminating := &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "join",
+			Annotations:       map[string]string{probeVIPUsersAnnotation: `{"default/app":"service-uid"}`},
+			DeletionTimestamp: &now,
+		},
+		Spec: fabricv1.VipSpec{Subnet: "join"},
+	}
+	controller.enqueueAddVirtualIP(terminating)
+	require.Equal(t, 1, controller.updateVirtualIPQueue.Len(), "initial informer ADD must resume cleanup")
+	require.Zero(t, controller.addVirtualIPQueue.Len())
+	key, stopped := controller.updateVirtualIPQueue.Get()
+	require.False(t, stopped)
+	require.Equal(t, terminating.Name, key)
+	controller.updateVirtualIPQueue.Done(key)
+
+	pending := terminating.DeepCopy()
+	pending.DeletionTimestamp = nil
+	controller.enqueueAddVirtualIP(pending)
+	require.Equal(t, 1, controller.addVirtualIPQueue.Len(), "a pending VIP must still be allocated on ADD")
+
+	legacy := terminating.DeepCopy()
+	legacy.Name, legacy.Spec.Subnet, legacy.Annotations = "legacy", "legacy", nil
+	controller.enqueueAddVirtualIP(legacy)
+	require.Equal(t, 2, controller.addVirtualIPQueue.Len(), "legacy ADD behavior remains unchanged")
+}
+
+func TestHealthCheckVIPDeletionReleasesOnlyItsIPAMReservation(t *testing.T) {
+	const subnet = "join"
+	const probeIP = "10.0.0.10"
+	const unrelatedIP = "10.0.0.11"
+	ctx := context.Background()
+	fixture, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	controller := fixture.fakeController
+	vips := controller.config.FabricClient.FabricV1().Vips()
+	require.NoError(t, controller.ipam.AddOrUpdateSubnet(subnet, "10.0.0.0/24", "10.0.0.1", nil))
+	// Reserve an address without publishing its status, as after a partial allocation.
+	_, _, _, err = controller.ipam.GetStaticAddress(subnet, "join..default.tenant.fabric", probeIP, nil, subnet, true)
+	require.NoError(t, err)
+	_, _, _, err = controller.ipam.GetStaticAddress(subnet, "join.other-namespace", unrelatedIP, nil, subnet, true)
+	require.NoError(t, err)
+
+	now := metav1.Now()
+	vip := &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              subnet,
+			UID:               "probe-uid",
+			Annotations:       map[string]string{probeVIPUsersAnnotation: `{"default/app":"service-uid"}`},
+			Finalizers:        []string{util.FabricControllerFinalizer, "example.net/another-finalizer"},
+			DeletionTimestamp: &now,
+		},
+		Spec: fabricv1.VipSpec{Subnet: subnet},
+	}
+	live := vip.DeepCopy()
+	live.UID = "replacement-uid"
+	_, err = vips.Create(ctx, live, metav1.CreateOptions{})
+	require.NoError(t, err)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(vip))
+	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
+
+	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
+	require.True(t, controller.ipam.ContainAddress(probeIP), "stale UID must not release the replacement's IPAM")
+	current, err := vips.Get(ctx, subnet, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, live.Finalizers, current.Finalizers)
+
+	require.NoError(t, indexer.Update(live))
+	// No OVN calls are valid for an IPAM-only probe, even when its name is "join".
+	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
+	require.False(t, controller.ipam.ContainAddress(probeIP))
+	require.True(t, controller.ipam.ContainAddress(unrelatedIP))
+	current, err = vips.Get(ctx, subnet, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"example.net/another-finalizer"}, current.Finalizers)
+}
+
+func TestLegacyVIPDeletionStillDeletesVirtualPort(t *testing.T) {
+	const subnet = "legacy-subnet"
+	fixture, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	controller := fixture.fakeController
+	now := metav1.Now()
+	vip := &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{Name: subnet, DeletionTimestamp: &now},
+		Spec:       fabricv1.VipSpec{Subnet: subnet},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, indexer.Add(vip))
+	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
+
+	fixture.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(subnet).Return(nil)
+	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
 }
