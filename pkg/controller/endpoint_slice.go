@@ -223,6 +223,17 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if !ignoreHealthCheck {
 		c.subnetKeyMutex.LockKey(subnetName)
 		defer func() { _ = c.subnetKeyMutex.UnlockKey(subnetName) }()
+		// Recheck after taking the lock: cleanup may have observed a newer opt-out.
+		current, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+		if errors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.UID != svc.UID || current.ResourceVersion != svc.ResourceVersion {
+			return fmt.Errorf("service %s changed before its health checks could be applied", key)
+		}
 	}
 
 	for _, lbVip := range lbVips {
