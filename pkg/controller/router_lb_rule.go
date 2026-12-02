@@ -653,6 +653,9 @@ func generateRlrHeadlessService(rlr *fabricv1.RouterLBRule, oldSvc *corev1.Servi
 		if svc.Annotations == nil {
 			svc.Annotations = map[string]string{}
 		}
+		if _, configured := annotations[util.ServiceHealthCheck]; !configured {
+			delete(svc.Annotations, util.ServiceHealthCheck)
+		}
 		maps.Copy(svc.Annotations, annotations)
 		svc.Spec.Ports = ports
 		svc.Spec.Selector = selectors

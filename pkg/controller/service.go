@@ -139,8 +139,9 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	}
 
 	key := cache.MetaObjectToName(newSvc).String()
-	if newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] != "" &&
-		serviceHealthChecksDisabled(oldSvc) != serviceHealthChecksDisabled(newSvc) {
+	ruleService := newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] != "" ||
+		newSvc.Annotations[util.RouterLBRuleVipsAnnotation] != ""
+	if ruleService && serviceHealthChecksDisabled(oldSvc) != serviceHealthChecksDisabled(newSvc) {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
 

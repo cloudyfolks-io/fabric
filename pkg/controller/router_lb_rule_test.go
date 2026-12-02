@@ -157,6 +157,25 @@ func Test_generateRlrHeadlessService(t *testing.T) {
 	}
 }
 
+func TestRouterRuleOptInClearsStaleServiceHealthCheck(t *testing.T) {
+	rlr := &fabricv1.RouterLBRule{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{util.ServiceHealthCheck: "false"},
+	}}
+	service := generateRlrHeadlessService(rlr, nil, "rlr-test", "default", "10.0.0.1")
+	require.Equal(t, "false", service.Annotations[util.ServiceHealthCheck])
+	service.Annotations["custom"] = "preserved"
+
+	delete(rlr.Annotations, util.ServiceHealthCheck)
+	enabled := generateRlrHeadlessService(rlr, service, service.Name, service.Namespace, "10.0.0.1")
+	require.NotContains(t, enabled.Annotations, util.ServiceHealthCheck)
+	require.Equal(t, "preserved", enabled.Annotations["custom"])
+	require.Equal(t, "false", service.Annotations[util.ServiceHealthCheck])
+
+	rlr.Annotations[util.ServiceHealthCheck] = "false"
+	disabled := generateRlrHeadlessService(rlr, enabled, enabled.Name, enabled.Namespace, "10.0.0.1")
+	require.Equal(t, "false", disabled.Annotations[util.ServiceHealthCheck])
+}
+
 func Test_generateRlrEndpoints(t *testing.T) {
 	ports := []fabricv1.RouterLBRulePort{
 		{Name: "http", Port: 80, TargetPort: 8080, Protocol: "TCP"},
