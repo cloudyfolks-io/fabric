@@ -139,6 +139,11 @@ func (c *Controller) handleAddOrUpdateLoadBalancer(name string) error {
 	if err := c.deleteLoadBalancerChildSwitchRule(lb, child); err != nil {
 		return err
 	}
+	// The opt-out must reach the router child as well. A missing or empty
+	// parent annotation leaves the child without one, which permits checks.
+	if health := lb.Annotations[util.ServiceHealthCheck]; health != "" {
+		childMeta.Annotations = map[string]string{util.ServiceHealthCheck: health}
+	}
 	desired := &fabricv1.RouterLBRule{
 		ObjectMeta: childMeta,
 		Spec: fabricv1.RouterLBRuleSpec{
@@ -253,6 +258,15 @@ func (c *Controller) upsertLoadBalancerChildRouterRule(parent *fabricv1.LoadBala
 	updated := existing.DeepCopy()
 	updated.Labels = desired.Labels
 	updated.OwnerReferences = desired.OwnerReferences
+	// Only the forwarded key is reconciled; other annotations stay untouched.
+	if health, forwarded := desired.Annotations[util.ServiceHealthCheck]; forwarded {
+		if updated.Annotations == nil {
+			updated.Annotations = map[string]string{}
+		}
+		updated.Annotations[util.ServiceHealthCheck] = health
+	} else {
+		delete(updated.Annotations, util.ServiceHealthCheck)
+	}
 	updated.Spec = desired.Spec
 	if apiequality.Semantic.DeepEqual(existing, updated) {
 		return nil
