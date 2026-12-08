@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/set"
 
@@ -584,7 +585,15 @@ func (c *Controller) gcLoadBalancer() error {
 		return err
 	}
 
-	active := activeServiceVIPs(svcs)
+	// Frontends are collected by their ownership records only. A record goes
+	// when its Service is gone, was replaced under the same name, or no longer
+	// declares the frontend on that row; the frontend follows its last record.
+	// Frontends without a record predate the records or belong to someone
+	// else: an address and port alone is no reason to delete them.
+	owners := make(map[string]*corev1.Service, len(svcs))
+	for _, svc := range svcs {
+		owners[cache.MetaObjectToName(svc).String()] = svc
+	}
 	vpcs, err := c.vpcsLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list vpc, %v", err)
@@ -614,21 +623,35 @@ func (c *Controller) gcLoadBalancer() error {
 				if lb == nil {
 					continue
 				}
+				recorded := ovs.LoadBalancerVipOwners(lb)
 				for socket := range lb.Vips {
-					if serviceVIPActive(active, serviceVIP{vpc: vpc.Name, protocol: protocol, session: index == 1, socket: socket}) {
-						continue
+					if len(recorded[socket]) == 0 {
+						klog.V(3).Infof("leaving VIP %s on load balancer %s: it has no ownership record", socket, name)
 					}
-					if err := c.OVNNbClient.LoadBalancerDeleteVip(name, socket, true); err != nil {
-						return fmt.Errorf("delete VIP %s from load balancer %s: %w", socket, name, err)
+				}
+				for socket, users := range recorded {
+					vip := serviceVIP{vpc: vpc.Name, protocol: protocol, session: index == 1, socket: socket}
+					for _, user := range users {
+						svc := owners[user.Owner]
+						if svc != nil && string(svc.UID) == user.UID && svc.DeletionTimestamp == nil &&
+							serviceVIPActive(activeServiceVIPs([]*corev1.Service{svc}), vip) {
+							continue
+						}
+						klog.Infof("release stale record of %s (%s) for VIP %s on load balancer %s", user.Owner, user.UID, socket, name)
+						if _, err := c.OVNNbClient.LoadBalancerReleaseVip(name, socket, user.Owner, user.UID); err != nil {
+							return fmt.Errorf("release VIP %s on load balancer %s for %s: %w", socket, name, user.Owner, err)
+						}
 					}
 				}
 			}
 		}
 	}
 
+	// A row is only ours to delete when it carries the vendor tag that
+	// CreateLoadBalancer sets: an unexpected name alone proves nothing.
 	if err = c.OVNNbClient.DeleteLoadBalancers(
 		func(lb *ovnnb.LoadBalancer) bool {
-			return !vpcLbs.Has(lb.Name)
+			return lb.ExternalIDs["vendor"] == util.VendorTag && !vpcLbs.Has(lb.Name)
 		},
 	); err != nil {
 		klog.Errorf("delete load balancers: %v", err)

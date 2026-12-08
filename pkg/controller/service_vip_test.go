@@ -7,8 +7,10 @@ import (
 	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -17,7 +19,7 @@ const fixtureVIP = "192.0.2.15"
 
 func fixtureVIPService(name, vpc string, protocol v1.Protocol, port int32) *v1.Service {
 	return &v1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "project", ResourceVersion: "2", Annotations: map[string]string{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "project", UID: types.UID(name + "-uid"), ResourceVersion: "2", Annotations: map[string]string{
 			util.VpcAnnotation: vpc, util.SwitchLBRuleVipsAnnotation: fixtureVIP,
 		}},
 		Spec: v1.ServiceSpec{ClusterIP: v1.ClusterIPNone, Ports: []v1.ServicePort{{Protocol: protocol, Port: port}}},
@@ -51,8 +53,12 @@ func TestServiceVIPMoveRetiresThePreviousVPCSocket(t *testing.T) {
 	controller.addOrUpdateEndpointSliceQueue = newTypedRateLimitingQueue[string]("EndpointSlice", nil)
 	t.Cleanup(controller.updateServiceQueue.ShutDown)
 	t.Cleanup(controller.addOrUpdateEndpointSliceQueue.ShutDown)
-	fixture.mockOvnClient.EXPECT().LoadBalancerDeleteVip("legacy-tcp", "192.0.2.15:6432", true).Return(nil)
-	fixture.mockOvnClient.EXPECT().GetLoadBalancer("vpc-target-tcp-sess-load", true).Return(nil, nil)
+	// The Service withdraws its own record from the rows it no longer
+	// declares. The other port, protocol and affinity users are not named in
+	// any call, and the row the Service still declares (target-tcp) is skipped.
+	for _, lb := range []string{"legacy-tcp", "legacy-tcp-session", "vpc-target-tcp-sess-load"} {
+		fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip(lb, "192.0.2.15:6432", "project/database", "database-uid").Return(lb == "legacy-tcp", nil)
+	}
 
 	controller.enqueueUpdateService(previous, current)
 	require.Equal(t, 1, controller.updateServiceQueue.Len())
@@ -84,13 +90,9 @@ func TestServiceVIPDeletionCleansBothInterruptedMoveScopes(t *testing.T) {
 	controller.svcKeyMutex = controller.podKeyMutex
 	controller.deleteServiceQueue = newTypedRateLimitingQueue[*vpcService]("DeleteService", nil)
 	t.Cleanup(controller.deleteServiceQueue.ShutDown)
-	fixture.mockOvnClient.EXPECT().LoadBalancerDeleteVip("legacy-tcp", "192.0.2.15:6432", true).Return(nil).Times(2)
-	fixture.mockOvnClient.EXPECT().LoadBalancerDeleteVip("legacy-tcp-session", "192.0.2.15:6432", true).Return(nil).Times(2)
-	fixture.mockOvnClient.EXPECT().GetLoadBalancer("vpc-destination-tcp-load", true).Return(&ovnnb.LoadBalancer{Vips: map[string]string{
-		"192.0.2.15:6432": "backend",
-	}}, nil).Times(2)
-	fixture.mockOvnClient.EXPECT().LoadBalancerDeleteVip("vpc-destination-tcp-load", "192.0.2.15:6432", true).Return(nil).Times(2)
-	fixture.mockOvnClient.EXPECT().GetLoadBalancer("vpc-destination-tcp-sess-load", true).Return(nil, nil).Times(2)
+	for _, lb := range []string{"legacy-tcp", "legacy-tcp-session", "vpc-destination-tcp-load", "vpc-destination-tcp-sess-load"} {
+		fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip(lb, "192.0.2.15:6432", "project/database", "database-uid").Return(true, nil).Times(2)
+	}
 
 	controller.enqueueDeleteService(retired)
 	require.Equal(t, 2, controller.deleteServiceQueue.Len())
@@ -117,10 +119,7 @@ func TestServiceVIPDeletionUsesTheConfiguredDefaultForAnUnannotatedService(t *te
 	controller.svcKeyMutex = controller.podKeyMutex
 	controller.deleteServiceQueue = newTypedRateLimitingQueue[*vpcService]("DeleteService", nil)
 	t.Cleanup(controller.deleteServiceQueue.ShutDown)
-	fixture.mockOvnClient.EXPECT().GetLoadBalancer("custom-default-tcp", true).Return(&ovnnb.LoadBalancer{Vips: map[string]string{
-		"192.0.2.15:6432": "backend",
-	}}, nil)
-	fixture.mockOvnClient.EXPECT().LoadBalancerDeleteVip("custom-default-tcp", "192.0.2.15:6432", true).Return(nil)
+	fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip("custom-default-tcp", "192.0.2.15:6432", "project/unannotated", "unannotated-uid").Return(true, nil)
 
 	controller.enqueueDeleteService(retired)
 	require.Equal(t, 1, controller.deleteServiceQueue.Len())
@@ -144,13 +143,49 @@ func TestLoadBalancerGCScopesVIPsByVPCAndPreservesPendingMoves(t *testing.T) {
 	})
 	require.NoError(t, err)
 	fixture.fakeController.config.EnableLb = true
-	for _, name := range []string{"vpc-legacy-tcp-load", "target-tcp"} {
-		fixture.mockOvnClient.EXPECT().GetLoadBalancer(name, true).Return(&ovnnb.LoadBalancer{Vips: map[string]string{
-			"192.0.2.15:6432": "backend", "192.0.2.15:6433": "backend", "192.0.2.15:6434": "backend",
-		}}, nil)
+
+	record := func(port, owner, uid string) (string, string) {
+		return ovs.LoadBalancerVipOwnerKeyPrefix + "192.0.2.15:" + port + "/project/" + owner, uid + "||backend:80"
 	}
+	row := func() *ovnnb.LoadBalancer {
+		lb := &ovnnb.LoadBalancer{
+			Vips: map[string]string{
+				"192.0.2.15:6432": "backend:80", "192.0.2.15:6433": "backend:80", "192.0.2.15:6434": "backend:80",
+				"192.0.2.15:6435": "backend:80", "192.0.2.15:6436": "backend:80",
+				// Programmed before records existed, or by someone else.
+				"192.0.2.15:7000": "backend:80",
+			},
+			ExternalIDs: map[string]string{"vendor": util.VendorTag},
+		}
+		for _, entry := range [][3]string{
+			{"6432", "moved", "moved-uid"},
+			{"6433", "moving", "moving-uid"},
+			{"6434", "unresolved", "unresolved-uid"},
+			{"6435", "deleted", "deleted-uid"},
+			{"6436", "moved", "uid-of-a-replaced-service"},
+		} {
+			key, value := record(entry[0], entry[1], entry[2])
+			lb.ExternalIDs[key] = value
+		}
+		return lb
+	}
+	for _, name := range []string{"vpc-legacy-tcp-load", "target-tcp"} {
+		fixture.mockOvnClient.EXPECT().GetLoadBalancer(name, true).Return(row(), nil)
+		// A Service that is gone or was replaced no longer backs its record.
+		fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip(name, "192.0.2.15:6435", "project/deleted", "deleted-uid").Return(true, nil)
+		fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip(name, "192.0.2.15:6436", "project/moved", "uid-of-a-replaced-service").Return(true, nil)
+	}
+	// "moved" lives in the target VPC now: only its legacy record is stale.
+	fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip("vpc-legacy-tcp-load", "192.0.2.15:6432", "project/moved", "moved-uid").Return(true, nil)
 	fixture.mockOvnClient.EXPECT().GetLoadBalancer(gomock.Any(), true).Return(nil, nil).AnyTimes()
-	fixture.mockOvnClient.EXPECT().LoadBalancerDeleteVip("vpc-legacy-tcp-load", "192.0.2.15:6432", true).Return(nil)
-	fixture.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).Return(nil)
+	fixture.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).DoAndReturn(func(doomed func(*ovnnb.LoadBalancer) bool) error {
+		tagged := map[string]string{"vendor": util.VendorTag}
+		require.True(t, doomed(&ovnnb.LoadBalancer{Name: "vpc-gone-tcp-load", ExternalIDs: tagged}))
+		require.False(t, doomed(&ovnnb.LoadBalancer{Name: "target-tcp", ExternalIDs: tagged}))
+		require.False(t, doomed(&ovnnb.LoadBalancer{Name: "vpc-gone-tcp-load"}), "a row without the vendor tag is not ours")
+		return nil
+	})
+	// 192.0.2.15:7000 has no record: no call may name it, and the mock
+	// rejects any LoadBalancerDeleteVip.
 	require.NoError(t, fixture.fakeController.gcLoadBalancer())
 }

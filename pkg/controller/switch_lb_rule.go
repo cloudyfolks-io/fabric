@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -17,7 +16,6 @@ import (
 	"k8s.io/utils/set"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -245,7 +243,6 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 
 	name := generateSvcName(info.Name)
 
-	subnetForVip := ""
 	vpcForSlr := ""
 	services := c.config.KubeClient.CoreV1().Services(info.Namespace)
 	svc, err := services.Get(context.Background(), name, metav1.GetOptions{})
@@ -258,15 +255,11 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		if !switchRuleOwnsService(info, svc) || (info.Address != "" && svc.Annotations[util.SwitchLBRuleVipsAnnotation] != info.Address) {
 			return nil
 		}
-		subnetForVip = svc.Annotations[util.LogicalSwitchAnnotation]
 		if vpcForSlr = svc.Annotations[util.LogicalRouterAnnotation]; vpcForSlr == "" {
 			vpcForSlr = svc.Annotations[util.VpcAnnotation]
 		}
 	}
 
-	if subnetForVip == "" {
-		subnetForVip = info.Subnet
-	}
 	if vpcForSlr == "" {
 		vpcForSlr = info.VPC
 	}
@@ -305,74 +298,14 @@ func (c *Controller) handleDelSwitchLBRule(info *SwitchLBRuleInfo) error {
 		}
 	}
 
-	lbhcs, err := c.OVNNbClient.ListLoadBalancerHealthChecks(
-		func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-			return slices.Contains(info.Vips, lbhc.Vip)
-		},
-	)
-	if err != nil && !k8serrors.IsNotFound(err) {
-		klog.Errorf("failed to list load balancer health checks matched vips %s, err: %v", info.Vips, err)
-		return err
+	// Health checks used to be deleted here by address and port, on every
+	// protocol row and, without a VPC, on every load balancer. Only the record
+	// of the generated Service is released now; without that Service there is
+	// no owner to release for.
+	if svc == nil {
+		return nil
 	}
-
-	lbhcUUIDsToDelete := set.New[string]()
-
-	for _, lbhc := range lbhcs {
-		var lbs []ovnnb.LoadBalancer
-
-		if lbs, err = c.OVNNbClient.ListLoadBalancers(
-			func(lb *ovnnb.LoadBalancer) bool {
-				return slices.Contains(lb.HealthCheck, lbhc.UUID)
-			},
-		); err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to list load balancer matched vips %s, err: %v", lbhc.Vip, err)
-			return err
-		}
-
-		belongsToThisVpc := false
-		referencedByOtherVpc := false
-		if len(lbs) == 0 && vpcLBNames != nil && subnetForVip != "" {
-			if lbhcSubnet := lbhc.ExternalIDs[util.SwitchLBRuleSubnet]; lbhcSubnet == subnetForVip {
-				belongsToThisVpc = true
-			}
-		}
-		for _, lb := range lbs {
-			if vpcLBNames != nil && !vpcLBNames.Has(lb.Name) {
-				referencedByOtherVpc = true
-				continue
-			}
-			belongsToThisVpc = true
-
-			err = c.OVNNbClient.LoadBalancerDeleteHealthCheck(lb.Name, lbhc.UUID)
-			if err != nil && !k8serrors.IsNotFound(err) {
-				klog.Errorf("failed to delete load balancer health check %s from load balancer matched vip %s, err: %v", lbhc.Vip, lb.Name, err)
-				return err
-			}
-
-			err = c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb.Name, lbhc.Vip)
-			if err != nil && !k8serrors.IsNotFound(err) {
-				klog.Errorf("failed to delete ip port mappings %s from load balancer matched vip %s, err: %v", lbhc.Vip, lb.Name, err)
-				return err
-			}
-		}
-
-		if (belongsToThisVpc || vpcLBNames == nil) && !referencedByOtherVpc {
-			lbhcUUIDsToDelete.Insert(lbhc.UUID)
-		}
-	}
-
-	if lbhcUUIDsToDelete.Len() > 0 {
-		if err = c.OVNNbClient.DeleteLoadBalancerHealthChecks(
-			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhcUUIDsToDelete.Has(lbhc.UUID)
-			},
-		); err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("delete load balancer health checks matched vip %s, err: %v", info.Vips, err)
-			return err
-		}
-	}
-
-	return nil
+	return c.releaseServiceFrontends(vpcLBNames, info.Vips, svc.Namespace+"/"+svc.Name, svc.UID)
 }
 
 func (c *Controller) handleUpdateSwitchLBRule(info *SwitchLBRuleInfo) error {

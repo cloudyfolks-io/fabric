@@ -149,7 +149,6 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	)
 
 	annotationVips := serviceAnnotationVips(svc)
-	cleanDisabledHealthCheck := serviceHealthChecksDisabled(svc) && svc.Annotations[util.SwitchLBRuleVipsAnnotation] != ""
 	lbVips := getVipIps(svc)
 	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 		annotationVips = splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation])
@@ -276,18 +275,20 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					}
 				}
 				vip = util.JoinHostPort(lbVip, port.Port)
-				klog.Infof("add vip endpoint %s, backends %v to LB %s", vip, backends, lb)
-				if err = c.OVNNbClient.LoadBalancerAddVip(lb, vip, backends...); err != nil {
-					klog.Errorf("failed to add vip %s with backends %s to LB %s: %v", lbVip, backends, lb, err)
+				klog.Infof("claim vip endpoint %s with backends %v on LB %s for service %s", vip, backends, lb, key)
+				// The claim records this Service as a user of the frontend on this
+				// row. Other users keep their backends, and the check stays while
+				// any of them wants it: an opt-out only withdraws this Service.
+				if err = c.OVNNbClient.LoadBalancerClaimVip(lb, vip, ovs.LoadBalancerVipClaim{
+					Owner:                  key,
+					UID:                    string(svc.UID),
+					Backends:               backends,
+					HealthCheck:            !skipHealthCheck,
+					IPPortMappings:         ipPortMapping,
+					HealthCheckExternalIDs: externals,
+				}); err != nil {
+					klog.Errorf("failed to claim vip %s with backends %s on LB %s: %v", lbVip, backends, lb, err)
 					return err
-				}
-				if cleanDisabledHealthCheck && !isPreferLocalBackend && slices.Contains(annotationVips, lbVip) {
-					if err = c.OVNNbClient.DeleteLoadBalancerHealthCheck(lb, vip); err != nil {
-						return err
-					}
-					if err = c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb, vip); err != nil {
-						return err
-					}
 				}
 				if isPreferLocalBackend &&
 					svc.Spec.Type == v1.ServiceTypeLoadBalancer &&
@@ -304,34 +305,15 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 						return fmt.Errorf("couldn't mark external local vip %s on LB %s: %w", vip, lb, err)
 					}
 				}
-
-				if isPreferLocalBackend && len(ipPortMapping) != 0 {
-					if err = c.OVNNbClient.LoadBalancerUpdateIPPortMapping(lb, vip, ipPortMapping); err != nil {
-						klog.Errorf("failed to update ip port mapping %s for vip %s to LB %s: %v", ipPortMapping, vip, lb, err)
-						return err
-					}
-				}
-
-				if !skipHealthCheck {
-					klog.Infof("add health check ip port mapping %v to LB %s", ipPortMapping, lb)
-					if err = c.OVNNbClient.LoadBalancerAddHealthCheck(lb, vip, skipHealthCheck, ipPortMapping, externals); err != nil {
-						klog.Errorf("failed to add health check for vip %s with ip port mapping %s to LB %s: %v", lbVip, ipPortMapping, lb, err)
-						return err
-					}
-				}
 			} else {
 				vip = util.JoinHostPort(lbVip, port.Port)
-				klog.V(3).Infof("delete vip endpoint %s from LB %s", vip, lb)
-				if err = c.OVNNbClient.LoadBalancerDeleteVip(lb, vip, true); err != nil {
-					klog.Errorf("failed to delete vip endpoint %s from LB %s: %v", vip, lb, err)
+				klog.V(3).Infof("release vip endpoint %s on LB %s for service %s", vip, lb, key)
+				// Without backends this Service only withdraws its own record. A
+				// frontend that other Services use, or that carries no record of
+				// this Service, is not deleted.
+				if _, err = c.OVNNbClient.LoadBalancerReleaseVip(lb, vip, key, string(svc.UID)); err != nil {
+					klog.Errorf("failed to release vip endpoint %s on LB %s: %v", vip, lb, err)
 					return err
-				}
-
-				if c.config.EnableOVNLBPreferLocal {
-					if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb, vip); err != nil {
-						klog.Errorf("failed to delete ip port mapping for vip %s from LB %s: %v", vip, lb, err)
-						return err
-					}
 				}
 			}
 		}
@@ -565,6 +547,14 @@ func (c *Controller) enqueueStaticEndpointUpdateInNamespace(namespace string) {
 	}
 }
 
+// serviceHealthChecksDisabled is the one place that defines Fabric's default:
+// checks are off only for the literal "false". A missing, empty or any other
+// value leaves them on, and they are then programmed for the IPv4 addresses of
+// a SwitchLBRule or RouterLBRule frontend once the Service has backends. The
+// LoadBalancer, SwitchLBRule and RouterLBRule handlers forward the annotation
+// only when it is not empty, so an omitted setting stays omitted all the way.
+// Do not change this default without recording the intent of every existing
+// listener: see "Health-check default" in docs/release.md.
 func serviceHealthChecksDisabled(service *v1.Service) bool {
 	if service.Annotations != nil && service.Annotations[util.ServiceHealthCheck] == "false" {
 		return true

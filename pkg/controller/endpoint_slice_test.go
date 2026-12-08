@@ -58,7 +58,7 @@ func TestHealthCheckedServiceWithoutBackendsDoesNotReserveVIP(t *testing.T) {
 		fc, err := newFakeControllerWithOptions(t, fixture)
 		require.NoError(t, err)
 		fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil).MaxTimes(1)
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "service-uid").Return(false, nil).MaxTimes(1)
 
 		reconcileErr := fc.fakeController.handleUpdateEndpointSlice("default/app")
 		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
@@ -132,7 +132,7 @@ func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {
 	t.Run("require the Service revision when stamping the VPC", func(t *testing.T) {
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}})
 		require.NoError(t, err)
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil)
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "current-service").Return(false, nil)
 		client := fc.fakeController.config.KubeClient.(*fake.Clientset)
 		client.PrependReactor("patch", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			patch := action.(k8stesting.PatchAction)
@@ -168,8 +168,9 @@ func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {
 		})
 		require.NoError(t, err)
 		fc.fakeController.config.EnableOVNLBPreferLocal = true
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil)
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteIPPortMapping("tcp", "192.0.2.15:80").Return(nil)
+		// Only this Service's own record on its own row is released; the row of
+		// the other affinity and its user are not referenced at all.
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "current-service").Return(false, nil)
 
 		require.NoError(t, fc.fakeController.handleUpdateEndpointSlice("default/app"))
 	})
