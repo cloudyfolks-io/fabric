@@ -1787,6 +1787,20 @@ func (mr *MockLoadBalancerMockRecorder) LoadBalancerAddVip(lbName, vip any, back
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerAddVip), varargs...)
 }
 
+// LoadBalancerClaimVip mocks base method.
+func (m *MockLoadBalancer) LoadBalancerClaimVip(lbName, vip string, claim ovs.LoadBalancerVipClaim) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerClaimVip", lbName, vip, claim)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LoadBalancerClaimVip indicates an expected call of LoadBalancerClaimVip.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerClaimVip(lbName, vip, claim any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerClaimVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerClaimVip), lbName, vip, claim)
+}
+
 // LoadBalancerDeleteHealthCheck mocks base method.
 func (m *MockLoadBalancer) LoadBalancerDeleteHealthCheck(lbName, uuid string) error {
 	m.ctrl.T.Helper()
@@ -1842,6 +1856,21 @@ func (m *MockLoadBalancer) LoadBalancerExists(lbName string) (bool, error) {
 func (mr *MockLoadBalancerMockRecorder) LoadBalancerExists(lbName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerExists", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerExists), lbName)
+}
+
+// LoadBalancerReleaseVip mocks base method.
+func (m *MockLoadBalancer) LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerReleaseVip", lbName, vip, owner, uid)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerReleaseVip indicates an expected call of LoadBalancerReleaseVip.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerReleaseVip(lbName, vip, owner, uid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerReleaseVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerReleaseVip), lbName, vip, owner, uid)
 }
 
 // LoadBalancerUpdateIPPortMapping mocks base method.
@@ -5194,6 +5223,20 @@ func (mr *MockNbClientMockRecorder) LoadBalancerAddVip(lbName, vip any, backends
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerAddVip), varargs...)
 }
 
+// LoadBalancerClaimVip mocks base method.
+func (m *MockNbClient) LoadBalancerClaimVip(lbName, vip string, claim ovs.LoadBalancerVipClaim) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerClaimVip", lbName, vip, claim)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LoadBalancerClaimVip indicates an expected call of LoadBalancerClaimVip.
+func (mr *MockNbClientMockRecorder) LoadBalancerClaimVip(lbName, vip, claim any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerClaimVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerClaimVip), lbName, vip, claim)
+}
+
 // LoadBalancerDeleteHealthCheck mocks base method.
 func (m *MockNbClient) LoadBalancerDeleteHealthCheck(lbName, uuid string) error {
 	m.ctrl.T.Helper()
@@ -5264,6 +5307,21 @@ func (m *MockNbClient) LoadBalancerHealthCheckExists(lbName, vip string) (bool, 
 func (mr *MockNbClientMockRecorder) LoadBalancerHealthCheckExists(lbName, vip any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerHealthCheckExists", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerHealthCheckExists), lbName, vip)
+}
+
+// LoadBalancerReleaseVip mocks base method.
+func (m *MockNbClient) LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerReleaseVip", lbName, vip, owner, uid)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerReleaseVip indicates an expected call of LoadBalancerReleaseVip.
+func (mr *MockNbClientMockRecorder) LoadBalancerReleaseVip(lbName, vip, owner, uid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerReleaseVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerReleaseVip), lbName, vip, owner, uid)
 }
 
 // LoadBalancerUpdateIPPortMapping mocks base method.

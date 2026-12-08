@@ -551,6 +551,10 @@ func (suite *OvnClientTestSuite) Test_SetLoadBalancerCtFlush() {
 	suite.testSetLoadBalancerCtFlush()
 }
 
+func (suite *OvnClientTestSuite) Test_LoadBalancerVipOwnership() {
+	suite.testLoadBalancerVipOwnership()
+}
+
 func (suite *OvnClientTestSuite) Test_LoadBalancerAddIPPortMapping() {
 	suite.testLoadBalancerAddIPPortMapping()
 }
