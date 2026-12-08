@@ -74,6 +74,72 @@ controller to clear terminating managed VIPs and their
 `fabric.cloudyfolks.io/controller` finalizers. Leave finalizer removal to the
 controller so it can release the corresponding IPAM reservations first.
 
+## Load balancer frontend ownership
+
+Every Service that programs a frontend (`address:port`) on an OVN
+`Load_Balancer` row records itself in that row's `external_ids`:
+
+    fabric.cloudyfolks.io/vip-owner/<address:port>/<namespace>/<name> = <uid>|<flags>|<backends>
+
+The row fixes the VPC, protocol and session affinity, so a record is scoped to
+all of them. The frontend holds the backends of all recorded Services. A
+Service withdraws only its own record; the frontend, its health check and the
+`ip_port_mappings` of its backends go away with the last record. A health
+check that the controller created or took over for a recorded Service carries
+`fabric.cloudyfolks.io/vip-owner-managed=<Load_Balancer UUID>`.
+
+Rows without these markers are never deleted by the controller, whatever
+their name, address or port:
+
+- A frontend that predates the records gets one when its Service next has
+  backends and is reconciled. The controller reconciles all Services at start.
+- A frontend whose Service was deleted, or lost all backends, before the
+  upgraded controller reconciled it keeps its old backends and has no record.
+  Garbage collection no longer removes frontends by address and port. Remove
+  such a frontend by hand after checking that nothing uses it.
+- An existing health check is marked only when a live Service asks for a
+  check on exactly that row and frontend. An unmarked check stays when that
+  Service opts out or goes away. So does a probe VIP without
+  `fabric.cloudyfolks.io/probe-vip-users`.
+
+Rolling back to a controller without the records leaves the records in
+place. That controller rewrites frontends without updating them. Before
+rolling forward again, delete the `fabric.cloudyfolks.io/vip-owner/` keys from
+the `Load_Balancer` rows, or accept that a record of a still-existing Service
+may add its recorded backends to a shared frontend until that Service is
+reconciled. Records of Services that no longer exist are removed by garbage
+collection at start.
+
+Two things are not covered by the records and need a decision before shared
+frontends are relied on:
+
+- `ip_port_mappings` has one value per backend address on a row. Two users
+  that want different values for one backend address (a health-check source
+  and the local-backend masquerade source, for example) overwrite each other.
+- The controller is the only writer it knows about. A claim or release is one
+  transaction against the row it read, serialized per row inside one
+  controller process, without an OVSDB `wait` on the row.
+
+## Health-check default
+
+Fabric and its converters do not agree on what an omitted setting means.
+
+- Fabric: `fabric.cloudyfolks.io/service_health_check` turns checks off only
+  when it is the literal `false`. A missing, empty or other value leaves
+  checks on for the IPv4 addresses of a `SwitchLBRule` or `RouterLBRule`
+  frontend once it has backends. IPv6 frontends are never checked. A
+  `LoadBalancer` parent forwards the annotation to its child only when it is
+  not empty.
+- Bedrock: a listener without `healthCheck` renders a direct rule with
+  `service_health_check: "false"`. The Network API planner has no
+  health-check field, so every listener it plans is rendered that way.
+
+A listener that omits the setting in Fabric and is converted without one is
+therefore switched from checked to unchecked. Fabric keeps its default: it is
+what every existing listener that omits the setting runs with. Record the
+intended setting of each listener and set it explicitly on both sides before
+converting it.
+
 ## Cut a release
 
 1. Set the new version in `VERSION`, for example `v1.1.0`.
