@@ -251,6 +251,56 @@ func (suite *OvnClientTestSuite) testLoadBalancerVipOwnership() {
 		require.Equal(t, map[string]string{vip: backendB}, row(t, lb).Vips)
 	})
 
+	t.Run("a restarted controller works from the records in the database", func(t *testing.T) {
+		schema := ovnnb.Schema()
+		dbModel, err := ovnnb.FullDatabaseModel()
+		require.NoError(t, err)
+		_, sock := newOVSDBServer(t, "nb-owner-restart", dbModel, schema)
+		connect := func() *OVNNbClient {
+			client, err := newOvnNbClient(t, "unix:"+sock, 10)
+			require.NoError(t, err)
+			return client
+		}
+		lb := "owner-restart"
+
+		before := connect()
+		require.NoError(t, before.CreateLoadBalancer(lb, "tcp"))
+		require.NoError(t, before.LoadBalancerClaimVip(lb, vip, claim(ownerA, true, backendA)))
+		require.NoError(t, before.LoadBalancerClaimVip(lb, vip, claim(ownerB, true, backendB)))
+		before.Close()
+
+		// The new process has no memory of who programmed what.
+		after := connect()
+		defer after.Close()
+		current, err := after.GetLoadBalancer(lb, false)
+		require.NoError(t, err)
+		require.Len(t, LoadBalancerVipOwners(current)[vip], 2)
+
+		// Resync of A changes nothing; B was deleted while the controller was down.
+		require.NoError(t, after.LoadBalancerClaimVip(lb, vip, claim(ownerA, true, backendA)))
+		resynced, err := after.GetLoadBalancer(lb, false)
+		require.NoError(t, err)
+		require.Equal(t, current, resynced)
+
+		released, err := after.LoadBalancerReleaseVip(lb, vip, ownerB, "uid-"+ownerB)
+		require.NoError(t, err)
+		require.True(t, released)
+		current, err = after.GetLoadBalancer(lb, false)
+		require.NoError(t, err)
+		require.Equal(t, backendA, current.Vips[vip])
+		require.Len(t, current.HealthCheck, 1)
+
+		released, err = after.LoadBalancerReleaseVip(lb, vip, ownerA, "uid-"+ownerA)
+		require.NoError(t, err)
+		require.True(t, released)
+		current, err = after.GetLoadBalancer(lb, false)
+		require.NoError(t, err)
+		require.Empty(t, current.Vips)
+		require.Empty(t, current.HealthCheck)
+		require.Empty(t, current.IPPortMappings)
+		require.Empty(t, LoadBalancerVipOwners(current))
+	})
+
 	t.Run("concurrent users of one frontend all end up in it", func(t *testing.T) {
 		lb := "owner-concurrent"
 		require.NoError(t, nb.CreateLoadBalancer(lb, "tcp"))

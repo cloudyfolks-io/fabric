@@ -283,7 +283,7 @@ func (c *OVNNbClient) transactVipOwnerUpdate(u *vipOwnerUpdate) error {
 
 // reconcileVipHealthCheck makes the health check of the frontend follow what
 // its recorded owners want. claimed is set when the caller itself wants the
-// check: only then may an existing, unmarked check be taken over.
+// check: only then is a check created or an existing, unmarked one taken over.
 func (c *OVNNbClient) reconcileVipHealthCheck(u *vipOwnerUpdate, vip string, wanted, claimed bool, externals map[string]string) error {
 	lb := u.lb
 	_, check, err := c.GetLoadBalancerHealthCheck(lb.Name, vip, true)
@@ -293,6 +293,9 @@ func (c *OVNNbClient) reconcileVipHealthCheck(u *vipOwnerUpdate, vip string, wan
 	managed := check != nil && check.ExternalIDs[LoadBalancerHealthCheckManagedKey] == lb.UUID
 
 	switch {
+	case wanted && check == nil && !claimed:
+		// The user that wants the check creates it with its own settings.
+		klog.V(3).Infof("health check of %s on load balancer %s is missing; its user will create it", vip, lb.Name)
 	case wanted && check == nil:
 		ids := maps.Clone(externals)
 		if ids == nil {
