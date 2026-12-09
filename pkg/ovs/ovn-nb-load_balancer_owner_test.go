@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	ovsclient "github.com/cloudyfolks-io/fabric/pkg/ovsdb/client"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -150,6 +151,46 @@ func (suite *OvnClientTestSuite) testLoadBalancerVipOwnership() {
 		require.NotNil(t, historical, "an unowned check is not deleted with the last user")
 		require.NotContains(t, historical.ExternalIDs, LoadBalancerHealthCheckManagedKey)
 		require.Equal(t, before.IPPortMappings, row(t, lb).IPPortMappings, "unowned mappings stay")
+	})
+
+	t.Run("duplicate checks left by v1.2.7 do not block the frontend", func(t *testing.T) {
+		lb := "owner-duplicate-checks"
+		require.NoError(t, nb.CreateLoadBalancer(lb, "tcp"))
+		require.NoError(t, nb.LoadBalancerAddVip(lb, vip, backendA))
+		for range 2 {
+			duplicate := &ovnnb.LoadBalancerHealthCheck{
+				UUID:        ovsclient.NamedUUID(),
+				Vip:         vip,
+				ExternalIDs: map[string]string{"switch_lb_subnet": "tenant-subnet"},
+			}
+			require.NoError(t, nb.CreateLoadBalancerHealthCheck(lb, vip, duplicate))
+		}
+		require.Len(t, row(t, lb).HealthCheck, 2)
+		_, _, err := nb.GetLoadBalancerHealthCheck(lb, vip, true)
+		require.ErrorContains(t, err, "more than one health check")
+
+		// An opt-out user and its release work and leave the unowned checks.
+		require.NoError(t, nb.LoadBalancerClaimVip(lb, vip, claim(ownerB, false, backendB)))
+		require.Len(t, row(t, lb).HealthCheck, 2)
+		require.True(t, release(t, lb, vip, ownerB))
+		require.Len(t, row(t, lb).HealthCheck, 2, "unowned checks stay")
+
+		// A user that wants the check keeps one and detaches the duplicate.
+		require.NoError(t, nb.LoadBalancerClaimVip(lb, vip, claim(ownerA, true, backendA)))
+		require.NoError(t, nb.LoadBalancerClaimVip(lb, vip, claim(ownerB, true, backendB)))
+		current := row(t, lb)
+		require.Equal(t, backendA+","+backendB, current.Vips[vip])
+		require.Len(t, current.HealthCheck, 1)
+		kept := check(t, lb, vip)
+		require.NotNil(t, kept)
+		require.Equal(t, current.UUID, kept.ExternalIDs[LoadBalancerHealthCheckManagedKey])
+
+		require.True(t, release(t, lb, vip, ownerA))
+		require.NotNil(t, check(t, lb, vip), "the remaining user keeps the check")
+		require.True(t, release(t, lb, vip, ownerB))
+		current = row(t, lb)
+		require.Empty(t, current.Vips)
+		require.Empty(t, current.HealthCheck)
 	})
 
 	t.Run("a record of another UID is not released", func(t *testing.T) {

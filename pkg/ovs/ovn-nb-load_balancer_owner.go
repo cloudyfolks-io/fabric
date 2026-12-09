@@ -281,16 +281,59 @@ func (c *OVNNbClient) transactVipOwnerUpdate(u *vipOwnerUpdate) error {
 	return c.Transact("lb-vip-owner", ops)
 }
 
+// vipHealthChecks returns the health checks of the frontend that the row
+// references, the one managed for this row first. Fabric v1.2.7 could attach
+// two checks of one frontend to a row, which GetLoadBalancerHealthCheck
+// refuses: every claim and release of that frontend would fail.
+func (c *OVNNbClient) vipHealthChecks(lb *ovnnb.LoadBalancer, vip string) ([]ovnnb.LoadBalancerHealthCheck, error) {
+	if len(lb.HealthCheck) == 0 {
+		return nil, nil
+	}
+	checks, err := c.ListLoadBalancerHealthChecks(func(check *ovnnb.LoadBalancerHealthCheck) bool {
+		return check.Vip == vip && slices.Contains(lb.HealthCheck, check.UUID)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the health checks of %s on load balancer %s: %w", vip, lb.Name, err)
+	}
+	isManaged := func(check ovnnb.LoadBalancerHealthCheck) bool {
+		return check.ExternalIDs[LoadBalancerHealthCheckManagedKey] == lb.UUID
+	}
+	slices.SortFunc(checks, func(a, b ovnnb.LoadBalancerHealthCheck) int {
+		if isManaged(a) != isManaged(b) {
+			if isManaged(a) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.UUID, b.UUID)
+	})
+	return checks, nil
+}
+
 // reconcileVipHealthCheck makes the health check of the frontend follow what
 // its recorded owners want. claimed is set when the caller itself wants the
 // check: only then is a check created or an existing, unmarked one taken over.
 func (c *OVNNbClient) reconcileVipHealthCheck(u *vipOwnerUpdate, vip string, wanted, claimed bool, externals map[string]string) error {
 	lb := u.lb
-	_, check, err := c.GetLoadBalancerHealthCheck(lb.Name, vip, true)
+	checks, err := c.vipHealthChecks(lb, vip)
 	if err != nil {
 		return err
 	}
+	var check *ovnnb.LoadBalancerHealthCheck
+	if len(checks) != 0 {
+		check = &checks[0]
+	}
 	managed := check != nil && check.ExternalIDs[LoadBalancerHealthCheckManagedKey] == lb.UUID
+	if wanted && claimed && len(checks) > 1 {
+		// A live owner wants one check for exactly this frontend on exactly
+		// this row, so further checks of the frontend on the row are
+		// duplicates: detach them. The table is not a root table, so a check
+		// that no other row references goes with its last reference.
+		for _, duplicate := range checks[1:] {
+			klog.Infof("detaching duplicate health check %s of %s from load balancer %s", duplicate.UUID, vip, lb.Name)
+			u.deleteChecks = append(u.deleteChecks, duplicate.UUID)
+		}
+	}
 
 	switch {
 	case wanted && check == nil && !claimed:
