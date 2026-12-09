@@ -1564,6 +1564,20 @@ func (mr *MockLogicalSwitchPortMockRecorder) SetLogicalSwitchPortMigrateOptions(
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName)
 }
 
+// SetGatewayLogicalSwitchPortGarp mocks base method.
+func (m *MockLogicalSwitchPort) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
+func (mr *MockLogicalSwitchPortMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
+}
+
 // SetLogicalSwitchPortNatAddresses mocks base method.
 func (m *MockLogicalSwitchPort) SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error {
 	m.ctrl.T.Helper()
@@ -5918,6 +5932,20 @@ func (m *MockNbClient) SetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, 
 func (mr *MockNbClientMockRecorder) SetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, targetNodeName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockNbClient)(nil).SetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName)
+}
+
+// SetGatewayLogicalSwitchPortGarp mocks base method.
+func (m *MockNbClient) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
+func (mr *MockNbClientMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockNbClient)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
 }
 
 // SetLogicalSwitchPortNatAddresses mocks base method.

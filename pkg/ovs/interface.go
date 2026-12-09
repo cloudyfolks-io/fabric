@@ -119,6 +119,7 @@ type LogicalSwitchPort interface {
 	SetLogicalSwitchPortArpProxy(lspName string, enableArpProxy bool) error
 	SetLogicalSwitchPortArpProxyIPs(lspName, mac string, ips []string) error
 	SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error
+	SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error
 	SetLogicalSwitchPortExternalIDs(lspName string, externalIDs map[string]string) error
 	SetLogicalSwitchPortVlanTag(lspName string, vlanID int) error
 	SetLogicalSwitchPortsSecurityGroup(sgName, op string) error
