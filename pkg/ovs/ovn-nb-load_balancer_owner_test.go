@@ -257,6 +257,49 @@ func (suite *OvnClientTestSuite) testLoadBalancerVipOwnership() {
 		require.Nil(t, check(t, lb, vip))
 	})
 
+	t.Run("a check managed for another row that still uses it is not taken over", func(t *testing.T) {
+		first, second := "owner-shared-check-a", "owner-shared-check-b"
+		require.NoError(t, nb.CreateLoadBalancer(first, "tcp"))
+		require.NoError(t, nb.CreateLoadBalancer(second, "tcp"))
+		require.NoError(t, nb.LoadBalancerAddVip(first, vip, backendA))
+		require.NoError(t, nb.LoadBalancerAddVip(second, vip, backendB))
+		require.NoError(t, nb.AddLoadBalancerHealthCheck(first, vip, map[string]string{"subnet": "tenant-subnet"}))
+		shared := check(t, first, vip)
+		require.NotNil(t, shared)
+		ops, err := nb.LoadBalancerUpdateHealthCheckOp(second, []string{shared.UUID}, "insert")
+		require.NoError(t, err)
+		require.NoError(t, nb.Transact("lbhc-share", ops))
+
+		require.NoError(t, nb.LoadBalancerClaimVip(first, vip, claim(ownerA, true, backendA)))
+		firstUUID := row(t, first).UUID
+		require.Equal(t, firstUUID, check(t, first, vip).ExternalIDs[LoadBalancerHealthCheckManagedKey])
+
+		// The second row's user wants a check too, but the row that manages it
+		// still references it: the marker must not move between the rows.
+		require.NoError(t, nb.LoadBalancerClaimVip(second, vip, claim(ownerB, true, backendB)))
+		require.Equal(t, firstUUID, check(t, second, vip).ExternalIDs[LoadBalancerHealthCheckManagedKey])
+		require.NoError(t, nb.LoadBalancerClaimVip(first, vip, claim(ownerA, true, backendA)))
+		require.Equal(t, firstUUID, check(t, first, vip).ExternalIDs[LoadBalancerHealthCheckManagedKey])
+
+		// The managing row's last user leaves: the check leaves that row and
+		// stays for the row that still references it.
+		require.True(t, release(t, first, vip, ownerA))
+		require.Empty(t, row(t, first).HealthCheck)
+		require.Equal(t, []string{shared.UUID}, row(t, second).HealthCheck)
+
+		// Now nothing else references it, so the second row's user takes it over.
+		require.NoError(t, nb.LoadBalancerClaimVip(second, vip, claim(ownerB, true, backendB)))
+		secondUUID := row(t, second).UUID
+		require.Equal(t, secondUUID, check(t, second, vip).ExternalIDs[LoadBalancerHealthCheckManagedKey])
+		require.True(t, release(t, second, vip, ownerB))
+		require.Empty(t, row(t, second).HealthCheck)
+		remaining, err := nb.ListLoadBalancerHealthChecks(func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
+			return lbhc.UUID == shared.UUID
+		})
+		require.NoError(t, err)
+		require.Empty(t, remaining, "an unreferenced check is removed with its last reference")
+	})
+
 	t.Run("a mapping stays while another frontend uses the backend", func(t *testing.T) {
 		lb := "owner-mapping"
 		const other = "192.0.2.10:8443"

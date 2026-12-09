@@ -310,9 +310,27 @@ func (c *OVNNbClient) vipHealthChecks(lb *ovnnb.LoadBalancer, vip string) ([]ovn
 	return checks, nil
 }
 
+// checkManagedElsewhere reports whether the check is managed for another
+// Load_Balancer row that still references it. Such a check is not taken over:
+// the marker would move back and forth between the rows.
+func (c *OVNNbClient) checkManagedElsewhere(lb *ovnnb.LoadBalancer, check *ovnnb.LoadBalancerHealthCheck) (bool, error) {
+	marker, found := check.ExternalIDs[LoadBalancerHealthCheckManagedKey]
+	if !found || marker == lb.UUID {
+		return false, nil
+	}
+	rows, err := c.ListLoadBalancers(func(other *ovnnb.LoadBalancer) bool {
+		return other.UUID == marker && slices.Contains(other.HealthCheck, check.UUID)
+	})
+	if err != nil {
+		return false, fmt.Errorf("list the load balancer that manages health check %s: %w", check.UUID, err)
+	}
+	return len(rows) != 0, nil
+}
+
 // reconcileVipHealthCheck makes the health check of the frontend follow what
 // its recorded owners want. claimed is set when the caller itself wants the
-// check: only then is a check created or an existing, unmarked one taken over.
+// check: only then is a check created, or an existing one taken over that is
+// unmarked or whose marker names a row that no longer references it.
 func (c *OVNNbClient) reconcileVipHealthCheck(u *vipOwnerUpdate, vip string, wanted, claimed bool, externals map[string]string) error {
 	lb := u.lb
 	checks, err := c.vipHealthChecks(lb, vip)
@@ -363,6 +381,14 @@ func (c *OVNNbClient) reconcileVipHealthCheck(u *vipOwnerUpdate, vip string, wan
 		u.extra = append(u.extra, ops...)
 		u.insertChecks = append(u.insertChecks, created.UUID)
 	case wanted && !managed && claimed:
+		elsewhere, err := c.checkManagedElsewhere(lb, check)
+		if err != nil {
+			return err
+		}
+		if elsewhere {
+			klog.V(3).Infof("health check %s of %s on load balancer %s is managed for another load balancer", check.UUID, vip, lb.Name)
+			break
+		}
 		// A live owner asks for exactly this check on exactly this row.
 		klog.Infof("health check %s of %s on load balancer %s is now owner-managed", check.UUID, vip, lb.Name)
 		var mutations []model.Mutation
@@ -384,12 +410,10 @@ func (c *OVNNbClient) reconcileVipHealthCheck(u *vipOwnerUpdate, vip string, wan
 		}
 		u.extra = append(u.extra, ops...)
 	case !wanted && managed:
-		ops, err := c.Where(check).Delete()
-		if err != nil {
-			return fmt.Errorf("generate operations for deleting the health check of %s on %s: %w", vip, lb.Name, err)
-		}
+		// Detach the check instead of deleting it: the table is not a root
+		// table, so the check goes with its last reference, and a delete would
+		// fail the whole transaction while another row still references it.
 		u.deleteChecks = append(u.deleteChecks, check.UUID)
-		u.extra = append(u.extra, ops...)
 	case !wanted && check != nil:
 		klog.V(3).Infof("leaving unowned health check %s of %s on load balancer %s", check.UUID, vip, lb.Name)
 	}
