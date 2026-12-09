@@ -2064,25 +2064,25 @@ false
 "{}"
 </pre>
 </td>
-			<td>Gateways used in the pod subnet.</td>
+			<td>Gateways used in the pod subnet. Leave them empty to use the first address of each pod CIDR, which is what a custom .networking.pods.cidr needs. The controller refuses to start with a gateway outside the pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.gateways.v4</td>
 			<td>string</td>
 			<td><pre lang="json">
-"10.16.0.1"
+""
 </pre>
 </td>
-			<td>IPv4 gateway.</td>
+			<td>IPv4 gateway. Empty uses the first address of the IPv4 pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.gateways.v6</td>
 			<td>string</td>
 			<td><pre lang="json">
-"fd00:10:16::1"
+""
 </pre>
 </td>
-			<td>IPv6 gateway.</td>
+			<td>IPv6 gateway. Empty uses the first address of the IPv6 pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.mtu</td>

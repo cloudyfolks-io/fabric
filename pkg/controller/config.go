@@ -383,6 +383,15 @@ func ParseFlags() (*Configuration, error) {
 		config.NodeSwitchGateway = gw
 	}
 
+	if err := checkGatewaysInCIDR("--default-gateway", config.DefaultGateway, "--default-cidr", config.DefaultCIDR); err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+	if err := checkGatewaysInCIDR("--node-switch-gateway", config.NodeSwitchGateway, "--node-switch-cidr", config.NodeSwitchCIDR); err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+
 	if err := config.initKubeClient(); err != nil {
 		klog.Error(err)
 		return nil, err
@@ -520,5 +529,26 @@ func (config *Configuration) initKubeFactoryClient() error {
 		return err
 	}
 	config.KubeFactoryClient = kubeClient
+	return nil
+}
+
+// checkGatewaysInCIDR refuses a gateway outside its CIDR. A custom pod or join
+// CIDR installed with the gateway of the default range would otherwise create
+// a subnet that never becomes ready. Leave the gateway empty to use the first
+// address of the CIDR.
+func checkGatewaysInCIDR(gatewayFlag, gateways, cidrFlag, cidrs string) error {
+	gwList := strings.Split(gateways, ",")
+	cidrList := strings.Split(cidrs, ",")
+	if len(gwList) != len(cidrList) {
+		return fmt.Errorf("%s %q must have one address for each CIDR of %s %q", gatewayFlag, gateways, cidrFlag, cidrs)
+	}
+	for _, gw := range gwList {
+		if !util.IsValidIP(gw) {
+			return fmt.Errorf("%s %q is not an IP address", gatewayFlag, gw)
+		}
+		if !util.CIDRContainIP(cidrs, gw) {
+			return fmt.Errorf("%s %s is not inside %s %s; leave it empty to use the first address of the CIDR", gatewayFlag, gw, cidrFlag, cidrs)
+		}
+	}
 	return nil
 }

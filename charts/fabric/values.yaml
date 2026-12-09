@@ -81,15 +81,18 @@ networking:
       # @section -- Network parameters of the CNI
       v6: "fd00:10:16::/112"
     # -- Gateways used in the pod subnet.
+    # Leave them empty to use the first address of each pod CIDR, which is
+    # what a custom .networking.pods.cidr needs. The controller refuses to
+    # start with a gateway outside the pod CIDR.
     # @section -- Network parameters of the CNI
     # @default -- "{}"
     gateways:
-      # -- IPv4 gateway.
+      # -- IPv4 gateway. Empty uses the first address of the IPv4 pod CIDR.
       # @section -- Network parameters of the CNI
-      v4: "10.16.0.1"
-      # -- IPv6 gateway.
+      v4: ""
+      # -- IPv6 gateway. Empty uses the first address of the IPv6 pod CIDR.
       # @section -- Network parameters of the CNI
-      v6: "fd00:10:16::1"
+      v6: ""
     # -- Enable default gateway checks.
     # @section -- Network parameters of the CNI
     enableGatewayChecks: true
