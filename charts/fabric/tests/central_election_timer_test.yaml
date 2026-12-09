@@ -1,0 +1,26 @@
+suite: ovn-central raft election timer
+templates:
+  - central/central-deployment.yaml
+tests:
+  - it: keeps the current timer by default
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OVN_ELECTION_TIMER
+            value: "0"
+
+  - it: passes a configured timer
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      central.electionTimer: 10000
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: OVN_ELECTION_TIMER
+            value: "10000"

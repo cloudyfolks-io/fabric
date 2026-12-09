@@ -380,6 +380,15 @@ false
 			<td>Annotations to be added to all top-level ovn-central objects (resources under templates/central)</td>
 		</tr>
 		<tr>
+			<td>central.electionTimer</td>
+			<td>int</td>
+			<td><pre lang="json">
+0
+</pre>
+</td>
+			<td>Raft election timer of the OVN NB and SB databases, in milliseconds. 0 keeps the current timer: 5000 ms in the Fabric image (OVN upstream uses 1000). The leader applies a new value step by step, because a change may at most double the timer. Accepted values are 0 and 100 to 600000.</td>
+		</tr>
+		<tr>
 			<td>central.extraEnv</td>
 			<td>list</td>
 			<td><pre lang="json">

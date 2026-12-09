@@ -159,6 +159,8 @@ spec:
               value: "{{ .Values.central.ovnNorthdProbeInterval}}"
             - name: OVN_LEADER_PROBE_INTERVAL
               value: "{{ .Values.central.ovnLeaderProbeInterval }}"
+            - name: OVN_ELECTION_TIMER
+              value: "{{ .Values.central.electionTimer | int }}"
             - name: OVN_NORTHD_N_THREADS
               value: "{{ .Values.central.ovnNorthdNThreads }}"
             - name: ENABLE_COMPACT
