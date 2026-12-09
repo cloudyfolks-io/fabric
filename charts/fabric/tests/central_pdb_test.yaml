@@ -1,0 +1,43 @@
+suite: OVN central disruption budget
+templates:
+  - central/central-pdb.yaml
+tests:
+  - it: lets voluntary evictions take one raft member at a time
+    set:
+      masterNodes:
+        - "10.0.0.1"
+        - "10.0.0.2"
+        - "10.0.0.3"
+    asserts:
+      - isKind:
+          of: PodDisruptionBudget
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: ovn-central
+            app.kubernetes.io/part-of: kube-ovn
+
+  - it: is rendered for one replica so that an installer can scale afterwards
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+
+  - it: follows ovn-central into the HCP namespace
+    set:
+      central.hcp.enabled: true
+      central.hcp.namespace: hcp
+      central.hcp.nbAddress: tcp:ovn-nb.example.com:6641
+      central.hcp.sbAddress: tcp:ovn-sb.example.com:6642
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: hcp
