@@ -110,6 +110,24 @@ may add its recorded backends to a shared frontend until that Service is
 reconciled. Records of Services that no longer exist are removed by garbage
 collection at start.
 
+v1.2.7 can attach two health checks of one frontend to a row, and its
+startup garbage collection exits when it has to delete such a frontend.
+Garbage collection at start therefore keeps one check per frontend on
+every row, the one marked for the row first, and detaches the others.
+Before rolling back to v1.2.7, let the newer controller finish one start
+(`finish to gc load balancers` in its log), then check that no row has
+two checks for one `vip`. This prints nothing when the rollback is safe:
+
+    for lb in $(ovn-nbctl --bare --columns=name list Load_Balancer); do
+      for hc in $(ovn-nbctl --bare get Load_Balancer "$lb" health_check | tr -d '[],'); do
+        ovn-nbctl --bare get Load_Balancer_Health_Check "$hc" vip
+      done | sort | uniq -d | sed "s|^|$lb |"
+    done
+
+A health check marked for another row that still references it is left
+to that row. A marked check is detached, not deleted: OVSDB removes it
+with its last reference.
+
 Two things are not covered by the records and need a decision before shared
 frontends are relied on:
 
