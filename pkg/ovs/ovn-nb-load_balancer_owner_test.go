@@ -193,6 +193,43 @@ func (suite *OvnClientTestSuite) testLoadBalancerVipOwnership() {
 		require.Empty(t, current.HealthCheck)
 	})
 
+	t.Run("duplicate checks are detached so v1.2.7 can delete the frontend", func(t *testing.T) {
+		lb := "owner-duplicate-gc"
+		const single = "192.0.2.10:8443"
+		require.NoError(t, nb.CreateLoadBalancer(lb, "tcp"))
+		require.NoError(t, nb.LoadBalancerAddVip(lb, vip, backendA))
+		require.NoError(t, nb.LoadBalancerAddVip(lb, single, backendA))
+		// An opt-out user does not touch the unowned duplicates.
+		require.NoError(t, nb.LoadBalancerClaimVip(lb, vip, claim(ownerB, false, backendB)))
+		for range 2 {
+			require.NoError(t, nb.CreateLoadBalancerHealthCheck(lb, vip, &ovnnb.LoadBalancerHealthCheck{
+				UUID: ovsclient.NamedUUID(), Vip: vip, ExternalIDs: map[string]string{"switch_lb_subnet": "tenant-subnet"},
+			}))
+		}
+		require.NoError(t, nb.AddLoadBalancerHealthCheck(lb, single, map[string]string{"switch_lb_subnet": "tenant-subnet"}))
+		kept := check(t, lb, single)
+		require.Len(t, row(t, lb).HealthCheck, 3)
+		require.ErrorContains(t, nb.LoadBalancerDeleteVip(lb, vip, true), "more than one health check",
+			"the call that makes v1.2.7's startup GC exit")
+
+		detached, err := nb.LoadBalancerDetachDuplicateHealthChecks(lb)
+		require.NoError(t, err)
+		require.Equal(t, 1, detached)
+		require.Len(t, row(t, lb).HealthCheck, 2)
+		require.NotNil(t, check(t, lb, vip), "one check of the frontend stays")
+		require.Equal(t, kept.UUID, check(t, lb, single).UUID, "a frontend with one check is untouched")
+		require.Equal(t, backendB, row(t, lb).Vips[vip], "the frontend and its record stay")
+
+		// What v1.2.7's startup GC does with the frontend now succeeds.
+		require.NoError(t, nb.LoadBalancerDeleteVip(lb, vip, true))
+		detached, err = nb.LoadBalancerDetachDuplicateHealthChecks(lb)
+		require.NoError(t, err)
+		require.Zero(t, detached)
+		detached, err = nb.LoadBalancerDetachDuplicateHealthChecks("owner-no-such-row")
+		require.NoError(t, err)
+		require.Zero(t, detached)
+	})
+
 	t.Run("a record of another UID is not released", func(t *testing.T) {
 		lb := "owner-uid"
 		require.NoError(t, nb.CreateLoadBalancer(lb, "tcp"))

@@ -147,6 +147,7 @@ type LoadBalancer interface {
 	LoadBalancerDeleteVip(lbName, vip string, ignoreHealthCheck bool) error
 	LoadBalancerClaimVip(lbName, vip string, claim LoadBalancerVipClaim) error
 	LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error)
+	LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error)
 	LoadBalancerAddIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerUpdateIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerDeleteIPPortMapping(lbName, vip string) error

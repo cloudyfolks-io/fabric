@@ -189,3 +189,28 @@ func TestLoadBalancerGCScopesVIPsByVPCAndPreservesPendingMoves(t *testing.T) {
 	// rejects any LoadBalancerDeleteVip.
 	require.NoError(t, fixture.fakeController.gcLoadBalancer())
 }
+
+func TestLoadBalancerGCDetachesDuplicateHealthChecksBeforeARollback(t *testing.T) {
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs: []*fabricv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: "target"}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "target-tcp"}}},
+	})
+	require.NoError(t, err)
+	fixture.fakeController.config.EnableLb = true
+
+	// Two checks on the row may be two checks of one frontend, which v1.2.7's
+	// startup GC cannot delete: the row is handed to the duplicate cleanup.
+	fixture.mockOvnClient.EXPECT().GetLoadBalancer("target-tcp", true).Return(&ovnnb.LoadBalancer{
+		Name:        "target-tcp",
+		Vips:        map[string]string{"192.0.2.15:7000": "backend:80"},
+		HealthCheck: []string{"check-1", "check-2"},
+		ExternalIDs: map[string]string{"vendor": util.VendorTag},
+	}, nil)
+	fixture.mockOvnClient.EXPECT().LoadBalancerDetachDuplicateHealthChecks("target-tcp").Return(1, nil)
+	// A row with at most one check has no duplicates to look for.
+	fixture.mockOvnClient.EXPECT().GetLoadBalancer(gomock.Any(), true).Return(&ovnnb.LoadBalancer{
+		HealthCheck: []string{"check-3"},
+		ExternalIDs: map[string]string{"vendor": util.VendorTag},
+	}, nil).AnyTimes()
+	fixture.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).Return(nil)
+	require.NoError(t, fixture.fakeController.gcLoadBalancer())
+}

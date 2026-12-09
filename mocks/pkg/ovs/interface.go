@@ -1858,6 +1858,21 @@ func (mr *MockLoadBalancerMockRecorder) LoadBalancerExists(lbName any) *gomock.C
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerExists", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerExists), lbName)
 }
 
+// LoadBalancerDetachDuplicateHealthChecks mocks base method.
+func (m *MockLoadBalancer) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerDetachDuplicateHealthChecks", lbName)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerDetachDuplicateHealthChecks indicates an expected call of LoadBalancerDetachDuplicateHealthChecks.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
+}
+
 // LoadBalancerReleaseVip mocks base method.
 func (m *MockLoadBalancer) LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error) {
 	m.ctrl.T.Helper()
@@ -5307,6 +5322,21 @@ func (m *MockNbClient) LoadBalancerHealthCheckExists(lbName, vip string) (bool, 
 func (mr *MockNbClientMockRecorder) LoadBalancerHealthCheckExists(lbName, vip any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerHealthCheckExists", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerHealthCheckExists), lbName, vip)
+}
+
+// LoadBalancerDetachDuplicateHealthChecks mocks base method.
+func (m *MockNbClient) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerDetachDuplicateHealthChecks", lbName)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerDetachDuplicateHealthChecks indicates an expected call of LoadBalancerDetachDuplicateHealthChecks.
+func (mr *MockNbClientMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
 }
 
 // LoadBalancerReleaseVip mocks base method.

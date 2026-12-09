@@ -295,6 +295,13 @@ func (c *OVNNbClient) vipHealthChecks(lb *ovnnb.LoadBalancer, vip string) ([]ovn
 	if err != nil {
 		return nil, fmt.Errorf("list the health checks of %s on load balancer %s: %w", vip, lb.Name, err)
 	}
+	sortHealthChecks(lb, checks)
+	return checks, nil
+}
+
+// sortHealthChecks puts the check managed for the row first, then orders by
+// UUID, so that every caller keeps the same check of a frontend.
+func sortHealthChecks(lb *ovnnb.LoadBalancer, checks []ovnnb.LoadBalancerHealthCheck) {
 	isManaged := func(check ovnnb.LoadBalancerHealthCheck) bool {
 		return check.ExternalIDs[LoadBalancerHealthCheckManagedKey] == lb.UUID
 	}
@@ -307,7 +314,48 @@ func (c *OVNNbClient) vipHealthChecks(lb *ovnnb.LoadBalancer, vip string) ([]ovn
 		}
 		return strings.Compare(a.UUID, b.UUID)
 	})
-	return checks, nil
+}
+
+// LoadBalancerDetachDuplicateHealthChecks keeps one health check per frontend
+// on the row and detaches the others. Fabric v1.2.7 could attach two checks of
+// one frontend to a row; OVN needs only one, and v1.2.7 itself exits in its
+// startup garbage collection when it has to delete such a frontend, so the
+// state must not survive a run of this version that might be rolled back.
+// The check managed for the row is kept when there is one. It reports the
+// number of detached checks.
+func (c *OVNNbClient) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
+	lbVipOwnerLocks.LockKey(lbName)
+	defer func() { _ = lbVipOwnerLocks.UnlockKey(lbName) }()
+
+	lb, err := c.GetLoadBalancer(lbName, true)
+	if err != nil || lb == nil || len(lb.HealthCheck) < 2 {
+		return 0, err
+	}
+	checks, err := c.ListLoadBalancerHealthChecks(func(check *ovnnb.LoadBalancerHealthCheck) bool {
+		return slices.Contains(lb.HealthCheck, check.UUID)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("list the health checks of load balancer %s: %w", lbName, err)
+	}
+	byVip := make(map[string][]ovnnb.LoadBalancerHealthCheck)
+	for _, check := range checks {
+		byVip[check.Vip] = append(byVip[check.Vip], check)
+	}
+	u := newVipOwnerUpdate(lb)
+	for vip, group := range byVip {
+		if len(group) < 2 {
+			continue
+		}
+		sortHealthChecks(lb, group)
+		for _, duplicate := range group[1:] {
+			klog.Infof("detaching duplicate health check %s of %s from load balancer %s", duplicate.UUID, vip, lbName)
+			u.deleteChecks = append(u.deleteChecks, duplicate.UUID)
+		}
+	}
+	if err = c.transactVipOwnerUpdate(u); err != nil {
+		return 0, fmt.Errorf("detach duplicate health checks from load balancer %s: %w", lbName, err)
+	}
+	return len(u.deleteChecks), nil
 }
 
 // checkManagedElsewhere reports whether the check is managed for another

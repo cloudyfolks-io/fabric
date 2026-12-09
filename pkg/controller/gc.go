@@ -623,6 +623,13 @@ func (c *Controller) gcLoadBalancer() error {
 				if lb == nil {
 					continue
 				}
+				if len(lb.HealthCheck) > 1 {
+					// v1.2.7 crashes in its startup GC on a frontend with two
+					// checks; do not leave that state behind for a rollback.
+					if _, err := c.OVNNbClient.LoadBalancerDetachDuplicateHealthChecks(name); err != nil {
+						return fmt.Errorf("detach duplicate health checks from load balancer %s: %w", name, err)
+					}
+				}
 				recorded := ovs.LoadBalancerVipOwners(lb)
 				for socket := range lb.Vips {
 					if len(recorded[socket]) == 0 {
