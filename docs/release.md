@@ -158,6 +158,13 @@ what every existing listener that omits the setting runs with. Record the
 intended setting of each listener and set it explicitly on both sides before
 converting it.
 
+Decision for fresh installs (December 2026): Fabric keeps "omitted means
+checked", and Bedrock writes the annotation explicitly, `"true"` or `"false"`,
+for every listener. `TestHealthCheckSettingContractOnEveryPath` pins the
+contract for a `SwitchLBRule`, a `RouterLBRule`, a `LoadBalancer` with a VIP
+or an EIP frontend, and a Service annotated directly: omitted and `"true"` are
+checked, `"false"` is not, and every change reaches the generated Service.
+
 ## Gateway failover announcements
 
 The switch port that connects a VPC router to an external subnet gets
