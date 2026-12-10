@@ -2,6 +2,7 @@ package ovs
 
 import (
 	"fmt"
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,9 +35,7 @@ func TestGatewayGarpOptions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			before := make(map[string]string, len(tt.options))
-			for k, v := range tt.options {
-				before[k] = v
-			}
+			maps.Copy(before, tt.options)
 			got, changed := gatewayGarpOptions(tt.options, tt.announce)
 			require.Equal(t, tt.changed, changed)
 			require.Equal(t, tt.want, got)
