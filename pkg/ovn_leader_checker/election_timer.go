@@ -1,6 +1,7 @@
 package ovn_leader_checker
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -33,7 +34,7 @@ func validateElectionTimer(ms int) error {
 func parseElectionTimer(status string) (int, error) {
 	match := electionTimerPattern.FindStringSubmatch(status)
 	if match == nil {
-		return 0, fmt.Errorf("no election timer in cluster status")
+		return 0, errors.New("no election timer in cluster status")
 	}
 	return strconv.Atoi(match[1])
 }

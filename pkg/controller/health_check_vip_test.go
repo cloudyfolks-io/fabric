@@ -62,7 +62,8 @@ func TestHealthCheckVIPSurvivesOnlyWhileUsed(t *testing.T) {
 			require.True(t, matches(&remaining))
 			require.False(t, matches(&ovnnb.LoadBalancerHealthCheck{}))
 			return []ovnnb.LoadBalancerHealthCheck{remaining}, nil
-		})
+		},
+	)
 	require.NoError(t, controller.gcProbeVIP(subnet))
 	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
 	require.NoError(t, err)

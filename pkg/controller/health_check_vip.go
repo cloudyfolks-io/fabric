@@ -86,7 +86,8 @@ func (c *Controller) getHealthCheckVip(subnet, frontendIP string, service *corev
 	vips := c.config.FabricClient.FabricV1().Vips()
 	key := cache.MetaObjectToName(service).String()
 	vip, err := vips.Get(ctx, subnet, metav1.GetOptions{})
-	if k8serrors.IsNotFound(err) {
+	switch {
+	case k8serrors.IsNotFound(err):
 		users, err := json.Marshal(map[string]types.UID{key: service.UID})
 		if err != nil {
 			return "", err
@@ -102,9 +103,9 @@ func (c *Controller) getHealthCheckVip(subnet, frontendIP string, service *corev
 		if err != nil {
 			return "", err
 		}
-	} else if err != nil {
+	case err != nil:
 		return "", err
-	} else {
+	default:
 		if !vip.DeletionTimestamp.IsZero() || vip.Spec.Subnet != subnet {
 			return "", fmt.Errorf("health-check VIP %s is terminating or belongs to a different subnet", subnet)
 		}
