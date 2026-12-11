@@ -100,6 +100,15 @@ func TestLeaderElectionConfigurationValidation(t *testing.T) {
 			},
 			errorString: "--leader-elect-renew-deadline must be greater than --leader-elect-retry-period multiplied by 1.2",
 		},
+		{
+			name: "a leader that cannot renew must stop before the lease expires",
+			config: LeaderElectionConfiguration{
+				LeaseDuration: 30 * time.Second,
+				RenewDeadline: 25 * time.Second,
+				RetryPeriod:   5 * time.Second,
+			},
+			errorString: "--leader-elect-lease-duration must be greater than --leader-elect-renew-deadline plus --leader-elect-retry-period",
+		},
 	}
 
 	for _, tt := range tests {

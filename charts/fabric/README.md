@@ -906,7 +906,7 @@ false
 }
 </pre>
 </td>
-			<td>Leader election timing configuration.</td>
+			<td>Leader election timing configuration. The lease duration must be greater than the renew deadline plus the retry period, so that a leader that cannot renew stops before another replica takes the lease.</td>
 		</tr>
 		<tr>
 			<td>controller.leaderElection.leaseDuration</td>

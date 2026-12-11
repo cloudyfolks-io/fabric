@@ -804,7 +804,7 @@ monitor:
 # @section -- fabric-controller configuration
 # @default -- "{}"
 controller:
-  # -- Leader election timing configuration.
+  # -- Leader election timing configuration. The lease duration must be greater than the renew deadline plus the retry period, so that a leader that cannot renew stops before another replica takes the lease.
   # @section -- fabric-controller configuration
   leaderElection:
     # -- Duration non-leader candidates wait after observing a renewal before attempting to acquire leadership. Empty uses the controller default of 30s.

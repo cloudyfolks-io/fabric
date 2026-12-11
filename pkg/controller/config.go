@@ -66,6 +66,13 @@ func (config LeaderElectionConfiguration) validate() error {
 	if config.RenewDeadline <= time.Duration(leaderelection.JitterFactor*float64(config.RetryPeriod)) {
 		return fmt.Errorf("--leader-elect-renew-deadline must be greater than --leader-elect-retry-period multiplied by %.1f", leaderelection.JitterFactor)
 	}
+	// A leader that cannot renew gives up one retry period plus the renew
+	// deadline after its last renewal. The other candidates take the Lease
+	// one lease duration after they saw that renewal, so the leader must have
+	// stopped by then.
+	if config.RenewDeadline+config.RetryPeriod >= config.LeaseDuration {
+		return errors.New("--leader-elect-lease-duration must be greater than --leader-elect-renew-deadline plus --leader-elect-retry-period")
+	}
 	return nil
 }
 
