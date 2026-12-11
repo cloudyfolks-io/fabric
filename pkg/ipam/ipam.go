@@ -222,6 +222,25 @@ func (ipam *IPAM) ReleaseAddressByNic(podName, nicName, subnetName string) {
 	}
 }
 
+// ReleaseMatchingPodAddresses releases only matching NICs owned by the pod key in the specified subnet.
+func (ipam *IPAM) ReleaseMatchingPodAddresses(podName, subnetName string, matches func(string) bool) {
+	ipam.mutex.Lock()
+	defer ipam.mutex.Unlock()
+
+	subnet := ipam.Subnets[subnetName]
+	if subnet == nil {
+		return
+	}
+	subnet.Mutex.Lock()
+	defer subnet.Mutex.Unlock()
+	for _, nic := range subnet.PodToNicList[podName] {
+		if matches(nic) {
+			subnet.releaseAddr(podName, nic)
+			subnet.popPodNic(podName, nic)
+		}
+	}
+}
+
 func (ipam *IPAM) AddOrUpdateSubnet(name, cidrStr, gw string, excludeIps []string) error {
 	if cidrStr == "" {
 		ipam.mutex.Lock()

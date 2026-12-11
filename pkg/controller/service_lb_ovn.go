@@ -478,7 +478,7 @@ func (c *Controller) ensureOvnLbSvcEip(svc *corev1.Service, pool *fabricv1.LoadB
 					vipPorts = append(vipPorts, util.JoinHostPort(ip, port.Port))
 				}
 			}
-			if err = c.cleanupRouterLBVips(nil, vipPorts); err != nil {
+			if err = c.releaseServiceFrontends(nil, vipPorts, cache.MetaObjectToName(svc).String(), svc.UID); err != nil {
 				klog.Error(err)
 				return nil, err
 			}
@@ -809,7 +809,7 @@ func (c *Controller) releaseOvnLbSvc(rel *ovnLbSvcRelease) error {
 		return err
 	}
 
-	if err = c.cleanupRouterLBVips(vpcLBNames, vipPorts); err != nil {
+	if err = c.releaseServiceFrontends(vpcLBNames, vipPorts, rel.key, rel.uid); err != nil {
 		klog.Error(err)
 		return err
 	}

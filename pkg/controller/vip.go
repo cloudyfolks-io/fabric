@@ -24,7 +24,13 @@ import (
 )
 
 func (c *Controller) enqueueAddVirtualIP(obj any) {
-	key := cache.MetaObjectToName(obj.(*fabricv1.Vip)).String()
+	vip := obj.(*fabricv1.Vip)
+	key := cache.MetaObjectToName(vip).String()
+	if isManagedProbeVIP(vip) && !vip.DeletionTimestamp.IsZero() {
+		klog.Infof("resume cleanup for probe vip %s", key)
+		c.updateVirtualIPQueue.Add(key)
+		return
+	}
 	klog.Infof("enqueue add vip %s", key)
 	c.addVirtualIPQueue.Add(key)
 }
@@ -78,6 +84,19 @@ func (c *Controller) handleAddVirtualIP(key string) error {
 		}
 		klog.Error(err)
 		return err
+	}
+	if isManagedProbeVIP(cachedVip) && cachedVip.Status.Mac == "" {
+		// Collection can start before allocation. Do not rely on the informer snapshot.
+		c.subnetKeyMutex.LockKey(key)
+		defer func() { _ = c.subnetKeyMutex.UnlockKey(key) }()
+		cachedVip, err = c.liveProbeVIP(cachedVip)
+		if err != nil || cachedVip == nil || !cachedVip.DeletionTimestamp.IsZero() {
+			return err
+		}
+		cachedVip, err = c.ensureProbeVIPFinalizer(cachedVip)
+		if err != nil {
+			return err
+		}
 	}
 	if cachedVip.Status.Mac != "" {
 		if cachedVip.Spec.Type == util.SwitchLBRuleVip {
@@ -174,6 +193,9 @@ func (c *Controller) handleUpdateVirtualIP(key string) error {
 	vip := cachedVip.DeepCopy()
 
 	if !vip.DeletionTimestamp.IsZero() {
+		if isManagedProbeVIP(vip) {
+			return c.handleDelProbeVIP(vip)
+		}
 		klog.Infof("handle deleting vip %s", vip.Name)
 
 		if vip.Spec.Type != "" {

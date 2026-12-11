@@ -602,6 +602,11 @@ func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, custVpcEnableExt
 		return err
 	}
 
+	if err := c.reconcileVpcExternalGarp(vpc); err != nil {
+		klog.Errorf("failed to reconcile gateway failover announcements for vpc %s: %v", vpc.Name, err)
+		return err
+	}
+
 	if err := c.reconcileVpcDynamicRoutingLrpOptions(vpc); err != nil {
 		klog.Errorf("failed to reconcile dynamic routing lrp options for vpc %s: %v", vpc.Name, err)
 		return err
@@ -1306,6 +1311,35 @@ func (c *Controller) reconcileVpcExternalGatewayChassis(vpc *fabricv1.Vpc) error
 		}
 		if err != nil {
 			klog.Errorf("failed to update gateway chassis of lrp %s: %v", lrpName, err)
+			return err
+		}
+	}
+	return nil
+}
+
+// vpcAnnouncesNatAddressesOnFailover reports whether the switch ports that
+// peer with the external gateway ports of a VPC send gratuitous ARPs for the
+// VPC's NAT addresses. That is the case in l2 mode: the EIP, FIP and SNAT
+// addresses live on the external VLAN, and after a gateway failover the ToR
+// switches must learn their new location at once instead of after their FDB
+// ages out. A VPC with dynamic routing announces its addresses with BGP and is
+// left alone.
+func vpcAnnouncesNatAddressesOnFailover(vpc *fabricv1.Vpc) bool {
+	return !vpc.Spec.DynamicRouting.IsEnabled()
+}
+
+// reconcileVpcExternalGarp sets the failover announcement on every external
+// switch port of the VPC. It runs on every VPC sync, so routers created by an
+// older release get the option at the first sync after the upgrade.
+func (c *Controller) reconcileVpcExternalGarp(vpc *fabricv1.Vpc) error {
+	if !vpc.Spec.EnableExternal {
+		return nil
+	}
+	announce := vpcAnnouncesNatAddressesOnFailover(vpc)
+	for _, subnet := range vpcExternalSubnets(vpc, c.config.ExternalGatewaySwitch) {
+		lspName := fmt.Sprintf("%s-%s", subnet, vpc.Name)
+		if err := c.OVNNbClient.SetGatewayLogicalSwitchPortGarp(lspName, announce); err != nil {
+			klog.Errorf("failed to set gateway announcement on lsp %s: %v", lspName, err)
 			return err
 		}
 	}

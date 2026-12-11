@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -150,7 +149,6 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	)
 
 	annotationVips := serviceAnnotationVips(svc)
-	cleanDisabledHealthCheck := serviceHealthChecksDisabled(svc) && svc.Annotations[util.SwitchLBRuleVipsAnnotation] != ""
 	lbVips := getVipIps(svc)
 	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 		annotationVips = splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation])
@@ -221,6 +219,22 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		}
 	}
 
+	if !ignoreHealthCheck {
+		c.subnetKeyMutex.LockKey(subnetName)
+		defer func() { _ = c.subnetKeyMutex.UnlockKey(subnetName) }()
+		// Recheck after taking the lock: cleanup may have observed a newer opt-out.
+		current, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+		if errors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.UID != svc.UID || current.ResourceVersion != svc.ResourceVersion {
+			return fmt.Errorf("service %s changed before its health checks could be applied", key)
+		}
+	}
+
 	for _, lbVip := range lbVips {
 		skipHealthCheck := ignoreHealthCheck || !slices.Contains(annotationVips, lbVip)
 		for _, port := range svc.Spec.Ports {
@@ -243,44 +257,38 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 				ipPortMapping, externals map[string]string
 			)
 
-			if !skipHealthCheck {
-				if checkIP, err = c.getHealthCheckVip(subnetName, lbVip); err != nil {
-					klog.Error(err)
-					return err
-				}
-				externals = map[string]string{
-					util.SwitchLBRuleSubnet: subnetName,
-				}
-			}
-
-			if isPreferLocalBackend {
-				checkIP = util.MasqueradeCheckIP
-			}
-
 			backends = c.getEndpointBackend(endpointSlices, port, lbVip)
-
-			if !skipHealthCheck || isPreferLocalBackend {
-				ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
-				if err != nil {
-					err := fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
-					return err
-				}
-			}
-
 			if len(backends) != 0 {
-				vip = util.JoinHostPort(lbVip, port.Port)
-				klog.Infof("add vip endpoint %s, backends %v to LB %s", vip, backends, lb)
-				if err = c.OVNNbClient.LoadBalancerAddVip(lb, vip, backends...); err != nil {
-					klog.Errorf("failed to add vip %s with backends %s to LB %s: %v", lbVip, backends, lb, err)
-					return err
+				if !skipHealthCheck {
+					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
+						return err
+					}
+					externals = map[string]string{util.SwitchLBRuleSubnet: subnetName}
 				}
-				if cleanDisabledHealthCheck && !isPreferLocalBackend && slices.Contains(annotationVips, lbVip) {
-					if err = c.OVNNbClient.DeleteLoadBalancerHealthCheck(lb, vip); err != nil {
-						return err
+				if isPreferLocalBackend {
+					checkIP = util.MasqueradeCheckIP
+				}
+				if !skipHealthCheck || isPreferLocalBackend {
+					ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
+					if err != nil {
+						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
 					}
-					if err = c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb, vip); err != nil {
-						return err
-					}
+				}
+				vip = util.JoinHostPort(lbVip, port.Port)
+				klog.Infof("claim vip endpoint %s with backends %v on LB %s for service %s", vip, backends, lb, key)
+				// The claim records this Service as a user of the frontend on this
+				// row. Other users keep their backends, and the check stays while
+				// any of them wants it: an opt-out only withdraws this Service.
+				if err = c.OVNNbClient.LoadBalancerClaimVip(lb, vip, ovs.LoadBalancerVipClaim{
+					Owner:                  key,
+					UID:                    string(svc.UID),
+					Backends:               backends,
+					HealthCheck:            !skipHealthCheck,
+					IPPortMappings:         ipPortMapping,
+					HealthCheckExternalIDs: externals,
+				}); err != nil {
+					klog.Errorf("failed to claim vip %s with backends %s on LB %s: %v", lbVip, backends, lb, err)
+					return err
 				}
 				if isPreferLocalBackend &&
 					svc.Spec.Type == v1.ServiceTypeLoadBalancer &&
@@ -297,34 +305,15 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 						return fmt.Errorf("couldn't mark external local vip %s on LB %s: %w", vip, lb, err)
 					}
 				}
-
-				if isPreferLocalBackend && len(ipPortMapping) != 0 {
-					if err = c.OVNNbClient.LoadBalancerUpdateIPPortMapping(lb, vip, ipPortMapping); err != nil {
-						klog.Errorf("failed to update ip port mapping %s for vip %s to LB %s: %v", ipPortMapping, vip, lb, err)
-						return err
-					}
-				}
-
-				if !skipHealthCheck {
-					klog.Infof("add health check ip port mapping %v to LB %s", ipPortMapping, lb)
-					if err = c.OVNNbClient.LoadBalancerAddHealthCheck(lb, vip, skipHealthCheck, ipPortMapping, externals); err != nil {
-						klog.Errorf("failed to add health check for vip %s with ip port mapping %s to LB %s: %v", lbVip, ipPortMapping, lb, err)
-						return err
-					}
-				}
 			} else {
 				vip = util.JoinHostPort(lbVip, port.Port)
-				klog.V(3).Infof("delete vip endpoint %s from LB %s", vip, lb)
-				if err = c.OVNNbClient.LoadBalancerDeleteVip(lb, vip, true); err != nil {
-					klog.Errorf("failed to delete vip endpoint %s from LB %s: %v", vip, lb, err)
+				klog.V(3).Infof("release vip endpoint %s on LB %s for service %s", vip, lb, key)
+				// Without backends this Service only withdraws its own record. A
+				// frontend that other Services use, or that carries no record of
+				// this Service, is not deleted.
+				if _, err = c.OVNNbClient.LoadBalancerReleaseVip(lb, vip, key, string(svc.UID)); err != nil {
+					klog.Errorf("failed to release vip endpoint %s on LB %s: %v", vip, lb, err)
 					return err
-				}
-
-				if c.config.EnableOVNLBPreferLocal {
-					if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb, vip); err != nil {
-						klog.Errorf("failed to delete ip port mapping for vip %s from LB %s: %v", vip, lb, err)
-						return err
-					}
 				}
 			}
 		}
@@ -558,6 +547,14 @@ func (c *Controller) enqueueStaticEndpointUpdateInNamespace(namespace string) {
 	}
 }
 
+// serviceHealthChecksDisabled is the one place that defines Fabric's default:
+// checks are off only for the literal "false". A missing, empty or any other
+// value leaves them on, and they are then programmed for the IPv4 addresses of
+// a SwitchLBRule or RouterLBRule frontend once the Service has backends. The
+// LoadBalancer, SwitchLBRule and RouterLBRule handlers forward the annotation
+// only when it is not empty, so an omitted setting stays omitted all the way.
+// Do not change this default without recording the intent of every existing
+// listener: see "Health-check default" in docs/release.md.
 func serviceHealthChecksDisabled(service *v1.Service) bool {
 	if service.Annotations != nil && service.Annotations[util.ServiceHealthCheck] == "false" {
 		return true
@@ -738,66 +735,6 @@ func (c *Controller) findVpcAndSubnetWithNoTargets(endpointSlices []*discoveryv1
 	}
 
 	return vpcName, subnetName
-}
-
-func (c *Controller) getHealthCheckVip(subnetName, lbVip string) (string, error) {
-	var (
-		needCreateHealthCheckVip bool
-		checkVip                 *fabricv1.Vip
-		checkIP                  string
-		err                      error
-	)
-	vipName := subnetName
-	checkVip, err = c.virtualIpsLister.Get(vipName)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			needCreateHealthCheckVip = true
-		} else {
-			klog.Errorf("failed to get health check vip %s, %v", vipName, err)
-			return "", err
-		}
-	}
-	if needCreateHealthCheckVip {
-		vip := &fabricv1.Vip{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: vipName,
-			},
-			Spec: fabricv1.VipSpec{
-				Subnet: subnetName,
-			},
-		}
-		if _, err = c.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip, metav1.CreateOptions{}); err != nil {
-			klog.Errorf("failed to create health check vip %s, %v", vipName, err)
-			return "", err
-		}
-
-		time.Sleep(1 * time.Second)
-		checkVip, err = c.virtualIpsLister.Get(vipName)
-		if err != nil {
-			klog.Errorf("failed to get health check vip %s, %v", vipName, err)
-			return "", err
-		}
-	}
-
-	if checkVip.Status.V4ip == "" && checkVip.Status.V6ip == "" {
-		err = fmt.Errorf("vip %s is not ready", vipName)
-		klog.Error(err)
-		return "", err
-	}
-
-	switch util.CheckProtocol(lbVip) {
-	case fabricv1.ProtocolIPv4:
-		checkIP = checkVip.Status.V4ip
-	case fabricv1.ProtocolIPv6:
-		checkIP = checkVip.Status.V6ip
-	}
-	if checkIP == "" {
-		err = fmt.Errorf("failed to get health check vip subnet %s", vipName)
-		klog.Error(err)
-		return "", err
-	}
-
-	return checkIP, nil
 }
 
 func (c *Controller) getEndpointBackend(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) (backends []string) {

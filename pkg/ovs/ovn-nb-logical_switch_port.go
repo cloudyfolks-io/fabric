@@ -437,7 +437,7 @@ func (c *OVNNbClient) SetLogicalSwitchPortNatAddresses(lspName, natAddresses str
 		klog.Error(err)
 		return err
 	}
-	if lsp.Options["nat-addresses"] == natAddresses {
+	if lsp.Options["nat-addresses"] == natAddresses && (natAddresses != NatAddressesRouter || lsp.Options[ExcludeLBVipsFromGarpOption] == "") {
 		return nil
 	}
 	if lsp.Options == nil {
@@ -446,6 +446,12 @@ func (c *OVNNbClient) SetLogicalSwitchPortNatAddresses(lspName, natAddresses str
 	lsp.Options["nat-addresses"] = natAddresses
 	if natAddresses == "" {
 		delete(lsp.Options, "nat-addresses")
+	}
+	// An explicit request announces every router address, load balancer
+	// addresses included: drop the exclusion that the gateway failover
+	// announcement adds when it turns nat-addresses on by itself.
+	if natAddresses == NatAddressesRouter {
+		delete(lsp.Options, ExcludeLBVipsFromGarpOption)
 	}
 
 	op, err := c.UpdateLogicalSwitchPortOp(lsp, &lsp.Options)
@@ -456,6 +462,86 @@ func (c *OVNNbClient) SetLogicalSwitchPortNatAddresses(lspName, natAddresses str
 	if err := c.Transact("lsp-update", op); err != nil {
 		klog.Error(err)
 		return fmt.Errorf("failed to set logical switch port option nat-addresses %w", err)
+	}
+	return nil
+}
+
+const (
+	// NatAddressesOption makes ovn-controller send gratuitous ARPs for the
+	// addresses of the peer router from the chassis that hosts its gateway.
+	NatAddressesOption = "nat-addresses"
+	// NatAddressesRouter announces the router port address and every NAT and
+	// load balancer address of the router.
+	NatAddressesRouter = "router"
+	// ExcludeLBVipsFromGarpOption keeps load balancer addresses out of the
+	// gratuitous ARPs that nat-addresses=router sends.
+	ExcludeLBVipsFromGarpOption = "exclude-lb-vips-from-garp"
+)
+
+// gatewayGarpOptions returns the options of the switch port that peers with a
+// router gateway port, with the failover announcement of the router's NAT
+// addresses turned on or off, and whether anything changed.
+//
+// Turning it on sets nat-addresses=router together with
+// exclude-lb-vips-from-garp=true, so that only the router port address and
+// the NAT addresses (EIP, FIP, SNAT) are announced, never the load balancer
+// addresses attached to the router. The exclusion also marks the setting as
+// ours. A port that already has nat-addresses, for example "router" without
+// the exclusion written for a LoadBalancerPool in l2 mode, or an explicit
+// address list, is left as it is.
+//
+// Turning it off removes the setting only when it carries our mark, so a
+// setting written by someone else stays in place.
+func gatewayGarpOptions(options map[string]string, announce bool) (map[string]string, bool) {
+	current, set := options[NatAddressesOption]
+	ours := current == NatAddressesRouter && options[ExcludeLBVipsFromGarpOption] == "true"
+	if announce {
+		if set {
+			return options, false
+		}
+		updated := maps.Clone(options)
+		if updated == nil {
+			updated = make(map[string]string, 2)
+		}
+		updated[NatAddressesOption] = NatAddressesRouter
+		updated[ExcludeLBVipsFromGarpOption] = "true"
+		return updated, true
+	}
+	if !ours {
+		return options, false
+	}
+	updated := maps.Clone(options)
+	delete(updated, NatAddressesOption)
+	delete(updated, ExcludeLBVipsFromGarpOption)
+	return updated, true
+}
+
+// SetGatewayLogicalSwitchPortGarp turns the failover announcement of a router
+// gateway's NAT addresses on or off on the switch port that peers with the
+// gateway port. See gatewayGarpOptions for which settings it touches. A
+// missing port is not an error: the gateway is not connected yet.
+func (c *OVNNbClient) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	lsp, err := c.GetLogicalSwitchPort(lspName, true)
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("get logical switch port %s: %w", lspName, err)
+	}
+	if lsp == nil {
+		return nil
+	}
+	options, changed := gatewayGarpOptions(lsp.Options, announce)
+	if !changed {
+		return nil
+	}
+	lsp.Options = options
+	op, err := c.UpdateLogicalSwitchPortOp(lsp, &lsp.Options)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	if err := c.Transact("lsp-update", op); err != nil {
+		klog.Error(err)
+		return fmt.Errorf("set gateway announcement options of logical switch port %s: %w", lspName, err)
 	}
 	return nil
 }

@@ -643,7 +643,7 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 
 	patch := util.KVPatch{}
 	for _, podNet := range needAllocatePodNets {
-		v4IP, v6IP, mac, subnet, err := c.acquireAddress(pod, podNet)
+		v4IP, v6IP, mac, subnet, err := c.acquireUnownedAddress(pod, podNet)
 		if err != nil {
 			c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", "stage=acquireAddress error=%v", err)
 			klog.Error(err)

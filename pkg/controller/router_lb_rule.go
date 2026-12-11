@@ -13,6 +13,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -22,6 +23,7 @@ import (
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -260,21 +262,27 @@ func (c *Controller) attachVpcLBsToRouter(vpcName string) error {
 	return nil
 }
 
-func (c *Controller) cleanupRouterLBVips(vpcLBNames set.Set[string], vips []string) error {
-	if len(vips) == 0 {
+// releaseServiceFrontends withdraws one Service from the given frontends. With
+// lbNames it looks at those rows only; without, at every row that carries a
+// record of this Service for one of the frontends. Nothing is deleted by
+// address and port alone: rows of other protocols, other VPCs or other users
+// hold no record of this Service and stay as they are.
+func (c *Controller) releaseServiceFrontends(lbNames set.Set[string], vips []string, owner string, uid types.UID) error {
+	if len(vips) == 0 || owner == "" || uid == "" {
 		return nil
 	}
 
-	lbNames := vpcLBNames
 	if lbNames == nil {
 		lbs, err := c.OVNNbClient.ListLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
+			owners := ovs.LoadBalancerVipOwners(lb)
 			return slices.ContainsFunc(vips, func(vip string) bool {
-				_, ok := lb.Vips[vip]
-				return ok
+				return slices.ContainsFunc(owners[vip], func(recorded ovs.LoadBalancerVipOwner) bool {
+					return recorded.Owner == owner && recorded.UID == string(uid)
+				})
 			})
 		})
 		if err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to list LBs for vips %v: %v", vips, err)
+			klog.Errorf("failed to list LBs used by %s: %v", owner, err)
 			return err
 		}
 		lbNames = set.New[string]()
@@ -283,91 +291,11 @@ func (c *Controller) cleanupRouterLBVips(vpcLBNames set.Set[string], vips []stri
 		}
 	}
 
-	for _, lbName := range lbNames.UnsortedList() {
+	for _, lbName := range lbNames.SortedList() {
 		for _, vip := range vips {
-			if e := c.OVNNbClient.LoadBalancerDeleteVip(lbName, vip, true); e != nil && !k8serrors.IsNotFound(e) {
-				klog.Errorf("failed to delete vip %s from LB %s: %v", vip, lbName, e)
-				return e
-			}
-		}
-	}
-
-	lbhcs, err := c.OVNNbClient.ListLoadBalancerHealthChecks(
-		func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-			return slices.Contains(vips, lbhc.Vip)
-		},
-	)
-	if err != nil && !k8serrors.IsNotFound(err) {
-		klog.Errorf("failed to list LBHC for vips %v: %v", vips, err)
-		return err
-	}
-
-	vipSubnets := make(map[string]struct{})
-	lbhcUUIDsToDelete := set.New[string]()
-	for _, lbhc := range lbhcs {
-		lbs, e := c.OVNNbClient.ListLoadBalancers(
-			func(lb *ovnnb.LoadBalancer) bool {
-				return slices.Contains(lb.HealthCheck, lbhc.UUID)
-			},
-		)
-		if e != nil && !k8serrors.IsNotFound(e) {
-			klog.Errorf("failed to list LBs for LBHC %s: %v", lbhc.Vip, e)
-			return e
-		}
-
-		belongsToThisVpc := false
-		referencedByOtherVpc := false
-		for _, lb := range lbs {
-			if vpcLBNames != nil && !vpcLBNames.Has(lb.Name) {
-				referencedByOtherVpc = true
-				continue
-			}
-			belongsToThisVpc = true
-
-			if e = c.OVNNbClient.LoadBalancerDeleteHealthCheck(lb.Name, lbhc.UUID); e != nil && !k8serrors.IsNotFound(e) {
-				klog.Errorf("failed to delete LBHC %s from LB %s: %v", lbhc.Vip, lb.Name, e)
-				return e
-			}
-			if e = c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb.Name, lbhc.Vip); e != nil && !k8serrors.IsNotFound(e) {
-				klog.Errorf("failed to delete IP port mapping %s from LB %s: %v", lbhc.Vip, lb.Name, e)
-				return e
-			}
-		}
-
-		if (belongsToThisVpc || vpcLBNames == nil) && !referencedByOtherVpc {
-			lbhcUUIDsToDelete.Insert(lbhc.UUID)
-		}
-		if belongsToThisVpc || vpcLBNames == nil {
-			if vip, ex := lbhc.ExternalIDs[util.SwitchLBRuleSubnet]; ex && vip != "" {
-				vipSubnets[vip] = struct{}{}
-			}
-		}
-	}
-
-	if lbhcUUIDsToDelete.Len() > 0 {
-		if err = c.OVNNbClient.DeleteLoadBalancerHealthChecks(
-			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhcUUIDsToDelete.Has(lbhc.UUID)
-			},
-		); err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to delete LBHCs for vips %v: %v", vips, err)
-			return err
-		}
-	}
-
-	for vip := range vipSubnets {
-		remaining, e := c.OVNNbClient.ListLoadBalancerHealthChecks(
-			func(lbhc *ovnnb.LoadBalancerHealthCheck) bool {
-				return lbhc.ExternalIDs[util.SwitchLBRuleSubnet] == vip
-			},
-		)
-		if e != nil && !k8serrors.IsNotFound(e) {
-			klog.Errorf("failed to list remaining LBHCs for health-check vip %s: %v", vip, e)
-			continue
-		}
-		if len(remaining) == 0 {
-			if e = c.config.FabricClient.FabricV1().Vips().Delete(context.Background(), vip, metav1.DeleteOptions{}); e != nil && !k8serrors.IsNotFound(e) {
-				klog.Errorf("failed to delete health-check vip %s: %v", vip, e)
+			if _, err := c.OVNNbClient.LoadBalancerReleaseVip(lbName, vip, owner, string(uid)); err != nil && !k8serrors.IsNotFound(err) {
+				klog.Errorf("failed to release vip %s on LB %s for %s: %v", vip, lbName, owner, err)
+				return err
 			}
 		}
 	}
@@ -540,9 +468,13 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 
 	svcName := generateRlrSvcName(info.Name)
 
-	var vips []string
+	var (
+		vips     []string
+		ownerUID types.UID
+	)
 	vpcForRlr := ""
 	if svc, e := c.servicesLister.Services(info.Namespace).Get(svcName); e == nil {
+		ownerUID = svc.UID
 		if vipAnnotation := svc.Annotations[util.RouterLBRuleVipsAnnotation]; vipAnnotation != "" {
 			for ip := range strings.SplitSeq(vipAnnotation, ",") {
 				ip = strings.TrimSpace(ip)
@@ -604,8 +536,10 @@ func (c *Controller) handleDelRouterLBRule(info *RouterLBRuleInfo) error {
 		}
 	}
 
-	if err := c.cleanupRouterLBVips(vpcLBNames, vips); err != nil {
-		klog.Errorf("failed to clean up LB vips for RLR %s: %v", info.Name, err)
+	// Without the generated Service there is no owner to release for. Its own
+	// deletion event releases whatever it recorded.
+	if err := c.releaseServiceFrontends(vpcLBNames, vips, info.Namespace+"/"+svcName, ownerUID); err != nil {
+		klog.Errorf("failed to release LB vips for RLR %s: %v", info.Name, err)
 		return err
 	}
 
@@ -674,6 +608,9 @@ func generateRlrHeadlessService(rlr *fabricv1.RouterLBRule, oldSvc *corev1.Servi
 		svc = oldSvc.DeepCopy()
 		if svc.Annotations == nil {
 			svc.Annotations = map[string]string{}
+		}
+		if _, configured := annotations[util.ServiceHealthCheck]; !configured {
+			delete(svc.Annotations, util.ServiceHealthCheck)
 		}
 		maps.Copy(svc.Annotations, annotations)
 		svc.Spec.Ports = ports

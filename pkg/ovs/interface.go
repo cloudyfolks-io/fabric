@@ -119,6 +119,7 @@ type LogicalSwitchPort interface {
 	SetLogicalSwitchPortArpProxy(lspName string, enableArpProxy bool) error
 	SetLogicalSwitchPortArpProxyIPs(lspName, mac string, ips []string) error
 	SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error
+	SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error
 	SetLogicalSwitchPortExternalIDs(lspName string, externalIDs map[string]string) error
 	SetLogicalSwitchPortVlanTag(lspName string, vlanID int) error
 	SetLogicalSwitchPortsSecurityGroup(sgName, op string) error
@@ -145,6 +146,9 @@ type LoadBalancer interface {
 	SetLoadBalancerPreferLocalBackend(lbName string, preferLocalBackend bool) error
 	SetLoadBalancerHairpinSNATIP(lbName, hairpinSNATIP string) error
 	LoadBalancerDeleteVip(lbName, vip string, ignoreHealthCheck bool) error
+	LoadBalancerClaimVip(lbName, vip string, claim LoadBalancerVipClaim) error
+	LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error)
+	LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error)
 	LoadBalancerAddIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerUpdateIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerDeleteIPPortMapping(lbName, vip string) error

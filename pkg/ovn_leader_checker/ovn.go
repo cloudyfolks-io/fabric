@@ -55,6 +55,7 @@ type Configuration struct {
 	KubeClient                  kubernetes.Interface
 	ProbeInterval               int
 	EnableCompact               bool
+	ElectionTimer               int
 	IsICDBServer                bool
 	localAddress                string
 	remoteAddresses             []string
@@ -82,6 +83,7 @@ func ParseFlags() (*Configuration, error) {
 		argKubeConfigFile = pflag.String("kubeconfig", "", "Path to kubeconfig file with authorization and master location information. If not set use the inCluster token.")
 		argProbeInterval  = pflag.Int("probeInterval", DefaultProbeInterval, "interval of probing leader in seconds")
 		argEnableCompact  = pflag.Bool("enableCompact", true, "is enable compact")
+		argElectionTimer  = pflag.Int("electionTimer", 0, "raft election timer of the NB and SB databases in milliseconds, applied by the leader; 0 keeps the current timer")
 		argIsICDBServer   = pflag.Bool("isICDBServer", false, "is ic db server")
 		localAddress      = pflag.String("localAddress", podIP, "local ovsdb server address")
 		remoteAddresses   = pflag.StringSlice("remoteAddresses", nil, "remote ovsdb server addresses")
@@ -108,6 +110,10 @@ func ParseFlags() (*Configuration, error) {
 		return nil, err
 	}
 
+	if err := validateElectionTimer(*argElectionTimer); err != nil {
+		return nil, err
+	}
+
 	singleReplica := true
 	for _, addr := range *remoteAddresses {
 		if addr != "" {
@@ -120,6 +126,7 @@ func ParseFlags() (*Configuration, error) {
 		KubeConfigFile: *argKubeConfigFile,
 		ProbeInterval:  *argProbeInterval,
 		EnableCompact:  *argEnableCompact,
+		ElectionTimer:  *argElectionTimer,
 		IsICDBServer:   *argIsICDBServer,
 		localAddress:   *localAddress,
 		remoteAddresses: slices.DeleteFunc(*remoteAddresses, func(s string) bool {
@@ -555,6 +562,7 @@ func doOvnLeaderCheck(cfg *Configuration, podName, podNamespace string) {
 				klog.Errorf("failed to patch labels for pod %s/%s: %v", podNamespace, podName, err)
 				return
 			}
+			reconcileElectionTimers(cfg, true, true)
 			if cfg.EnableCompact {
 				compactOvnDatabase("nb")
 				compactOvnDatabase("sb")
@@ -577,6 +585,8 @@ func doOvnLeaderCheck(cfg *Configuration, podName, podNamespace string) {
 			klog.Errorf("failed to patch labels for pod %s/%s: %v", podNamespace, podName, err)
 			return
 		}
+		reconcileElectionTimers(cfg, nbLeader && nbLeaderErr == nil, sbLeader && sbLeaderErr == nil)
+
 		if sbLeader && checkNorthdSvcExist(cfg, podNamespace, "ovn-northd") {
 			if !checkNorthdEpAlive(cfg, podNamespace, "ovn-northd", expectedAddrType) {
 				klog.Warning("no available northd leader, try to release the lock")

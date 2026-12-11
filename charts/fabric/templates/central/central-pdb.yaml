@@ -1,0 +1,19 @@
+{{- if include "fabric.renderControlPlane" . -}}
+{{- /*
+Raft keeps the OVN databases writable while a majority of ovn-central is up.
+Voluntary evictions, such as node drains, take one member at a time. The
+budget is rendered for any replica count, because an installer may set the
+replicas after rendering; with a single replica it still allows the drain.
+*/ -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ovn-central
+  namespace: {{ include "fabric.centralNamespace" . }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ovn-central
+      app.kubernetes.io/part-of: kube-ovn
+{{- end }}

@@ -1,0 +1,19 @@
+{{- if include "fabric.renderDataPlane" . -}}
+{{- /*
+One fabric-controller replica leads and allocates addresses; the others wait
+to take over. Voluntary evictions, such as node drains, take one replica at a
+time so that a standby is left for a quick failover. With a single replica the
+budget still allows the drain.
+*/ -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fabric-controller
+  namespace: {{ .Values.namespace }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabric-controller
+      app.kubernetes.io/part-of: fabric
+{{- end }}

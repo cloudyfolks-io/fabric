@@ -219,6 +219,10 @@ func (suite *OvnClientTestSuite) Test_SetVirtualLogicalSwitchPortVirtualParents(
 	suite.testSetVirtualLogicalSwitchPortVirtualParents()
 }
 
+func (suite *OvnClientTestSuite) Test_SetGatewayLogicalSwitchPortGarp() {
+	suite.testSetGatewayLogicalSwitchPortGarp()
+}
+
 func (suite *OvnClientTestSuite) Test_SetLogicalSwitchPortArpProxy() {
 	suite.testSetLogicalSwitchPortArpProxy()
 }
@@ -549,6 +553,10 @@ func (suite *OvnClientTestSuite) Test_SetLoadBalancerHairpinSNATIP() {
 
 func (suite *OvnClientTestSuite) Test_SetLoadBalancerCtFlush() {
 	suite.testSetLoadBalancerCtFlush()
+}
+
+func (suite *OvnClientTestSuite) Test_LoadBalancerVipOwnership() {
+	suite.testLoadBalancerVipOwnership()
 }
 
 func (suite *OvnClientTestSuite) Test_LoadBalancerAddIPPortMapping() {

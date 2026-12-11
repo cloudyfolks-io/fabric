@@ -139,8 +139,9 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	}
 
 	key := cache.MetaObjectToName(newSvc).String()
-	if newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] != "" &&
-		serviceHealthChecksDisabled(oldSvc) != serviceHealthChecksDisabled(newSvc) {
+	ruleService := newSvc.Annotations[util.SwitchLBRuleVipsAnnotation] != "" ||
+		newSvc.Annotations[util.RouterLBRuleVipsAnnotation] != ""
+	if ruleService && serviceHealthChecksDisabled(oldSvc) != serviceHealthChecksDisabled(newSvc) {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
 
@@ -176,11 +177,15 @@ func (c *Controller) handleDeleteService(service *vpcService) error {
 	for _, socket := range service.Vips {
 		vips = append(vips, serviceVIP{vpc: service.Vpc, protocol: service.Protocol, socket: socket})
 	}
-	return c.removeUnusedServiceVIPs(service.Vpc, vips)
+	return c.removeUnusedServiceVIPs(service.Vpc, vips, service.Svc)
 }
 
-func (c *Controller) removeUnusedServiceVIPs(vpcName string, vips []serviceVIP) error {
-	if vpcName == "" || len(vips) == 0 {
+// removeUnusedServiceVIPs withdraws the Service from frontends it no longer
+// declares. Only the record written for this Service and UID is released: a
+// frontend stays while another Service uses it, and a frontend without such a
+// record is left alone because nothing shows that this Service programmed it.
+func (c *Controller) removeUnusedServiceVIPs(vpcName string, vips []serviceVIP, owner *v1.Service) error {
+	if vpcName == "" || len(vips) == 0 || owner == nil {
 		return nil
 	}
 	vpc, err := c.vpcsLister.Get(vpcName)
@@ -191,11 +196,16 @@ func (c *Controller) removeUnusedServiceVIPs(vpcName string, vips []serviceVIP) 
 		return err
 	}
 
-	services, err := c.servicesLister.List(labels.Everything())
-	if err != nil {
+	// The same Service may still declare the frontend after an update.
+	var active map[serviceVIP]struct{}
+	current, err := c.servicesLister.Services(owner.Namespace).Get(owner.Name)
+	if err != nil && !k8serrors.IsNotFound(err) {
 		return err
 	}
-	active := activeServiceVIPs(services)
+	if err == nil && current.UID == owner.UID && current.DeletionTimestamp == nil {
+		active = activeServiceVIPs([]*v1.Service{current})
+	}
+	key := cache.MetaObjectToName(owner).String()
 	recorded := recordedServiceLoadBalancers(vpc)
 	generated := c.GenVpcLoadBalancer(vpcName)
 	for _, vip := range vips {
@@ -206,27 +216,12 @@ func (c *Controller) removeUnusedServiceVIPs(vpcName string, vips []serviceVIP) 
 				continue
 			}
 			if lb == "" {
-				lb = fallback[index]
-				if lb == "" {
-					continue
-				}
-				observed, err := c.OVNNbClient.GetLoadBalancer(lb, true)
-				if err != nil {
-					return err
-				}
-				if observed == nil {
-					continue
-				}
-				if _, found := observed.Vips[vip.socket]; !found {
+				if lb = fallback[index]; lb == "" {
 					continue
 				}
 			}
-			if c.config.EnableOVNLBPreferLocal {
-				if err := c.OVNNbClient.LoadBalancerDeleteIPPortMapping(lb, vip.socket); err != nil {
-					return err
-				}
-			}
-			if err := c.OVNNbClient.LoadBalancerDeleteVip(lb, vip.socket, true); err != nil {
+			// The row is the one of this VPC, protocol and affinity only.
+			if _, err := c.OVNNbClient.LoadBalancerReleaseVip(lb, vip.socket, key, string(owner.UID)); err != nil {
 				return err
 			}
 		}
@@ -239,7 +234,7 @@ func (c *Controller) removePreviousServiceVIPs(svc *v1.Service) error {
 		if vpc == "" {
 			vpc = c.config.ClusterRouter
 		}
-		if err := c.removeUnusedServiceVIPs(vpc, serviceVIPs(svc, vpc)); err != nil {
+		if err := c.removeUnusedServiceVIPs(vpc, serviceVIPs(svc, vpc), svc); err != nil {
 			return err
 		}
 	}

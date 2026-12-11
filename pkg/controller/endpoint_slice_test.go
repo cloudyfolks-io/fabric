@@ -23,8 +23,69 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
+
+func TestHealthCheckedServiceWithoutBackendsDoesNotReserveVIP(t *testing.T) {
+	const subnet = "tenant-subnet"
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "default",
+			Name:            "app",
+			UID:             "service-uid",
+			ResourceVersion: "1",
+			Annotations: map[string]string{
+				util.SwitchLBRuleVipsAnnotation: "192.0.2.15",
+				util.ServiceHealthCheck:         "true",
+				util.LogicalSwitchAnnotation:    subnet,
+				util.LogicalRouterAnnotation:    util.DefaultVpc,
+				util.VpcAnnotation:              util.DefaultVpc,
+			},
+		},
+		Spec: corev1.ServiceSpec{
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: corev1.ClusterIPNone,
+			Ports:     []corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc},
+		Status:     fabricv1.VpcStatus{TCPLoadBalancer: "tcp"},
+	}
+	fixture := &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}}
+	t.Run("unchanged Service", func(t *testing.T) {
+		fc, err := newFakeControllerWithOptions(t, fixture)
+		require.NoError(t, err)
+		fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "service-uid").Return(false, nil).MaxTimes(1)
+
+		reconcileErr := fc.fakeController.handleUpdateEndpointSlice("default/app")
+		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
+		require.True(t, apierrors.IsNotFound(err), "empty listener reserved a health-check VIP")
+		require.NoError(t, reconcileErr)
+	})
+
+	t.Run("Service opts out before probe programming", func(t *testing.T) {
+		fc, err := newFakeControllerWithOptions(t, fixture)
+		require.NoError(t, err)
+		disabled := service.DeepCopy()
+		disabled.ResourceVersion = "2"
+		disabled.Annotations[util.ServiceHealthCheck] = "false"
+		client := fc.fakeController.config.KubeClient.(*fake.Clientset)
+		gets := 0
+		client.PrependReactor("get", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+			gets++
+			if gets == 1 {
+				return false, nil, nil
+			}
+			return true, disabled, nil
+		})
+
+		err = fc.fakeController.handleUpdateEndpointSlice("default/app")
+		require.ErrorContains(t, err, "changed before its health checks could be applied")
+	})
+}
 
 func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {
 	service := &corev1.Service{
@@ -71,7 +132,7 @@ func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {
 	t.Run("require the Service revision when stamping the VPC", func(t *testing.T) {
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}})
 		require.NoError(t, err)
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil)
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "current-service").Return(false, nil)
 		client := fc.fakeController.config.KubeClient.(*fake.Clientset)
 		client.PrependReactor("patch", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			patch := action.(k8stesting.PatchAction)
@@ -107,8 +168,9 @@ func TestEndpointSliceReconcileServiceOwnership(t *testing.T) {
 		})
 		require.NoError(t, err)
 		fc.fakeController.config.EnableOVNLBPreferLocal = true
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("tcp", "192.0.2.15:80", true).Return(nil)
-		fc.mockOvnClient.EXPECT().LoadBalancerDeleteIPPortMapping("tcp", "192.0.2.15:80").Return(nil)
+		// Only this Service's own record on its own row is released; the row of
+		// the other affinity and its user are not referenced at all.
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "current-service").Return(false, nil)
 
 		require.NoError(t, fc.fakeController.handleUpdateEndpointSlice("default/app"))
 	})

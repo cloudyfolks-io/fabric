@@ -1,6 +1,6 @@
 # fabric Helm chart
 
-![Version: 1.2.7](https://img.shields.io/badge/Version-1.2.7-informational?style=flat-square)
+![Version: 1.2.8](https://img.shields.io/badge/Version-1.2.8-informational?style=flat-square)
 
 fabric is a Kubernetes network fabric for multi-tenant clouds. The project started as a fork of Kube-OVN and is now a standalone project.
 CRDs ship in the embedded `fabric-crds` subchart, so `helm upgrade` keeps them up to date. Set `crds.enabled=false` to manage CRDs yourself.
@@ -12,7 +12,7 @@ CRDs ship in the embedded `fabric-crds` subchart, so `helm upgrade` keeps them u
 The Helm chart is available from GitHub Container Registry:
 
 ```bash
-helm install fabric oci://ghcr.io/cloudyfolks-io/charts/fabric --version 1.2.7
+helm install fabric oci://ghcr.io/cloudyfolks-io/charts/fabric --version 1.2.8
 ```
 
 ### From Source
@@ -380,6 +380,15 @@ false
 			<td>Annotations to be added to all top-level ovn-central objects (resources under templates/central)</td>
 		</tr>
 		<tr>
+			<td>central.electionTimer</td>
+			<td>int</td>
+			<td><pre lang="json">
+0
+</pre>
+</td>
+			<td>Raft election timer of the OVN NB and SB databases, in milliseconds. 0 keeps the current timer: 5000 ms in the Fabric image (OVN upstream uses 1000). The leader applies a new value step by step, because a change may at most double the timer. Accepted values are 0 and 100 to 600000.</td>
+		</tr>
+		<tr>
 			<td>central.extraEnv</td>
 			<td>list</td>
 			<td><pre lang="json">
@@ -620,7 +629,7 @@ false
   "images": {
     "fabric": {
       "repository": "fabric",
-      "tag": "v1.2.7"
+      "tag": "v1.2.8"
     }
   },
   "registry": {
@@ -897,7 +906,7 @@ false
 }
 </pre>
 </td>
-			<td>Leader election timing configuration.</td>
+			<td>Leader election timing configuration. The lease duration must be greater than the renew deadline plus the retry period, so that a leader that cannot renew stops before another replica takes the lease.</td>
 		</tr>
 		<tr>
 			<td>controller.leaderElection.leaseDuration</td>
@@ -2064,25 +2073,25 @@ false
 "{}"
 </pre>
 </td>
-			<td>Gateways used in the pod subnet.</td>
+			<td>Gateways used in the pod subnet. Leave them empty to use the first address of each pod CIDR, which is what a custom .networking.pods.cidr needs. The controller refuses to start with a gateway outside the pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.gateways.v4</td>
 			<td>string</td>
 			<td><pre lang="json">
-"10.16.0.1"
+""
 </pre>
 </td>
-			<td>IPv4 gateway.</td>
+			<td>IPv4 gateway. Empty uses the first address of the IPv4 pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.gateways.v6</td>
 			<td>string</td>
 			<td><pre lang="json">
-"fd00:10:16::1"
+""
 </pre>
 </td>
-			<td>IPv6 gateway.</td>
+			<td>IPv6 gateway. Empty uses the first address of the IPv6 pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.mtu</td>
@@ -2366,7 +2375,7 @@ false
 			<td>ovsOvn.dpdkHybrid.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"v1.2.7"
+"v1.2.8"
 </pre>
 </td>
 			<td>DPDK image tag.</td>

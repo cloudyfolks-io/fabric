@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -52,7 +53,8 @@ func TestClaimedEndpointSliceIgnoresLegacyIngress(t *testing.T) {
 	stale.Endpoints[0].Addresses = []string{"10.0.0.3"}
 	require.NoError(t, indexer.Add(stale))
 	c.endpointSlicesLister = discoverylisters.NewEndpointSliceLister(indexer)
-	fc.mockOvnClient.EXPECT().LoadBalancerAddVip("tcp", "192.0.2.10:80", "10.0.0.2:8080").Return(nil)
-	fc.mockOvnClient.EXPECT().LoadBalancerAddVip("tcp", "10.96.0.10:80", "10.0.0.2:8080").Return(nil)
+	claim := ovs.LoadBalancerVipClaim{Owner: "default/pool", UID: "current-service", Backends: []string{"10.0.0.2:8080"}}
+	fc.mockOvnClient.EXPECT().LoadBalancerClaimVip("tcp", "192.0.2.10:80", claim).Return(nil)
+	fc.mockOvnClient.EXPECT().LoadBalancerClaimVip("tcp", "10.96.0.10:80", claim).Return(nil)
 	require.NoError(t, c.handleUpdateEndpointSlice("default/pool"))
 }
