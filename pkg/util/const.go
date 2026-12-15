@@ -41,6 +41,9 @@ const (
 	ChassisAnnotation            = "fabric.cloudyfolks.io/chassis"
 	VMAnnotation                 = "fabric.cloudyfolks.io/virtualmachine"
 	ActivationStrategyAnnotation = "fabric.cloudyfolks.io/activation_strategy"
+	// BgpRouterIDAnnotation on a Node sets the BGP router id that the
+	// fabric-frr agent of that node renders.
+	BgpRouterIDAnnotation = "fabric.cloudyfolks.io/bgp_router_id"
 
 	VpcEipAnnotation  = "fabric.cloudyfolks.io/vpc_eip"
 	VpcDnatEPortLabel = "fabric.cloudyfolks.io/vpc_dnat_eport"
