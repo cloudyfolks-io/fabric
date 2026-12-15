@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -105,10 +106,10 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 		utilruntime.HandleError(fmt.Errorf("failed to get VMI migration by key %s: %w", key, err))
 		return err
 	}
-	if vmiMigration.Status.MigrationState == nil {
-		klog.V(3).Infof("VirtualMachineInstanceMigration %s migration state is nil, skipping", key)
-		return nil
-	}
+	// KubeVirt leaves Status.MigrationState of the migration nil until the
+	// migration is final, Scheduling included, and nothing below reads it:
+	// the source and target nodes come from the VMI and the target pod. Do
+	// not skip on it, or the target chassis never joins requested-chassis.
 
 	vmi, err := c.config.KubevirtClient.VirtualMachineInstance(namespace).Get(context.TODO(), vmiMigration.Spec.VMIName, metav1.GetOptions{})
 	if err != nil {
@@ -172,9 +173,7 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 			return err
 		}
 
-		if len(pods) > 0 {
-			targetPod := pods[0]
-
+		if targetPod := migrationTargetPod(pods); targetPod != nil {
 			sourceNode := srcNodeName
 			if sourceNode == "" {
 				sourceNode = vmi.Status.NodeName
@@ -207,9 +206,11 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 				klog.Infof("successfully set migrate options for lsp %s from %s to %s", portName, sourceNode, targetPod.Spec.NodeName)
 			}
 		} else {
-			klog.Warningf("target pod not yet created for migration job UID %s in phase %s, waiting for pod creation",
-				vmiMigration.UID, vmiMigration.Status.Phase)
-			return nil
+			// The pod informer may not have the target pod yet. A migration
+			// in Scheduling produces no further phase change until its target
+			// pod is ready, and the target pod never gets ready before the
+			// target chassis may claim the port: requeue instead of dropping.
+			return fmt.Errorf("target pod of migration %s (job UID %s) is not in the cache yet", key, vmiMigration.UID)
 		}
 	case kubevirtv1.MigrationSucceeded:
 		for _, portName := range portNames {
@@ -231,6 +232,23 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 		}
 	}
 	return nil
+}
+
+// migrationTargetPod returns the virt-launcher pod among the pods that carry
+// the migration job label. KubeVirt puts the same label on the hotplug
+// attachment pod of a VM with hotplugged volumes; that pod has no port of the
+// VM and may not be scheduled yet. Without a virt-launcher pod it returns the
+// first pod, as before.
+func migrationTargetPod(pods []*corev1.Pod) *corev1.Pod {
+	if len(pods) == 0 {
+		return nil
+	}
+	for _, pod := range pods {
+		if pod.Labels[kubevirtv1.AppLabel] == "virt-launcher" {
+			return pod
+		}
+	}
+	return pods[0]
 }
 
 func (c *Controller) isKubevirtCRDInstalled() (bool, error) {
