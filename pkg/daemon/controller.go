@@ -65,6 +65,10 @@ type Controller struct {
 	nodesSynced     cache.InformerSynced
 	updateNodeQueue workqueue.TypedRateLimitingInterface[string]
 
+	// uplinks tracks the carrier of the provider network interfaces; only
+	// loopProviderUplinkCheck uses it.
+	uplinks *uplinkTracker
+
 	servicesLister listerv1.ServiceLister
 	servicesSynced cache.InformerSynced
 	serviceQueue   workqueue.TypedRateLimitingInterface[*serviceEvent]
@@ -993,6 +997,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 	go wait.Until(c.loopOvn0Check, 5*time.Second, stopCh)
 	go wait.Until(c.loopOvnExt0Check, 5*time.Second, stopCh)
 	go wait.Until(c.loopTunnelCheck, 5*time.Second, stopCh)
+	go wait.Until(c.loopProviderUplinkCheck, providerUplinkCheckInterval, stopCh)
 	go wait.Until(c.runAddOrUpdateProviderNetworkWorker, time.Second, stopCh)
 	go wait.Until(c.runAddOrUpdateServiceWorker, time.Second, stopCh)
 	go wait.Until(c.runDeleteProviderNetworkWorker, time.Second, stopCh)

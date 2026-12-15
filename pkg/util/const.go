@@ -106,6 +106,11 @@ const (
 	ProviderNetworkInterfaceTemplate  = "%s.provider-network.cloudyfolks.io/interface"
 	ProviderNetworkMtuTemplate        = "%s.provider-network.cloudyfolks.io/mtu"
 	ProviderNetworkVlanIntTemplate    = "%s.provider-network.cloudyfolks.io/vlan_interfaces"
+	// ProviderNetworkUplinkDownTemplate is the node label that fabric-daemon
+	// sets to "true" while the interface of the provider network on the node
+	// has no carrier. The controller then moves the external gateways on that
+	// provider network to other nodes.
+	ProviderNetworkUplinkDownTemplate = "%s.provider-network.cloudyfolks.io/uplink_down"
 	MirrorControlAnnotationTemplate   = "%s.cloudyfolks.io/mirror"
 	PodNicAnnotationTemplate          = "%s.cloudyfolks.io/pod_nic_type"
 	VMAnnotationTemplate              = "%s.cloudyfolks.io/virtualmachine"

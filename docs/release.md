@@ -186,6 +186,42 @@ switches learn the new location at once.
 
 Check on real switches: the hardware test T9 in the datacenter readiness plan.
 
+## Gateway failover on provider uplink loss
+
+OVN picks the active gateway chassis of a VPC with BFD between the chassis
+over the Geneve tunnels. The tunnels run on the management network, so a
+gateway node that loses only its provider uplink stayed the active gateway
+and its EIP, FIP and SNAT addresses black-holed.
+
+fabric-daemon now samples every second the carrier of the interface of each
+provider network ready on its node (the `<pn>.provider-network.cloudyfolks.io/interface`
+label) and sets the node label `<pn>.provider-network.cloudyfolks.io/uplink_down=true`
+at the first sample without carrier. It removes the label after the carrier
+has been back for 10 s, so a flapping link does not move the gateways back
+and forth. The controller gives a node with that label the lowest gateway
+priority on every external subnet whose VLAN belongs to that provider
+network, and OVN moves the gateway to the next node; the new gateway sends
+the gratuitous ARPs of the section above. The node stays a member, so when
+every gateway node lost its uplink nothing changes.
+
+Limits:
+
+- Only the carrier is checked. A Linux bond has a carrier while one of its
+  links has one (set `miimon`), and a VLAN interface follows its lower
+  device. A link that is up but does not forward (VLAN removed from the
+  trunk, a switch that keeps the port up, a wrong LACP partner) is not
+  detected.
+- An interface that is not a kernel network device (DPDK) is not checked.
+- Recovery moves the gateways back to their usual node, which is a second
+  short interruption: OVN gateway priorities are preemptive.
+- VPCs with `enableBfd` (dynamic routing with ECMP) keep their members as
+  they are: BGP withdraws the routes of a node that lost its peers.
+- Distributed FIPs are served by the chassis of their VM, not by the
+  gateway, and do not move.
+- Detection takes up to 1 s, then the label, the VPC sync, northd and
+  ovn-controller: measure the total on real switches (S1-27 of the switch
+  simulation plan).
+
 ## Cut a release
 
 1. Set the new version in `VERSION`, for example `v1.1.0`.

@@ -1245,13 +1245,59 @@ func vpcExternalSubnets(vpc *fabricv1.Vpc, defaultSubnet string) []string {
 	return append(subnets, vpc.Spec.ExtraExternalSubnets...)
 }
 
-func (c *Controller) externalGatewayChassises(vpcName string) ([]string, error) {
+// gatewayCandidate is a chassis of an external gateway node and whether the
+// node lost the uplink of the provider network of the external subnet.
+type gatewayCandidate struct {
+	chassis    string
+	uplinkDown bool
+}
+
+// orderGatewayChassises returns the gateway chassis of an external subnet
+// of a VPC from the highest priority down. The order spreads the VPCs over
+// the gateway nodes; a node whose provider uplink is down goes last, so OVN,
+// whose gateway priorities are preemptive, moves the gateway to a node that
+// still reaches the provider network. The node stays a member: when every
+// node lost its uplink the order is the usual one.
+func orderGatewayChassises(vpcName string, candidates []gatewayCandidate) []string {
+	sorted := slices.Clone(candidates)
+	sort.Slice(sorted, func(i, j int) bool {
+		return util.Sha256Hash([]byte(vpcName+sorted[i].chassis)) < util.Sha256Hash([]byte(vpcName+sorted[j].chassis))
+	})
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return !sorted[i].uplinkDown && sorted[j].uplinkDown
+	})
+	chassises := make([]string, 0, len(sorted))
+	for _, candidate := range sorted {
+		chassises = append(chassises, candidate.chassis)
+	}
+	return chassises
+}
+
+// externalSubnetProviderNetwork returns the provider network that carries an
+// external subnet, or "" when it is not known.
+func (c *Controller) externalSubnetProviderNetwork(subnetName string) string {
+	subnet, err := c.subnetsLister.Get(subnetName)
+	if err != nil || subnet.Spec.Vlan == "" {
+		return ""
+	}
+	vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
+	if err != nil {
+		return ""
+	}
+	return vlan.Spec.Provider
+}
+
+func (c *Controller) externalGatewayChassises(vpcName, subnet string) ([]string, error) {
 	gwNodes, err := c.nodesLister.List(externalGatewayNodeSelector)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list external gw nodes: %w", err)
 	}
 
-	chassises := make([]string, 0, len(gwNodes))
+	uplinkLabel := ""
+	if pn := c.externalSubnetProviderNetwork(subnet); pn != "" {
+		uplinkLabel = fmt.Sprintf(util.ProviderNetworkUplinkDownTemplate, pn)
+	}
+	candidates := make([]gatewayCandidate, 0, len(gwNodes))
 	for _, gwNode := range gwNodes {
 		annoChassisName := gwNode.Annotations[util.ChassisAnnotation]
 		if annoChassisName == "" {
@@ -1262,13 +1308,13 @@ func (c *Controller) externalGatewayChassises(vpcName string) ([]string, error) 
 		if err != nil {
 			return nil, fmt.Errorf("failed to get chassis %s of node %s: %w", annoChassisName, gwNode.Name, err)
 		}
-		chassises = append(chassises, chassis.Name)
+		uplinkDown := uplinkLabel != "" && gwNode.Labels[uplinkLabel] == "true"
+		if uplinkDown {
+			klog.Warningf("node %s lost the provider uplink of external subnet %s, lowering its gateway priority for vpc %s", gwNode.Name, subnet, vpcName)
+		}
+		candidates = append(candidates, gatewayCandidate{chassis: chassis.Name, uplinkDown: uplinkDown})
 	}
-
-	sort.Slice(chassises, func(i, j int) bool {
-		return util.Sha256Hash([]byte(vpcName+chassises[i])) < util.Sha256Hash([]byte(vpcName+chassises[j]))
-	})
-	return chassises, nil
+	return orderGatewayChassises(vpcName, candidates), nil
 }
 
 func (c *Controller) reconcileVpcExternalGatewayChassis(vpc *fabricv1.Vpc) error {
@@ -1281,20 +1327,19 @@ func (c *Controller) reconcileVpcExternalGatewayChassis(vpc *fabricv1.Vpc) error
 		klog.Errorf("failed to list external gw nodes: %v", err)
 		return err
 	}
-	chassises, err := c.externalGatewayChassises(vpc.Name)
-	if err != nil {
-		klog.Error(err)
-		return err
-	}
-	if len(chassises) == 0 {
-		if len(gwNodes) != 0 {
-			klog.Warningf("no external gw node of vpc %s has a chassis yet, keeping the current gateway chassis", vpc.Name)
-			return nil
-		}
-		klog.Warningf("no node carries the %s label, clearing the gateway chassis of vpc %s", util.ExGatewayLabel, vpc.Name)
-	}
-
 	for _, subnet := range vpcExternalSubnets(vpc, c.config.ExternalGatewaySwitch) {
+		chassises, err := c.externalGatewayChassises(vpc.Name, subnet)
+		if err != nil {
+			klog.Error(err)
+			return err
+		}
+		if len(chassises) == 0 {
+			if len(gwNodes) != 0 {
+				klog.Warningf("no external gw node of vpc %s has a chassis yet, keeping the current gateway chassis", vpc.Name)
+				return nil
+			}
+			klog.Warningf("no node carries the %s label, clearing the gateway chassis of vpc %s", util.ExGatewayLabel, vpc.Name)
+		}
 		lrpName := fmt.Sprintf("%s-%s", vpc.Name, subnet)
 		exists, err := c.OVNNbClient.LogicalRouterPortExists(lrpName)
 		if err != nil {
@@ -1439,7 +1484,7 @@ func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
 		klog.Error(err)
 		return err
 	}
-	chassises, err := c.externalGatewayChassises(key)
+	chassises, err := c.externalGatewayChassises(key, subnet)
 	if err != nil {
 		klog.Error(err)
 		return err
