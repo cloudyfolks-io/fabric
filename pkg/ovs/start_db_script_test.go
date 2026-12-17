@@ -249,6 +249,50 @@ function ovn-nbctl {
 	}
 }
 
+func TestStartDBRewritesTheLocalConfigAfterARejoin(t *testing.T) {
+	bash := requireBash(t)
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to get current filename")
+	}
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(filename), "..", "..", "dist", "images", "start-db.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(content)
+	start := strings.Index(script, "function ovn_db_pre_start()")
+	if start == -1 {
+		t.Fatal("ovn_db_pre_start is missing")
+	}
+	end := strings.Index(script[start:], "\n}\n")
+	if end == -1 {
+		t.Fatal("ovn_db_pre_start is incomplete")
+	}
+	dir := t.TempDir()
+	preStart := strings.ReplaceAll(script[start:start+end+3], "/etc/ovn/", dir+"/")
+	// A host after bedrock reset: the raft header of the old cluster stays,
+	// the database file is gone, and the rejoin under the old server ID works.
+	if err := os.WriteFile(filepath.Join(dir, "ovnnb_db.hdr"), []byte("header"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubs := `
+DB_CLUSTER_ADDR=172.31.10.12
+NODE_IPS=172.31.10.11,172.31.10.12,172.31.10.13
+NB_CLUSTER_PORT=6643
+function gen_conn_addr { echo "ssl:[$1]:$2"; }
+function rejoin_db_from_raft_header { echo REJOINED; return 0; }
+function recover_clustered_database { echo RECOVERED; }
+function create_local_config { echo "LOCAL_CONFIG $1 $2"; }
+`
+	output, err := exec.Command(bash, "-c", stubs+preStart+"\novn_db_pre_start nb").CombinedOutput() // #nosec G204
+	if err != nil {
+		t.Fatalf("ovn_db_pre_start failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "REJOINED") || !strings.Contains(string(output), "LOCAL_CONFIG nb NB") {
+		t.Fatalf("a rejoined database must get a new local config with the listener of this host:\n%s", output)
+	}
+}
+
 func requireBash(t *testing.T) string {
 	t.Helper()
 

@@ -493,6 +493,11 @@ function ovn_db_pre_start() {
         local rejoin_status=0
         rejoin_db_from_raft_header "$db_file" "$hdr_file" "$db" "$1" "$local_addr" "${remote_addr[@]}" || rejoin_status=$?
         if [[ $rejoin_status -eq 0 ]]; then
+            # The local config holds the client listener (DB_ADDR). A host that
+            # rejoins after a reset can have another address than when the old
+            # file was written: without a new file the database listens on the
+            # old address, and no client reaches it.
+            create_local_config "$1" "$db_eval"
             return 0
         elif [[ $rejoin_status -ne 1 ]]; then
             return 1
