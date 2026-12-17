@@ -711,6 +711,21 @@ func TestAcquireAddressNamespaceIPPoolsFollowTheSubnet(t *testing.T) {
 		return v4, subnet.Name, nil
 	}
 
+	for annotation, want := range map[string]string{
+		"deleted":             "10.0.1.1",
+		"deleted,deleted-2":   "10.0.1.1",
+		"deleted," + poolName: "10.0.1.50",
+	} {
+		t.Run("namespace lists "+annotation, func(t *testing.T) {
+			namespace.Annotations[util.IPPoolAnnotation] = annotation
+			defer func() { namespace.Annotations[util.IPPoolAnnotation] = poolName }()
+			v4, subnet, err := acquire(t, nil)
+			require.NoError(t, err)
+			assert.Equal(t, want, v4)
+			assert.Equal(t, "subnet-a", subnet)
+		})
+	}
+
 	t.Run("pod without explicit subnet uses the namespace pool", func(t *testing.T) {
 		v4, subnet, err := acquire(t, nil)
 		require.NoError(t, err)

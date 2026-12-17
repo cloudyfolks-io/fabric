@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -135,7 +136,7 @@ func (c *Controller) handleDeleteIPPool(ippool *fabricv1.IPPool) error {
 	}
 
 	for _, ns := range namespaces {
-		if ns.Annotations[util.IPPoolAnnotation] == ippool.Name {
+		if slices.Contains(strings.Split(ns.Annotations[util.IPPoolAnnotation], ","), ippool.Name) {
 			c.enqueueAddNamespace(ns)
 		}
 	}
