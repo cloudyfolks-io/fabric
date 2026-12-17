@@ -41,6 +41,13 @@ func migrationPod(name, app, node string) *corev1.Pod {
 // state for it yet either.
 func schedulingMigrationController(t *testing.T, pods ...*corev1.Pod) *fakeController {
 	t.Helper()
+	return phaseMigrationController(t, kubevirtv1.MigrationScheduling, pods...)
+}
+
+// phaseMigrationController is schedulingMigrationController with the
+// migration in the given phase.
+func phaseMigrationController(t *testing.T, phase kubevirtv1.VirtualMachineInstanceMigrationPhase, pods ...*corev1.Pod) *fakeController {
+	t.Helper()
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: pods})
 	require.NoError(t, err)
 
@@ -53,7 +60,7 @@ func schedulingMigrationController(t *testing.T, pods ...*corev1.Pod) *fakeContr
 	mockVMIMs.EXPECT().Get(gomock.Any(), "mig1", gomock.Any()).Return(&kubevirtv1.VirtualMachineInstanceMigration{
 		ObjectMeta: metav1.ObjectMeta{Name: "mig1", Namespace: metav1.NamespaceDefault, UID: migrationUID},
 		Spec:       kubevirtv1.VirtualMachineInstanceMigrationSpec{VMIName: "vm1"},
-		Status:     kubevirtv1.VirtualMachineInstanceMigrationStatus{Phase: kubevirtv1.MigrationScheduling},
+		Status:     kubevirtv1.VirtualMachineInstanceMigrationStatus{Phase: phase},
 	}, nil).AnyTimes()
 	mockVMIs.EXPECT().Get(gomock.Any(), "vm1", gomock.Any()).Return(&kubevirtv1.VirtualMachineInstance{
 		ObjectMeta: metav1.ObjectMeta{Name: "vm1", Namespace: metav1.NamespaceDefault},
@@ -75,6 +82,21 @@ func TestMigrationSchedulingAddsTheTargetChassis(t *testing.T) {
 	fc := schedulingMigrationController(t,
 		// The hotplug attachment pod carries the same migration label and is
 		// not scheduled yet; the handler must take the virt-launcher pod.
+		migrationPod("hp-volume-abc", "hotplug-disk", ""),
+		migrationPod("virt-launcher-vm1-xyz", "virt-launcher", migrationDest),
+	)
+	fc.mockOvnClient.EXPECT().SetLogicalSwitchPortMigrateOptions(migrationLsp, migrationSrc, migrationDest).Return(nil).Times(1)
+
+	require.NoError(t, fc.fakeController.handleAddOrUpdateVMIMigration("default/mig1"))
+}
+
+// TestMigrationPendingAddsTheTargetChassis is the regression test of the
+// port that flapped between the source and the target chassis for 5 to 7 s
+// before a live migration of a VM with a hotplugged volume (S1-25): KubeVirt
+// runs the target pod while the migration is still Pending, and the handler
+// set requested-chassis only from Scheduling on.
+func TestMigrationPendingAddsTheTargetChassis(t *testing.T) {
+	fc := phaseMigrationController(t, kubevirtv1.MigrationPending,
 		migrationPod("hp-volume-abc", "hotplug-disk", ""),
 		migrationPod("virt-launcher-vm1-xyz", "virt-launcher", migrationDest),
 	)

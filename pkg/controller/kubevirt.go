@@ -154,7 +154,12 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 	klog.Infof("collected port names of vmi %s, port names are %v", vmi.Name, strings.Join(portNames, ", "))
 
 	switch vmiMigration.Status.Phase {
-	case kubevirtv1.MigrationScheduling:
+	// KubeVirt creates the target pod while the migration is still Pending
+	// (a VM with hotplugged volumes stays Pending until the attachment pod of
+	// the target is ready). The CNI plugs the target pod as soon as it runs;
+	// without the target in requested-chassis its chassis claims the port
+	// and takes it from the source while the VM still runs there.
+	case kubevirtv1.MigrationPending, kubevirtv1.MigrationScheduling:
 		selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
 			MatchLabels: map[string]string{
 				kubevirtv1.MigrationJobLabel: string(vmiMigration.UID),
