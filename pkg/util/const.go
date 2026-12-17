@@ -127,6 +127,10 @@ const (
 
 	TunnelInterfaceAnnotation = "fabric.cloudyfolks.io/tunnel_interface"
 	NodeNetworksAnnotation    = "fabric.cloudyfolks.io/node_networks"
+	// PodMTUAnnotation on a Node is the MTU that fabric-daemon gives pod
+	// interfaces on a subnet without mtu: the tunnel interface MTU minus the
+	// encapsulation overhead.
+	PodMTUAnnotation = "fabric.cloudyfolks.io/pod_mtu"
 
 	OvsDpTypeLabel = "fabric.cloudyfolks.io/ovs_dp_type"
 

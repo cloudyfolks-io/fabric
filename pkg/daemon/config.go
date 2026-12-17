@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -541,4 +542,16 @@ func setChecksum(encapChecksum bool) error {
 		return fmt.Errorf("failed to set ovn-encap-csum to %v: %s", encapChecksum, string(raw))
 	}
 	return nil
+}
+
+// NodeInitAnnotations are the annotations that fabric-daemon writes on its
+// Node at start: the OVN chassis, and the MTU it gives pod interfaces on a
+// subnet without mtu, which the controller uses for the DHCP and router
+// advertisement MTU of such a subnet.
+func NodeInitAnnotations(chassisName string, config *Configuration) util.KVPatch {
+	patch := util.KVPatch{util.ChassisAnnotation: chassisName}
+	if config.MTU > 0 {
+		patch[util.PodMTUAnnotation] = strconv.Itoa(config.MTU)
+	}
+	return patch
 }
