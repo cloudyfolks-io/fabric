@@ -2300,6 +2300,10 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, str
 				poolOnSubnet := false
 				for ipPoolName := range strings.SplitSeq(ipPoolList, ",") {
 					ippool, err := c.ippoolLister.Get(ipPoolName)
+					if k8serrors.IsNotFound(err) {
+						klog.Warningf("namespace %s still lists deleted ippool %s", ns.Name, ipPoolName)
+						continue
+					}
 					if err != nil {
 						klog.Errorf("failed to get ippool %s: %v", ipPoolName, err)
 						return "", "", "", podNet.Subnet, err
