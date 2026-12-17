@@ -163,6 +163,9 @@ spec:
           - --enable-metrics={{- .Values.networking.enableMetrics }}
           - --node-local-dns-ip={{- .Values.networking.nodeLocalDnsIp }}
           - --skip-conntrack-dst-cidrs={{- .Values.networking.skipConntrackDstCidrs }}
+          - --tunnel-bfd-min-rx={{ .Values.networking.tunnelBfd.minRx | default 0 }}
+          - --tunnel-bfd-min-tx={{ .Values.networking.tunnelBfd.minTx | default 0 }}
+          - --tunnel-bfd-mult={{ .Values.networking.tunnelBfd.mult | default 0 }}
           - --secure-serving={{- .Values.features.enableSecureServing }}
           {{- if or .Values.networking.tlsMinVersion .Values.networking.tlsMaxVersion .Values.networking.tlsCipherSuites }}
           {{- include "fabric.componentTLSArgs" . | nindent 10 }}

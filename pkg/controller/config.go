@@ -21,6 +21,7 @@ import (
 	anpclientset "sigs.k8s.io/network-policy-api/pkg/client/clientset/versioned"
 
 	clientset "github.com/cloudyfolks-io/fabric/pkg/client/clientset/versioned"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -140,6 +141,9 @@ type Configuration struct {
 	DefaultVlanID           int
 	LsDnatModDlDst          bool
 	LsCtSkipDstLportIPs     bool
+	// TunnelBFD are the BFD timers of the tunnel interfaces (gateway
+	// chassis failure detection); zero keeps the OVS default.
+	TunnelBFD ovs.TunnelBFDTimers
 
 	EnableLb                    bool
 	EnableOVNLBPreferLocal      bool
@@ -230,6 +234,9 @@ func ParseFlags() (*Configuration, error) {
 		argDefaultVlanID               = pflag.Int("default-vlan-id", 1, "The default vlan id")
 		argLsDnatModDlDst              = pflag.Bool("ls-dnat-mod-dl-dst", true, "Set ethernet destination address for DNAT on logical switch")
 		argLsCtSkipDstLportIPs         = pflag.Bool("ls-ct-skip-dst-lport-ips", true, "Skip conntrack for direct traffic between lports")
+		argTunnelBFDMinRx              = pflag.Int("tunnel-bfd-min-rx", 0, "BFD min_rx in ms of the tunnel interfaces, which detect a dead gateway chassis (NB_Global bfd-min-rx); 0 keeps the OVS default 1000")
+		argTunnelBFDMinTx              = pflag.Int("tunnel-bfd-min-tx", 0, "BFD min_tx in ms of the tunnel interfaces (NB_Global bfd-min-tx); 0 keeps the OVS default 100")
+		argTunnelBFDMult               = pflag.Int("tunnel-bfd-mult", 0, "BFD detect multiplier of the tunnel interfaces (NB_Global bfd-mult); 0 keeps the OVS default 3")
 		argPodNicType                  = pflag.String("pod-nic-type", "veth-pair", "The default pod network nic implementation type")
 		argEnableLb                    = pflag.Bool("enable-lb", true, "Enable load balancer")
 		argEnableOVNLBPreferLocal      = pflag.Bool("enable-ovn-lb-prefer-local", false, "Whether to support ovn loadbalancer prefer local")
@@ -318,6 +325,7 @@ func ParseFlags() (*Configuration, error) {
 		DefaultVlanID:                  *argDefaultVlanID,
 		LsDnatModDlDst:                 *argLsDnatModDlDst,
 		LsCtSkipDstLportIPs:            *argLsCtSkipDstLportIPs,
+		TunnelBFD:                      ovs.TunnelBFDTimers{MinRx: *argTunnelBFDMinRx, MinTx: *argTunnelBFDMinTx, Mult: *argTunnelBFDMult},
 		DefaultProviderName:            *argDefaultProviderName,
 		DefaultHostInterface:           *argDefaultInterfaceName,
 		DefaultExchangeLinkName:        *argDefaultExchangeLinkName,
@@ -375,6 +383,11 @@ func ParseFlags() (*Configuration, error) {
 			return nil, err
 		}
 		config.DefaultGateway = gw
+	}
+
+	if err := validateTunnelBFD(config.TunnelBFD); err != nil {
+		klog.Error(err)
+		return nil, err
 	}
 
 	if config.DefaultExcludeIps == "" {
@@ -556,6 +569,25 @@ func checkGatewaysInCIDR(gatewayFlag, gateways, cidrFlag, cidrs string) error {
 		if !util.CIDRContainIP(cidrs, gw) {
 			return fmt.Errorf("%s %s is not inside %s %s; leave it empty to use the first address of the CIDR", gatewayFlag, gw, cidrFlag, cidrs)
 		}
+	}
+	return nil
+}
+
+const (
+	maxTunnelBFDInterval = 60000
+	maxTunnelBFDMult     = 255
+)
+
+// validateTunnelBFD checks the tunnel BFD flags against the ranges that OVS
+// accepts in the bfd column of an interface; 0 keeps the OVS default.
+func validateTunnelBFD(timers ovs.TunnelBFDTimers) error {
+	for flag, value := range map[string]int{"--tunnel-bfd-min-rx": timers.MinRx, "--tunnel-bfd-min-tx": timers.MinTx} {
+		if value < 0 || value > maxTunnelBFDInterval {
+			return fmt.Errorf("%s %d: want 0 (OVS default) or 1 to %d ms", flag, value, maxTunnelBFDInterval)
+		}
+	}
+	if timers.Mult < 0 || timers.Mult > maxTunnelBFDMult {
+		return fmt.Errorf("--tunnel-bfd-mult %d: want 0 (OVS default) or 1 to %d", timers.Mult, maxTunnelBFDMult)
 	}
 	return nil
 }

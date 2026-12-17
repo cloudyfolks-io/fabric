@@ -178,6 +178,14 @@ networking:
   # -- Comma-separated list of destination IP CIDRs that should skip conntrack processing.
   # @section -- Network parameters of the CNI
   skipConntrackDstCidrs: ""
+  # -- BFD timers of the tunnel interfaces between the chassis, which detect a dead gateway chassis
+  # (NB_Global bfd-min-rx, bfd-min-tx and bfd-mult). 0 keeps the OVS default (min_rx 1000 ms, min_tx 100 ms,
+  # mult 3: about 3 s). Detection takes about mult times the larger of min_rx and the min_tx of the peer.
+  # @section -- Network parameters of the CNI
+  tunnelBfd:
+    minRx: 0
+    minTx: 0
+    mult: 0
   # -- Enable listening on the metrics endpoint for the CNI daemons.
   # @section -- Network parameters of the CNI
   enableMetrics: true

@@ -2193,6 +2193,19 @@ false
 			<td>Minimum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.</td>
 		</tr>
 		<tr>
+			<td>networking.tunnelBfd</td>
+			<td>object</td>
+			<td><pre lang="json">
+{
+  "minRx": 0,
+  "minTx": 0,
+  "mult": 0
+}
+</pre>
+</td>
+			<td>BFD timers of the tunnel interfaces between the chassis, which detect a dead gateway chassis (NB_Global bfd-min-rx, bfd-min-tx and bfd-mult). 0 keeps the OVS default (min_rx 1000 ms, min_tx 100 ms, mult 3: about 3 s). Detection takes about mult times the larger of min_rx and the min_tx of the peer.</td>
+		</tr>
+		<tr>
 			<td>networking.tunnelType</td>
 			<td>string</td>
 			<td><pre lang="json">

@@ -300,6 +300,20 @@ func (mr *MockNBGlobalMockRecorder) SetSkipConntrackCidrs(skipConntrackCidrs any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSkipConntrackCidrs", reflect.TypeOf((*MockNBGlobal)(nil).SetSkipConntrackCidrs), skipConntrackCidrs)
 }
 
+// SetTunnelBFD mocks base method.
+func (m *MockNBGlobal) SetTunnelBFD(timers ovs.TunnelBFDTimers) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetTunnelBFD", timers)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetTunnelBFD indicates an expected call of SetTunnelBFD.
+func (mr *MockNBGlobalMockRecorder) SetTunnelBFD(timers any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetTunnelBFD", reflect.TypeOf((*MockNBGlobal)(nil).SetTunnelBFD), timers)
+}
+
 // SetUseCtInvMatch mocks base method.
 func (m *MockNBGlobal) SetUseCtInvMatch() error {
 	m.ctrl.T.Helper()
@@ -6119,6 +6133,20 @@ func (m *MockNbClient) SetSkipConntrackCidrs(skipConntrackCidrs string) error {
 func (mr *MockNbClientMockRecorder) SetSkipConntrackCidrs(skipConntrackCidrs any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSkipConntrackCidrs", reflect.TypeOf((*MockNbClient)(nil).SetSkipConntrackCidrs), skipConntrackCidrs)
+}
+
+// SetTunnelBFD mocks base method.
+func (m *MockNbClient) SetTunnelBFD(timers ovs.TunnelBFDTimers) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetTunnelBFD", timers)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetTunnelBFD indicates an expected call of SetTunnelBFD.
+func (mr *MockNbClientMockRecorder) SetTunnelBFD(timers any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetTunnelBFD", reflect.TypeOf((*MockNbClient)(nil).SetTunnelBFD), timers)
 }
 
 // SetUseCtInvMatch mocks base method.

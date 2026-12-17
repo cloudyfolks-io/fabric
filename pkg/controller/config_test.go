@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -156,4 +157,13 @@ func TestComputedGatewaysPassTheCheck(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, checkGatewaysInCIDR("--default-gateway", gw, "--default-cidr", cidr))
 	}
+}
+
+func TestValidateTunnelBFD(t *testing.T) {
+	require.NoError(t, validateTunnelBFD(ovs.TunnelBFDTimers{}))
+	require.NoError(t, validateTunnelBFD(ovs.TunnelBFDTimers{MinRx: 300, MinTx: 300, Mult: 3}))
+	require.NoError(t, validateTunnelBFD(ovs.TunnelBFDTimers{MinRx: 60000, MinTx: 1, Mult: 255}))
+	require.ErrorContains(t, validateTunnelBFD(ovs.TunnelBFDTimers{MinRx: -1}), "--tunnel-bfd-min-rx")
+	require.ErrorContains(t, validateTunnelBFD(ovs.TunnelBFDTimers{MinTx: 60001}), "--tunnel-bfd-min-tx")
+	require.ErrorContains(t, validateTunnelBFD(ovs.TunnelBFDTimers{Mult: 256}), "--tunnel-bfd-mult")
 }

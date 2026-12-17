@@ -973,6 +973,10 @@ func (c *Controller) Run(ctx context.Context) {
 		util.LogFatalAndExit(err, "failed to set NB_Global ipsec")
 	}
 
+	if err := c.OVNNbClient.SetTunnelBFD(c.config.TunnelBFD); err != nil {
+		util.LogFatalAndExit(err, "failed to set the NB_Global tunnel BFD options")
+	}
+
 	if err := c.InitOVN(); err != nil {
 		util.LogFatalAndExit(err, "failed to initialize ovn resources")
 	}

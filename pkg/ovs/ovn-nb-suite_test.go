@@ -135,6 +135,10 @@ func (suite *OvnClientTestSuite) Test_SetNodeLocalDNSIP() {
 	suite.testSetNodeLocalDNSIP()
 }
 
+func (suite *OvnClientTestSuite) Test_SetTunnelBFD() {
+	suite.testSetTunnelBFD()
+}
+
 func (suite *OvnClientTestSuite) Test_CreateLogicalSwitch() {
 	suite.testCreateLogicalSwitch()
 }

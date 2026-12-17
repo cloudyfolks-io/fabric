@@ -32,6 +32,7 @@ type NBGlobal interface {
 	SetOVNIPSec(enabled bool) error
 	SetNodeLocalDNSIP(nodeLocalDNSIP string) error
 	SetSkipConntrackCidrs(skipConntrackCidrs string) error
+	SetTunnelBFD(timers TunnelBFDTimers) error
 	GetNbGlobal() (*ovnnb.NBGlobal, error)
 	MigrateVendorExternalIDs() error
 }
