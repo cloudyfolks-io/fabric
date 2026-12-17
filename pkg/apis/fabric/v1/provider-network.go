@@ -55,9 +55,17 @@ type ProviderNetworkSpec struct {
 	ExchangeLinkName bool `json:"exchangeLinkName,omitempty"`
 	// Automatically create VLAN subinterfaces
 	AutoCreateVlanSubinterfaces bool `json:"autoCreateVlanSubinterfaces,omitempty"`
-	// Enable automatic detection and preservation of VLAN interfaces
+	// Keep every kernel VLAN interface <interface>.<id> of the provider
+	// interface as a host interface, as for vlanInterfaces.
 	PreserveVlanInterfaces bool `json:"preserveVlanInterfaces,omitempty"`
-	// Optional explicit list of VLAN interface names to preserve (e.g., eth0.10, bond0.20)
+	// Host VLAN interfaces of the provider interface (e.g., bond0.10 for the
+	// management network of a host with one bond). They stay kernel VLAN
+	// devices with their addresses and routes: the kernel delivers their VLAN
+	// before OVS, so they keep working, also through an ovs-ovn restart,
+	// while the provider interface is a bridge port. Their VLAN ids stay off
+	// the bridge trunk and must not be VLANs of the provider network. An OVS
+	// internal port that an older version made for one is removed, and its
+	// addresses and routes go back to the VLAN interface.
 	// +kubebuilder:validation:Items={Type=string,Pattern=`^[a-zA-Z0-9_-]+\\.[0-9]{1,4}$`}
 	VlanInterfaces []string `json:"vlanInterfaces,omitempty"`
 }

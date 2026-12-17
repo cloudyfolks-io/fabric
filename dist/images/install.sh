@@ -2036,11 +2036,20 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               preserveVlanInterfaces:
-                description: Enable automatic detection and preservation of VLAN interfaces
+                description: |-
+                  Keep every kernel VLAN interface <interface>.<id> of the provider
+                  interface as a host interface, as for vlanInterfaces.
                 type: boolean
               vlanInterfaces:
-                description: Optional explicit list of VLAN interface names to preserve
-                  (e.g., eth0.10, bond0.20)
+                description: |-
+                  Host VLAN interfaces of the provider interface (e.g., bond0.10 for the
+                  management network of a host with one bond). They stay kernel VLAN
+                  devices with their addresses and routes: the kernel delivers their VLAN
+                  before OVS, so they keep working, also through an ovs-ovn restart,
+                  while the provider interface is a bridge port. Their VLAN ids stay off
+                  the bridge trunk and must not be VLANs of the provider network. An OVS
+                  internal port that an older version made for one is removed, and its
+                  addresses and routes go back to the VLAN interface.
                 items:
                   type: string
                 type: array

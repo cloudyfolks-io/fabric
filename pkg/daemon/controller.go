@@ -445,6 +445,41 @@ func providerNetworkNic(pn *fabricv1.ProviderNetwork, nodeName string) string {
 	return pn.Spec.DefaultInterface
 }
 
+// providerNetworkHostVlanInterfaces returns the host VLAN interfaces on nic
+// (spec.vlanInterfaces that exist, and with preserveVlanInterfaces the VLAN
+// devices <nic>.<id>) with their VLAN ids. They stay kernel devices with
+// their addresses (see ovsInitProviderNetwork), and their VLAN ids stay off
+// the trunk of nic.
+func providerNetworkHostVlanInterfaces(pn *fabricv1.ProviderNetwork, nic string, interfaceExists func(string) bool, detect func(string) []int) map[string]int {
+	vlanInterfaceMap := make(map[string]int)
+	for _, vlanIfName := range pn.Spec.VlanInterfaces {
+		if !interfaceExists(vlanIfName) {
+			klog.Warningf("Explicitly specified VLAN interface %s does not exist, skipping", vlanIfName)
+			continue
+		}
+		vlanID, err := util.ExtractVlanIDFromInterface(vlanIfName)
+		if err != nil {
+			klog.Warningf("Failed to extract VLAN ID from interface %s: %v", vlanIfName, err)
+			continue
+		}
+		vlanInterfaceMap[vlanIfName] = vlanID
+		klog.V(3).Infof("Keeping host VLAN interface %s (VLAN ID %d)", vlanIfName, vlanID)
+	}
+
+	if pn.Spec.PreserveVlanInterfaces {
+		vlanIDs := detect(nic)
+		for _, vlanID := range vlanIDs {
+			vlanIfName := fmt.Sprintf("%s.%d", nic, vlanID)
+			if _, exists := vlanInterfaceMap[vlanIfName]; !exists {
+				vlanInterfaceMap[vlanIfName] = vlanID
+				klog.V(3).Infof("Keeping auto-detected host VLAN interface %s (VLAN ID %d)", vlanIfName, vlanID)
+			}
+		}
+		klog.Infof("Auto-detected %d VLAN interfaces on %s", len(vlanIDs), nic)
+	}
+	return vlanInterfaceMap
+}
+
 func (c *Controller) initProviderNetwork(pn *fabricv1.ProviderNetwork, node *v1.Node) error {
 	nic := providerNetworkNic(pn, node.Name)
 
@@ -486,42 +521,7 @@ func (c *Controller) initProviderNetwork(pn *fabricv1.ProviderNetwork, node *v1.
 		}
 	}
 
-	vlanInterfaceMap := make(map[string]int)
-
-	if len(pn.Spec.VlanInterfaces) > 0 {
-		klog.Infof("Processing %d explicitly specified VLAN interfaces", len(pn.Spec.VlanInterfaces))
-		for _, vlanIfName := range pn.Spec.VlanInterfaces {
-			if util.CheckInterfaceExists(vlanIfName) {
-				vlanID, err := util.ExtractVlanIDFromInterface(vlanIfName)
-				if err != nil {
-					klog.Warningf("Failed to extract VLAN ID from interface %s: %v", vlanIfName, err)
-					continue
-				}
-				vlanInterfaceMap[vlanIfName] = vlanID
-				vlans.Add(strconv.Itoa(vlanID))
-				klog.V(3).Infof("Added explicit VLAN interface %s (VLAN ID %d)", vlanIfName, vlanID)
-			} else {
-				klog.Warningf("Explicitly specified VLAN interface %s does not exist, skipping", vlanIfName)
-			}
-		}
-	}
-
-	if pn.Spec.PreserveVlanInterfaces {
-		klog.Infof("Auto-detecting VLAN interfaces on %s", nic)
-		vlanIDs := util.DetectVlanInterfaces(nic)
-		for _, vlanID := range vlanIDs {
-			vlanIfName := fmt.Sprintf("%s.%d", nic, vlanID)
-
-			if _, exists := vlanInterfaceMap[vlanIfName]; !exists {
-				vlanInterfaceMap[vlanIfName] = vlanID
-				vlans.Add(strconv.Itoa(vlanID))
-				klog.V(3).Infof("Auto-detected VLAN interface %s (VLAN ID %d)", vlanIfName, vlanID)
-			} else {
-				klog.V(3).Infof("VLAN interface %s already explicitly specified, skipping auto-detection", vlanIfName)
-			}
-		}
-		klog.Infof("Auto-detected %d additional VLAN interfaces for %s", len(vlanIDs), nic)
-	}
+	vlanInterfaceMap := providerNetworkHostVlanInterfaces(pn, nic, util.CheckInterfaceExists, util.DetectVlanInterfaces)
 
 	if err := c.cleanupAutoCreatedVlanInterfaces(pn.Name, nic, vlanInterfaceMap); err != nil {
 		klog.Errorf("Failed to cleanup auto-created VLAN interfaces for provider %s: %v", pn.Name, err)
