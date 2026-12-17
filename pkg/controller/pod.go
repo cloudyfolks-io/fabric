@@ -2297,7 +2297,7 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, str
 
 		if subnetStr == "" || slices.Contains(subnetNames, subnetStr) {
 			if ipPoolList, ok := ns.Annotations[util.IPPoolAnnotation]; ok {
-				poolOnSubnet := false
+				poolExists, poolOnSubnet := false, false
 				for ipPoolName := range strings.SplitSeq(ipPoolList, ",") {
 					ippool, err := c.ippoolLister.Get(ipPoolName)
 					if k8serrors.IsNotFound(err) {
@@ -2308,6 +2308,7 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, str
 						klog.Errorf("failed to get ippool %s: %v", ipPoolName, err)
 						return "", "", "", podNet.Subnet, err
 					}
+					poolExists = true
 
 					if !slices.Contains(subnetNames, ippool.Spec.Subnet) {
 						continue
@@ -2329,7 +2330,8 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, str
 						break
 					}
 				}
-				if ippoolStr == "" && (subnetStr == "" || poolOnSubnet) {
+				// With every listed pool deleted, the namespace is unrestricted.
+				if poolExists && ippoolStr == "" && (subnetStr == "" || poolOnSubnet) {
 					klog.Infof("no available ippool in subnet(s) %s for pod %s/%s", strings.Join(subnetNames, ","), pod.Namespace, pod.Name)
 					return "", "", "", podNet.Subnet, ipam.ErrNoAvailable
 				}
