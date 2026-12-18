@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnsb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -99,13 +100,18 @@ func testGatewayLeavesAHeldNode(t *testing.T, held map[string]string) {
 	}
 	fc.mockOvnClient.EXPECT().LogicalRouterPortExists(gomock.Any()).Return(true, nil).AnyTimes()
 
+	// The VPC has enableBfd, as every VPC of bgp mode, and BFD sessions only
+	// on the port of the public subnet: the transit port without them must
+	// get the priorities of the gateway order.
+	fc.mockOvnClient.EXPECT().ListBFDs("vpc1-transit", "").Return(nil, nil)
+	fc.mockOvnClient.EXPECT().ListBFDs("vpc1-public", "").Return([]ovnnb.BFD{{LogicalPort: "vpc1-public"}}, nil)
 	want := append(append([]string(nil), base[1:]...), base[0])
 	fc.mockOvnClient.EXPECT().UpdateGatewayChassises("vpc1-transit", want).Return(nil)
-	fc.mockOvnClient.EXPECT().UpdateGatewayChassises("vpc1-public", want).Return(nil)
+	fc.mockOvnClient.EXPECT().UpdateGatewayChassisMembers("vpc1-public", want).Return(nil)
 
 	vpc := &fabricv1.Vpc{
 		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
-		Spec:       fabricv1.VpcSpec{EnableExternal: true, ExtraExternalSubnets: []string{"public"}},
+		Spec:       fabricv1.VpcSpec{EnableExternal: true, EnableBfd: true, ExtraExternalSubnets: []string{"public"}},
 	}
 	require.NoError(t, ctrl.reconcileVpcExternalGatewayChassis(vpc))
 }

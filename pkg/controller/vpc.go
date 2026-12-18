@@ -1325,6 +1325,23 @@ func (c *Controller) externalGatewayChassises(vpcName, subnet string) ([]string,
 	return orderGatewayChassises(vpcName, candidates), nil
 }
 
+// bfdOwnsGatewayPriorities reports whether the BFD status handler manages
+// the gateway chassis priorities of an external router port: only a port
+// with BFD sessions. Fabric creates them on the port of the default external
+// subnet; a VPC with enableBfd whose port has none (the transit port of a
+// VPC with dynamic routing) gets the priorities of the gateway order, so a
+// node with uplink_down, the gateway hold or bgp-isolated goes last.
+func (c *Controller) bfdOwnsGatewayPriorities(vpc *fabricv1.Vpc, lrpName string) (bool, error) {
+	if !vpc.Spec.EnableBfd {
+		return false, nil
+	}
+	bfds, err := c.OVNNbClient.ListBFDs(lrpName, "")
+	if err != nil {
+		return false, fmt.Errorf("failed to list the BFD sessions of lrp %s: %w", lrpName, err)
+	}
+	return len(bfds) != 0, nil
+}
+
 func (c *Controller) reconcileVpcExternalGatewayChassis(vpc *fabricv1.Vpc) error {
 	if !vpc.Spec.EnableExternal {
 		return nil
@@ -1357,7 +1374,11 @@ func (c *Controller) reconcileVpcExternalGatewayChassis(vpc *fabricv1.Vpc) error
 		if !exists {
 			continue
 		}
-		if vpc.Spec.EnableBfd {
+		membersOnly, err := c.bfdOwnsGatewayPriorities(vpc, lrpName)
+		if err != nil {
+			return err
+		}
+		if membersOnly {
 			err = c.OVNNbClient.UpdateGatewayChassisMembers(lrpName, chassises)
 		} else {
 			err = c.OVNNbClient.UpdateGatewayChassises(lrpName, chassises)
