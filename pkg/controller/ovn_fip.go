@@ -583,6 +583,28 @@ func (c *Controller) convergeOvnFipGatewayPort(cachedFip *fabricv1.OvnFip) error
 	return nil
 }
 
+// resyncDynamicRoutingOvnFips enqueues every ready floating IP of a VPC with dynamic routing, so its
+// NAT rule converges to centralized NAT (fipCentralized) without waiting for a change of the OvnFip or
+// a restart: a rule that is distributed (after an upgrade, a change of the VPC or a change by hand)
+// leaves the address unreachable when its workload is not on the gateway chassis. The handler of a
+// ready floating IP only reads the NAT rule when nothing differs.
+func (c *Controller) resyncDynamicRoutingOvnFips() {
+	fips, err := c.ovnFipsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list ovn fips, %v", err)
+		return
+	}
+	for _, fip := range fips {
+		if !fip.Status.Ready || fip.Status.Vpc == "" || !fip.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if centralized, err := c.fipCentralized(fip.Status.Vpc); err != nil || !centralized {
+			continue
+		}
+		c.addOvnFipQueue.Add(cache.MetaObjectToName(fip).String())
+	}
+}
+
 // fipCentralized reports whether the floating IPs of a VPC must be NATed on its gateway chassis. A VPC
 // with dynamic routing advertises its NAT addresses by BGP with the address of its gateway router port
 // as the next hop, and OVN installs a route only where the port of the route is bound: with distributed

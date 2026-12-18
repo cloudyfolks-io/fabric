@@ -74,6 +74,30 @@ func TestHandleAddOvnFip_ConvergesGatewayPortWhenReady(t *testing.T) {
 	require.NoError(t, fc.fakeController.handleAddOvnFip("fip-ready"))
 }
 
+func TestResyncDynamicRoutingOvnFips_EnqueuesReadyFipsOfDynamicRoutingVpcs(t *testing.T) {
+	vpcs := []*fabricv1.Vpc{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "vpc-bgp"},
+			Spec:       fabricv1.VpcSpec{DynamicRouting: &fabricv1.VpcDynamicRouting{Enabled: true, ExternalSubnet: "transit"}},
+		},
+		{ObjectMeta: metav1.ObjectMeta{Name: "vpc-l2"}},
+	}
+	fips := []*fabricv1.OvnFip{
+		{ObjectMeta: metav1.ObjectMeta{Name: "fip-bgp"}, Status: fabricv1.OvnFipStatus{Ready: true, Vpc: "vpc-bgp", V4Eip: "192.0.2.6", V4Ip: "10.0.0.22"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "fip-l2"}, Status: fabricv1.OvnFipStatus{Ready: true, Vpc: "vpc-l2", V4Eip: "192.0.2.7", V4Ip: "10.0.0.23"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "fip-pending"}, Status: fabricv1.OvnFipStatus{Vpc: "vpc-bgp"}},
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: vpcs, OvnFipRules: fips})
+	require.NoError(t, err)
+	fc.fakeController.addOvnFipQueue = newTypedRateLimitingQueue[string]("AddOvnFip", nil)
+
+	fc.fakeController.resyncDynamicRoutingOvnFips()
+
+	require.Equal(t, 1, fc.fakeController.addOvnFipQueue.Len())
+	key, _ := fc.fakeController.addOvnFipQueue.Get()
+	require.Equal(t, "fip-bgp", key)
+}
+
 func TestHandleAddOvnFip_KeepsDistributedNatWithoutDynamicRouting(t *testing.T) {
 	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc-l2"}}
 	eip := &fabricv1.OvnEip{
