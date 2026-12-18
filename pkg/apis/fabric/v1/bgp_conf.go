@@ -65,7 +65,14 @@ type BgpConfSpec struct {
 	// +kubebuilder:validation:Format=int64
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=4294967295
-	PeerASN       uint32          `json:"peerASN"`
+	PeerASN uint32 `json:"peerASN"`
+	// RouterID is the BGP router id of the node that owns this address.
+	// Every BGP speaker needs its own router id, so the agent of any other
+	// node ignores it, reports that in its node status and uses the IPv4
+	// InternalIP of its node. The annotation
+	// fabric.cloudyfolks.io/bgp_router_id on a Node sets the id of that
+	// node and wins over this field.
+	// +optional
 	RouterID      string          `json:"routerId,omitempty"`
 	Neighbours    []string        `json:"neighbours"`
 	Password      string          `json:"password,omitempty"` //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
@@ -76,6 +83,12 @@ type BgpConfSpec struct {
 
 	GracefulRestart bool `json:"gracefulRestart,omitempty"`
 
+	// BFD sets the BFD timers of every peer with bfd: true. Without it, or
+	// for a field left out, FRR uses its defaults: detect multiplier 3,
+	// receive and transmit intervals 300 ms.
+	// +optional
+	BFD *BgpBFD `json:"bfd,omitempty"`
+
 	NodeSelector    map[string]string `json:"nodeSelector,omitempty"`
 	Peers           []BgpPeer         `json:"peers,omitempty"`
 	AdvertiseFilter []string          `json:"advertiseFilter,omitempty"`
@@ -84,6 +97,29 @@ type BgpConfSpec struct {
 	// +kubebuilder:validation:items:Minimum=1
 	// +kubebuilder:validation:items:Maximum=65535
 	RedistributeTables []uint32 `json:"redistributeTables,omitempty"`
+}
+
+// BgpBFD holds the BFD timers that the agent renders into one FRR BFD
+// profile used by every peer with bfd: true.
+type BgpBFD struct {
+	// DetectMultiplier is the number of control packets that may be missed
+	// before the session goes down.
+	// +kubebuilder:validation:Minimum=2
+	// +kubebuilder:validation:Maximum=255
+	// +optional
+	DetectMultiplier uint32 `json:"detectMultiplier,omitempty"`
+	// ReceiveIntervalMs is the shortest interval, in milliseconds, at which
+	// this node wants to receive control packets.
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=60000
+	// +optional
+	ReceiveIntervalMs uint32 `json:"receiveIntervalMs,omitempty"`
+	// TransmitIntervalMs is the shortest interval, in milliseconds, at which
+	// this node sends control packets.
+	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:validation:Maximum=60000
+	// +optional
+	TransmitIntervalMs uint32 `json:"transmitIntervalMs,omitempty"`
 }
 
 type BgpPeer struct {

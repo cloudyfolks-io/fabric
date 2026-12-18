@@ -1168,6 +1168,47 @@ func (suite *OvnClientTestSuite) testEnsureNatGatewayPort() {
 	})
 }
 
+func (suite *OvnClientTestSuite) testEnsureNatCentralized() {
+	t := suite.T()
+	t.Parallel()
+
+	nbClient := suite.ovnNBClient
+	lrName := "test-ensure-nat-centralized-lr"
+	externalIP := "192.168.31.10"
+	logicalIP := "10.251.0.10"
+	lspName := "test-ensure-nat-centralized-lsp"
+	externalMac := "00:00:00:0a:0b:0c"
+
+	require.NoError(t, nbClient.CreateLogicalRouter(lrName))
+
+	t.Run("missing nat is left alone", func(t *testing.T) {
+		require.NoError(t, nbClient.EnsureNatCentralized(lrName, externalIP, logicalIP))
+	})
+
+	require.NoError(t, nbClient.AddNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, externalMac, lspName, "", nil))
+
+	t.Run("distributed nat becomes centralized", func(t *testing.T) {
+		nat, err := nbClient.GetNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, false)
+		require.NoError(t, err)
+		require.NotNil(t, nat.LogicalPort)
+		require.NotNil(t, nat.ExternalMAC)
+
+		require.NoError(t, nbClient.EnsureNatCentralized(lrName, externalIP, logicalIP))
+		nat, err = nbClient.GetNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, false)
+		require.NoError(t, err)
+		require.Nil(t, nat.LogicalPort)
+		require.Nil(t, nat.ExternalMAC)
+		require.Equal(t, externalIP, nat.ExternalIP)
+		require.Equal(t, logicalIP, nat.LogicalIP)
+
+		require.NoError(t, nbClient.EnsureNatCentralized(lrName, externalIP, logicalIP))
+	})
+
+	t.Run("failed client", func(t *testing.T) {
+		require.Error(t, suite.failedOvnNBClient.EnsureNatCentralized(lrName, externalIP, logicalIP))
+	})
+}
+
 func (suite *OvnClientTestSuite) testGetNATByUUID() {
 	t := suite.T()
 	t.Parallel()

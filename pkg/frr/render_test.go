@@ -1,6 +1,7 @@
 package frr
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -291,6 +292,38 @@ func TestRenderHostTables(t *testing.T) {
 	}
 }
 
+// TestBuildRenderInputPeerReplacesNeighbour checks that a peer listed in
+// neighbours too is rendered once, with its own ASN. Bedrock listed every peer
+// in both, and the second ToR got the ASN of the first one after a reload
+// (S1-B S1-34).
+func TestBuildRenderInputPeerReplacesNeighbour(t *testing.T) {
+	conf := &fabricv1.BgpConf{
+		Spec: fabricv1.BgpConfSpec{
+			LocalASN:   65010,
+			PeerASN:    65101,
+			Neighbours: []string{"100.65.0.2", "100.65.0.3"},
+			Peers: []fabricv1.BgpPeer{
+				{Address: "100.65.0.2", ASN: 65101, BFD: true},
+				{Address: "100.65.0.3", ASN: 65102, BFD: true},
+			},
+		},
+	}
+	input := BuildRenderInput(conf, "node1", "10.0.0.1", nil)
+	if len(input.Neighbors) != 2 {
+		t.Fatalf("expected 2 neighbors, got %+v", input.Neighbors)
+	}
+	for _, n := range input.Neighbors {
+		want := map[string]uint32{"100.65.0.2": 65101, "100.65.0.3": 65102}[n.Address]
+		if n.ASN != want || !n.BFD {
+			t.Errorf("neighbor %+v, want asn %d with bfd", n, want)
+		}
+	}
+	out := Render(input)
+	if strings.Count(out, "neighbor 100.65.0.3 remote-as") != 1 || strings.Contains(out, "neighbor 100.65.0.3 remote-as 65101") {
+		t.Errorf("100.65.0.3 must have one remote-as 65102:\n%s", out)
+	}
+}
+
 func TestBuildRenderInputHostTables(t *testing.T) {
 	conf := &fabricv1.BgpConf{
 		Spec: fabricv1.BgpConfSpec{
@@ -328,5 +361,147 @@ func TestValidateRenderInputHostTables(t *testing.T) {
 		if err := ValidateRenderInput(bad); err == nil {
 			t.Errorf("expected the %s host table %v to be rejected", name, tables)
 		}
+	}
+}
+
+func bfdInput(timers BfdTimers) RenderInput {
+	return RenderInput{
+		NodeName: "node1",
+		RouterID: "10.0.0.1",
+		LocalASN: 65002,
+		Neighbors: []Neighbor{
+			{Address: "10.0.0.9", ASN: 65001, BFD: true},
+			{Address: "10.0.0.10", ASN: 65001},
+		},
+		Bfd: timers,
+	}
+}
+
+func TestRenderBfdDefaultsUnchanged(t *testing.T) {
+	config := Render(bfdInput(BfdTimers{}))
+	if !strings.Contains(config, " neighbor 10.0.0.9 bfd\n") {
+		t.Errorf("expected plain bfd on the peer, got:\n%s", config)
+	}
+	if strings.Contains(config, "profile") || strings.Contains(config, "\nbfd\n") {
+		t.Errorf("expected no bfd profile without timers, got:\n%s", config)
+	}
+}
+
+func TestRenderBfdTimers(t *testing.T) {
+	config := Render(bfdInput(BfdTimers{DetectMultiplier: 5, ReceiveIntervalMs: 100, TransmitIntervalMs: 150}))
+	wantProfile := `bfd
+ profile KUBE-OVN-BFD
+  detect-multiplier 5
+  receive-interval 100
+  transmit-interval 150
+ exit
+ !
+exit
+!
+router bgp 65002
+`
+	if !strings.Contains(config, wantProfile) {
+		t.Errorf("expected the bfd profile before the bgp instance, got:\n%s", config)
+	}
+	if !strings.Contains(config, " neighbor 10.0.0.9 bfd profile KUBE-OVN-BFD\n") {
+		t.Errorf("expected the bfd peer to use the profile, got:\n%s", config)
+	}
+	if strings.Contains(config, "neighbor 10.0.0.10 bfd") {
+		t.Errorf("expected no bfd on the peer without bfd, got:\n%s", config)
+	}
+}
+
+func TestRenderBfdPartialTimers(t *testing.T) {
+	config := Render(bfdInput(BfdTimers{ReceiveIntervalMs: 200}))
+	if !strings.Contains(config, "  receive-interval 200\n") {
+		t.Errorf("expected the receive interval, got:\n%s", config)
+	}
+	for _, unset := range []string{"detect-multiplier", "transmit-interval"} {
+		if strings.Contains(config, unset) {
+			t.Errorf("expected %s to keep the FRR default, got:\n%s", unset, config)
+		}
+	}
+}
+
+func TestRenderBfdProfileNeedsABfdPeer(t *testing.T) {
+	input := bfdInput(BfdTimers{DetectMultiplier: 5})
+	input.Neighbors = []Neighbor{{Address: "10.0.0.10", ASN: 65001}}
+	if config := Render(input); strings.Contains(config, "profile") {
+		t.Errorf("expected no bfd profile without a bfd peer, got:\n%s", config)
+	}
+}
+
+func TestBuildRenderInputBfd(t *testing.T) {
+	conf := &fabricv1.BgpConf{Spec: fabricv1.BgpConfSpec{
+		LocalASN: 65002,
+		PeerASN:  65001,
+		Peers:    []fabricv1.BgpPeer{{Address: "10.0.0.9", BFD: true}},
+		BFD:      &fabricv1.BgpBFD{DetectMultiplier: 4, ReceiveIntervalMs: 100, TransmitIntervalMs: 120},
+	}}
+	got := BuildRenderInput(conf, "node1", "10.0.0.1", nil).Bfd
+	want := BfdTimers{DetectMultiplier: 4, ReceiveIntervalMs: 100, TransmitIntervalMs: 120}
+	if got != want {
+		t.Errorf("bfd timers %+v, want %+v", got, want)
+	}
+	conf.Spec.BFD = nil
+	if got := BuildRenderInput(conf, "node1", "10.0.0.1", nil).Bfd; got.isSet() {
+		t.Errorf("expected no bfd timers without spec.bfd, got %+v", got)
+	}
+}
+
+func TestValidateRenderInputBfdAndPassword(t *testing.T) {
+	valid := bfdInput(BfdTimers{DetectMultiplier: 2, ReceiveIntervalMs: 10, TransmitIntervalMs: 60000})
+	valid.Neighbors[0].Password = strings.Repeat("p", 80)
+	if err := ValidateRenderInput(valid); err != nil {
+		t.Fatalf("expected valid input to pass, got %v", err)
+	}
+	cases := map[string]func(*RenderInput){
+		"detect multiplier 1":     func(in *RenderInput) { in.Bfd.DetectMultiplier = 1 },
+		"detect multiplier 256":   func(in *RenderInput) { in.Bfd.DetectMultiplier = 256 },
+		"receive interval 9":      func(in *RenderInput) { in.Bfd.ReceiveIntervalMs = 9 },
+		"transmit interval 60001": func(in *RenderInput) { in.Bfd.TransmitIntervalMs = 60001 },
+		"password with a space":   func(in *RenderInput) { in.Neighbors[0].Password = "two words" },
+		"password with a tab":     func(in *RenderInput) { in.Neighbors[0].Password = "two\twords" },
+		"password over 80 bytes":  func(in *RenderInput) { in.Neighbors[0].Password = strings.Repeat("p", 81) },
+	}
+	for name, mutate := range cases {
+		in := valid
+		in.Neighbors = slices.Clone(valid.Neighbors)
+		mutate(&in)
+		if err := ValidateRenderInput(in); err == nil {
+			t.Errorf("case %q: expected a validation error", name)
+		}
+	}
+}
+
+// TestPasswordReachesEveryPeerAndStaysOutOfStatus follows spec.password from
+// the bgp-conf to the rendered line of every peer, and checks that the
+// validation error of a bad password does not carry the password.
+func TestPasswordReachesEveryPeerAndStaysOutOfStatus(t *testing.T) {
+	conf := &fabricv1.BgpConf{Spec: fabricv1.BgpConfSpec{
+		LocalASN:   65002,
+		PeerASN:    65001,
+		Neighbours: []string{"10.0.0.9"},
+		Peers:      []fabricv1.BgpPeer{{Address: "10.0.0.10", BFD: true}},
+		Password:   "s3cr3t!#x",
+	}}
+	input := BuildRenderInput(conf, "node1", "10.0.0.1", nil)
+	if err := ValidateRenderInput(input); err != nil {
+		t.Fatal(err)
+	}
+	config := Render(input)
+	for _, peer := range []string{"10.0.0.9", "10.0.0.10"} {
+		if !strings.Contains(config, " neighbor "+peer+" password s3cr3t!#x\n") {
+			t.Errorf("expected the password line of %s, got:\n%s", peer, config)
+		}
+	}
+
+	conf.Spec.Password = "leaked secret"
+	err := ValidateRenderInput(BuildRenderInput(conf, "node1", "10.0.0.1", nil))
+	if err == nil {
+		t.Fatal("expected a password with a space to be refused")
+	}
+	if strings.Contains(err.Error(), "leaked") {
+		t.Errorf("the error carries the password: %v", err)
 	}
 }

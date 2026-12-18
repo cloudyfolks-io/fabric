@@ -14,6 +14,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -155,6 +156,25 @@ func Test_generateRlrHeadlessService(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRouterRuleOptInClearsStaleServiceHealthCheck(t *testing.T) {
+	rlr := &fabricv1.RouterLBRule{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{util.ServiceHealthCheck: "false"},
+	}}
+	service := generateRlrHeadlessService(rlr, nil, "rlr-test", "default", "10.0.0.1")
+	require.Equal(t, "false", service.Annotations[util.ServiceHealthCheck])
+	service.Annotations["custom"] = "preserved"
+
+	delete(rlr.Annotations, util.ServiceHealthCheck)
+	enabled := generateRlrHeadlessService(rlr, service, service.Name, service.Namespace, "10.0.0.1")
+	require.NotContains(t, enabled.Annotations, util.ServiceHealthCheck)
+	require.Equal(t, "preserved", enabled.Annotations["custom"])
+	require.Equal(t, "false", service.Annotations[util.ServiceHealthCheck])
+
+	rlr.Annotations[util.ServiceHealthCheck] = "false"
+	disabled := generateRlrHeadlessService(rlr, enabled, enabled.Name, enabled.Namespace, "10.0.0.1")
+	require.Equal(t, "false", disabled.Annotations[util.ServiceHealthCheck])
 }
 
 func Test_generateRlrEndpoints(t *testing.T) {
@@ -875,6 +895,8 @@ func Test_handleDelRouterLBRule(t *testing.T) {
 		testVip   = "192.168.1.100:80"
 		svcName   = "rlr-test-rlr"
 		svcNS     = metav1.NamespaceDefault
+		svcUID    = "rlr-service-uid"
+		owner     = "default/rlr-test-rlr"
 	)
 
 	makeSvc := func(withVipAnno bool) *corev1.Service {
@@ -882,6 +904,7 @@ func Test_handleDelRouterLBRule(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      svcName,
 				Namespace: svcNS,
+				UID:       svcUID,
 				Annotations: map[string]string{
 					util.LogicalRouterAnnotation: testVpc,
 				},
@@ -916,28 +939,27 @@ func Test_handleDelRouterLBRule(t *testing.T) {
 		assert.True(t, k8serrors.IsNotFound(err), "service must be deleted")
 	})
 
-	t.Run("happy path deletes VIP from LB and cleans up LBHCs", func(t *testing.T) {
+	t.Run("only the record of the generated Service is released, on its VPC rows", func(t *testing.T) {
+		const testUDPLB = "test-udp-lb"
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 			Services: []*corev1.Service{makeSvc(true)},
 			Vpcs: []*fabricv1.Vpc{{
 				ObjectMeta: metav1.ObjectMeta{Name: testVpc},
-				Status:     fabricv1.VpcStatus{TCPLoadBalancer: testTCPLB},
+				Status:     fabricv1.VpcStatus{TCPLoadBalancer: testTCPLB, UDPLoadBalancer: testUDPLB},
 			}},
 		})
 		require.NoError(t, err)
 
 		fc.mockOvnClient.EXPECT().
-			LogicalRouterUpdateLoadBalancers(testVpc, ovsdb.MutateOperationDelete, testTCPLB).
+			LogicalRouterUpdateLoadBalancers(testVpc, ovsdb.MutateOperationDelete, gomock.Any(), gomock.Any()).
 			Return(nil)
-		fc.mockOvnClient.EXPECT().
-			SetLoadBalancerHairpinSNATIP(testTCPLB, "").
-			Return(nil)
-		fc.mockOvnClient.EXPECT().
-			LoadBalancerDeleteVip(testTCPLB, testVip, true).
-			Return(nil)
-		fc.mockOvnClient.EXPECT().
-			ListLoadBalancerHealthChecks(gomock.Any()).
-			Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
+		fc.mockOvnClient.EXPECT().SetLoadBalancerHairpinSNATIP(gomock.Any(), "").Return(nil).Times(2)
+		// The rule holds a record on the TCP row. The UDP row carries the same
+		// address and port for another user: the release there finds no record
+		// of this Service and changes nothing. Any deletion by address and port
+		// is an unexpected call and fails the test.
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip(testTCPLB, testVip, owner, svcUID).Return(true, nil)
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip(testUDPLB, testVip, owner, svcUID).Return(false, nil)
 
 		require.NoError(t, fc.fakeController.handleDelRouterLBRule(makeInfo()))
 
@@ -946,21 +968,30 @@ func Test_handleDelRouterLBRule(t *testing.T) {
 		assert.True(t, k8serrors.IsNotFound(err), "service must be deleted")
 	})
 
-	t.Run("VPC not found still deletes the VIP from every LB that holds it", func(t *testing.T) {
+	t.Run("VPC not found releases only on rows that record the Service", func(t *testing.T) {
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 			Services: []*corev1.Service{makeSvc(true)},
 		})
 		require.NoError(t, err)
 
-		fc.mockOvnClient.EXPECT().
-			ListLoadBalancers(gomock.Any()).
-			Return([]ovnnb.LoadBalancer{{Name: testTCPLB, Vips: map[string]string{testVip: "10.0.0.1:80"}}}, nil)
-		fc.mockOvnClient.EXPECT().
-			LoadBalancerDeleteVip(testTCPLB, testVip, true).
-			Return(nil)
-		fc.mockOvnClient.EXPECT().
-			ListLoadBalancerHealthChecks(gomock.Any()).
-			Return([]ovnnb.LoadBalancerHealthCheck{}, nil)
+		record := ovs.LoadBalancerVipOwnerKeyPrefix + testVip + "/"
+		rows := []ovnnb.LoadBalancer{
+			{Name: testTCPLB, Vips: map[string]string{testVip: "10.0.0.1:80"}, ExternalIDs: map[string]string{record + owner: svcUID + "||10.0.0.1:80"}},
+			{Name: "other-vpc-tcp", Vips: map[string]string{testVip: "10.9.0.1:80"}},
+			{Name: "other-vpc-udp", Vips: map[string]string{testVip: "10.9.0.2:80"}, ExternalIDs: map[string]string{record + "tenant/rlr-other": "other-uid||10.9.0.2:80"}},
+		}
+		fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(
+			func(filter func(lb *ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+				var matched []ovnnb.LoadBalancer
+				for i := range rows {
+					if filter(&rows[i]) {
+						matched = append(matched, rows[i])
+					}
+				}
+				return matched, nil
+			},
+		)
+		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip(testTCPLB, testVip, owner, svcUID).Return(true, nil)
 
 		assert.NoError(t, fc.fakeController.handleDelRouterLBRule(makeInfo()))
 	})
@@ -1055,37 +1086,4 @@ func Test_enqueueUpdateRouterLBRule_isRecreate(t *testing.T) {
 			assert.Equal(t, tt.wantIsRecreate, info.IsRecreate)
 		})
 	}
-}
-
-func Test_cleanupRouterLBVipsUnscoped(t *testing.T) {
-	fakeController, err := newFakeControllerWithOptions(t, nil)
-	require.NoError(t, err)
-	ctrl := fakeController.fakeController
-	mockOvnClient := fakeController.mockOvnClient
-
-	vips := []string{"192.168.1.10:80", "192.168.1.10:443"}
-	lbs := []ovnnb.LoadBalancer{
-		{Name: "vpc-a-tcp", Vips: map[string]string{"192.168.1.10:80": "10.0.0.1:80"}},
-		{Name: "vpc-b-tcp", Vips: map[string]string{"192.168.1.10:443": "10.0.0.2:443"}},
-	}
-
-	mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(
-		func(filter func(lb *ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
-			matched := make([]ovnnb.LoadBalancer, 0, len(lbs))
-			for i := range lbs {
-				if filter(&lbs[i]) {
-					matched = append(matched, lbs[i])
-				}
-			}
-			return matched, nil
-		},
-	)
-	for _, lb := range lbs {
-		for _, vip := range vips {
-			mockOvnClient.EXPECT().LoadBalancerDeleteVip(lb.Name, vip, true).Return(nil)
-		}
-	}
-	mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
-
-	require.NoError(t, ctrl.cleanupRouterLBVips(nil, vips))
 }

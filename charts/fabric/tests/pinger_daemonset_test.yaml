@@ -1,0 +1,36 @@
+suite: pinger DaemonSet
+templates:
+  - pinger/pinger-daemonset.yaml
+tests:
+  - it: stays out of the host PID namespace
+    asserts:
+      - isKind:
+          of: DaemonSet
+      - equal:
+          path: spec.template.spec.hostPID
+          value: false
+
+  - it: mounts the OVS and OVN run directories that hold the control sockets
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /var/run/openvswitch
+            name: host-run-ovs
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /var/run/ovn
+            name: host-run-ovn
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-run-ovs
+            hostPath:
+              path: /run/openvswitch
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-run-ovn
+            hostPath:
+              path: /run/ovn

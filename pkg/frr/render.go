@@ -1,6 +1,7 @@
 package frr
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -18,7 +19,28 @@ const (
 	noFibRouteMap = "KUBE-OVN-NO-FIB"
 	advPrefixList = "KUBE-OVN-ADVERTISE"
 	nhRouteMap    = "KUBE-OVN-NH-"
+	bfdProfile    = "KUBE-OVN-BFD"
 )
+
+// BFD timer ranges that FRR accepts.
+const (
+	bfdMinDetectMultiplier = 2
+	bfdMaxDetectMultiplier = 255
+	bfdMinIntervalMs       = 10
+	bfdMaxIntervalMs       = 60000
+)
+
+// BfdTimers are the timers of the BFD profile of the peers with BFD. A zero
+// field keeps the FRR default.
+type BfdTimers struct {
+	DetectMultiplier   uint32
+	ReceiveIntervalMs  uint32
+	TransmitIntervalMs uint32
+}
+
+func (t BfdTimers) isSet() bool {
+	return t != BfdTimers{}
+}
 
 type VpcAdvertisement struct {
 	VpcName string
@@ -44,6 +66,7 @@ type RenderInput struct {
 	ConnectTime     int64
 	EbgpMultiHop    bool
 	GracefulRestart bool
+	Bfd             BfdTimers
 	Vpcs            []VpcAdvertisement
 	HostTables      []uint32
 }
@@ -57,6 +80,13 @@ func BuildRenderInput(conf *fabricv1.BgpConf, nodeName, routerID string, vpcs []
 		EbgpMultiHop:    conf.Spec.EbgpMultiHop,
 		GracefulRestart: conf.Spec.GracefulRestart,
 		Vpcs:            vpcs,
+	}
+	if bfd := conf.Spec.BFD; bfd != nil {
+		input.Bfd = BfdTimers{
+			DetectMultiplier:   bfd.DetectMultiplier,
+			ReceiveIntervalMs:  bfd.ReceiveIntervalMs,
+			TransmitIntervalMs: bfd.TransmitIntervalMs,
+		}
 	}
 	if len(conf.Spec.RedistributeTables) > 0 {
 		input.HostTables = slices.Compact(slices.Sorted(slices.Values(conf.Spec.RedistributeTables)))
@@ -76,7 +106,16 @@ func BuildRenderInput(conf *fabricv1.BgpConf, nodeName, routerID string, vpcs []
 	if input.KeepaliveTime > 0 && input.HoldTime == 0 {
 		input.HoldTime = input.KeepaliveTime * 3
 	}
+	// A peer replaces the neighbours entry of its address: two entries gave
+	// two remote-as lines, and a reload could keep the ASN of peerASN.
+	peered := make(map[string]bool, len(conf.Spec.Peers))
+	for _, n := range conf.Spec.Peers {
+		peered[n.Address] = true
+	}
 	for _, addr := range conf.Spec.Neighbours {
+		if peered[addr] {
+			continue
+		}
 		input.Neighbors = append(input.Neighbors, Neighbor{
 			Address:  addr,
 			ASN:      conf.Spec.PeerASN,
@@ -116,9 +155,12 @@ func ValidateRenderInput(input RenderInput) error {
 		if n.ASN == 0 {
 			return fmt.Errorf("neighbor %s has no ASN: set peers[].asn or peerASN", n.Address)
 		}
-		if strings.ContainsFunc(n.Password, unicode.IsControl) {
-			return fmt.Errorf("neighbor %s password contains control characters", n.Address)
+		if err := validatePassword(n.Password); err != nil {
+			return fmt.Errorf("neighbor %s password %w", n.Address, err)
 		}
+	}
+	if err := validateBfdTimers(input.Bfd); err != nil {
+		return err
 	}
 	for _, entry := range input.AdvertiseFilter {
 		if err := validateFilterEntry(entry); err != nil {
@@ -153,6 +195,59 @@ func ValidateRenderInput(input RenderInput) error {
 		}
 	}
 	return nil
+}
+
+// tcpMD5MaxKeyLen is TCP_MD5SIG_MAXKEYLEN of Linux: the kernel refuses a
+// longer TCP-MD5 key and the session never comes up.
+const tcpMD5MaxKeyLen = 80
+
+// validatePassword checks that FRR takes the password as one word of
+// "neighbor X password WORD": a space would split it into extra tokens and
+// the reload would fail, a control character could inject a line.
+func validatePassword(password string) error {
+	if strings.ContainsFunc(password, unicode.IsControl) {
+		return errors.New("contains control characters")
+	}
+	if strings.ContainsFunc(password, unicode.IsSpace) {
+		return errors.New("contains white space")
+	}
+	if len(password) > tcpMD5MaxKeyLen {
+		return fmt.Errorf("is longer than %d bytes", tcpMD5MaxKeyLen)
+	}
+	return nil
+}
+
+func validateBfdTimers(t BfdTimers) error {
+	if t.DetectMultiplier != 0 && (t.DetectMultiplier < bfdMinDetectMultiplier || t.DetectMultiplier > bfdMaxDetectMultiplier) {
+		return fmt.Errorf("bfd detect multiplier %d is outside %d-%d", t.DetectMultiplier, bfdMinDetectMultiplier, bfdMaxDetectMultiplier)
+	}
+	for name, v := range map[string]uint32{"receive": t.ReceiveIntervalMs, "transmit": t.TransmitIntervalMs} {
+		if v != 0 && (v < bfdMinIntervalMs || v > bfdMaxIntervalMs) {
+			return fmt.Errorf("bfd %s interval %d ms is outside %d-%d", name, v, bfdMinIntervalMs, bfdMaxIntervalMs)
+		}
+	}
+	return nil
+}
+
+// usesBfdProfile reports whether the peers with BFD use the profile with
+// the configured timers instead of the FRR defaults.
+func usesBfdProfile(input RenderInput) bool {
+	return input.Bfd.isSet() && slices.ContainsFunc(input.Neighbors, func(n Neighbor) bool { return n.BFD })
+}
+
+func renderBfdProfile(b *strings.Builder, t BfdTimers) {
+	b.WriteString("bfd\n")
+	fmt.Fprintf(b, " profile %s\n", bfdProfile)
+	if t.DetectMultiplier != 0 {
+		fmt.Fprintf(b, "  detect-multiplier %d\n", t.DetectMultiplier)
+	}
+	if t.ReceiveIntervalMs != 0 {
+		fmt.Fprintf(b, "  receive-interval %d\n", t.ReceiveIntervalMs)
+	}
+	if t.TransmitIntervalMs != 0 {
+		fmt.Fprintf(b, "  transmit-interval %d\n", t.TransmitIntervalMs)
+	}
+	b.WriteString(" exit\n !\nexit\n!\n")
 }
 
 func validateFilterEntry(entry string) error {
@@ -197,6 +292,11 @@ func Render(input RenderInput) string {
 		return b.String()
 	}
 
+	withProfile := usesBfdProfile(input)
+	if withProfile {
+		renderBfdProfile(&b, input.Bfd)
+	}
+
 	fmt.Fprintf(&b, "router bgp %d\n", input.LocalASN)
 	if input.RouterID != "" {
 		fmt.Fprintf(&b, " bgp router-id %s\n", input.RouterID)
@@ -219,7 +319,10 @@ func Render(input RenderInput) string {
 		if input.ConnectTime > 0 {
 			fmt.Fprintf(&b, " neighbor %s timers connect %d\n", n.Address, input.ConnectTime)
 		}
-		if n.BFD {
+		switch {
+		case n.BFD && withProfile:
+			fmt.Fprintf(&b, " neighbor %s bfd profile %s\n", n.Address, bfdProfile)
+		case n.BFD:
 			fmt.Fprintf(&b, " neighbor %s bfd\n", n.Address)
 		}
 	}

@@ -89,6 +89,43 @@ external switch. FRR keeps one BGP route per prefix across all
 soon as either table is flushed, and a gateway node that loses one VPC
 would withdraw the EIPs of the other.
 
+## Router id, BFD timers and password
+
+Every node that a BgpConf selects runs its own BGP speaker and needs its
+own router id. The agent of a node takes, in order:
+
+1. the annotation `fabric.cloudyfolks.io/bgp_router_id` on the Node;
+2. `spec.routerId`, only on the node that owns that address;
+3. the IPv4 `InternalIP` of the node.
+
+A `spec.routerId` that is not an address of the node is ignored, and
+the node entry in the BgpConf status says so. The agent cannot see the
+other nodes, so two annotations with the same value are not detected:
+give each node its own.
+
+`spec.bfd` sets the timers of every peer with `bfd: true`:
+
+| Field | Range | FRR default |
+|---|---|---|
+| `spec.bfd.detectMultiplier` | 2-255 | 3 |
+| `spec.bfd.receiveIntervalMs` | 10-60000 ms | 300 |
+| `spec.bfd.transmitIntervalMs` | 10-60000 ms | 300 |
+
+The agent renders them into one FRR BFD profile, `KUBE-OVN-BFD`, and
+points the peers with BFD at it. Without `spec.bfd` it renders plain
+`neighbor <peer> bfd`, as before. A field left out keeps the FRR
+default. The peer detects a failure after about
+`detectMultiplier x max(local transmit, peer receive)`.
+
+`spec.password` is the TCP-MD5 key of every peer. It must be one word of
+at most 80 bytes without white space or control characters: FRR takes
+one word and Linux refuses a longer key. The agent rejects any other
+value, and the node status of the BgpConf reports it without the
+password. The password is stored in the BgpConf itself, which is
+cluster scoped: limit who may read `bgp-confs`. The agent writes it to
+`frr.conf` with mode 0600, and the reload script redacts it from the
+errors it reports.
+
 ## Host tables
 
 `spec.redistributeTables` on the BgpConf lists kernel routing tables

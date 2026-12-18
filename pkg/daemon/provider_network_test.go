@@ -162,3 +162,22 @@ func TestEnqueueUpdateNodeDoesNotRepeatProviderNetworkInitializationSuccessEvent
 	controller.enqueueUpdateNode(node, node.DeepCopy())
 	requireNoProviderNetworkEvent(t, recorder)
 }
+
+func TestProviderNetworkHostVlanInterfaces(t *testing.T) {
+	t.Parallel()
+
+	exists := func(name string) bool { return name != "bond0.30" }
+	detect := func(nic string) []int {
+		require.Equal(t, "bond0", nic)
+		return []int{10, 40}
+	}
+
+	pn := &fabricv1.ProviderNetwork{Spec: fabricv1.ProviderNetworkSpec{
+		DefaultInterface: "bond0",
+		VlanInterfaces:   []string{"bond0.10", "bond0.30", "bond0"},
+	}}
+	require.Equal(t, map[string]int{"bond0.10": 10}, providerNetworkHostVlanInterfaces(pn, "bond0", exists, detect))
+
+	pn.Spec.PreserveVlanInterfaces = true
+	require.Equal(t, map[string]int{"bond0.10": 10, "bond0.40": 40}, providerNetworkHostVlanInterfaces(pn, "bond0", exists, detect))
+}

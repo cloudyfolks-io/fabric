@@ -1,0 +1,81 @@
+suite: fabric-controller disruption budget
+templates:
+  - controller/controller-pdb.yaml
+  - controller/controller-deployment.yaml
+tests:
+  - it: lets voluntary evictions take one of three replicas at a time
+    template: controller/controller-pdb.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+        - "10.0.0.2"
+        - "10.0.0.3"
+    asserts:
+      - isKind:
+          of: PodDisruptionBudget
+      - equal:
+          path: metadata.name
+          value: fabric-controller
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - notExists:
+          path: spec.minAvailable
+
+  - it: selects the fabric-controller pods
+    template: controller/controller-pdb.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: fabric-controller
+            app.kubernetes.io/part-of: fabric
+
+  - it: matches the labels of the fabric-controller pod template
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: fabric-controller
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/part-of"]
+          value: fabric
+
+  - it: still allows a drain with a single replica
+    template: controller/controller-pdb.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+
+  - it: follows the fabric namespace
+    template: controller/controller-pdb.yaml
+    set:
+      namespace: fabric-system
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: fabric-system
+
+  - it: is not rendered without the data plane
+    template: controller/controller-pdb.yaml
+    set:
+      installMode: controlPlaneOnly
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - hasDocuments:
+          count: 0

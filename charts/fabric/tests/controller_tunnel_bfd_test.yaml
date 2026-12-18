@@ -1,0 +1,50 @@
+suite: tunnel BFD timers of the controller
+templates:
+  - controller/controller-deployment.yaml
+tests:
+  - it: keeps the OVS defaults
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-min-rx=0
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-min-tx=0
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-mult=0
+
+  - it: passes the timers
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      networking.tunnelBfd.minRx: 300
+      networking.tunnelBfd.minTx: 300
+      networking.tunnelBfd.mult: 3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-min-rx=300
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-min-tx=300
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-mult=3
+
+  - it: keeps the default for an empty value and passes a placeholder through
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      networking.tunnelBfd.minRx: ""
+      networking.tunnelBfd.minTx: "${TUNNEL_BFD_MIN_TX}"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-min-rx=0
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --tunnel-bfd-min-tx=${TUNNEL_BFD_MIN_TX}

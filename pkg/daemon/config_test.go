@@ -187,3 +187,8 @@ func TestGetEncapIPByNetworkEmptyNodeNetworks(t *testing.T) {
 	_, err = config.GetEncapIPByNetwork("storage")
 	require.Error(t, err)
 }
+
+func TestNodeInitAnnotationsCarryThePodMTU(t *testing.T) {
+	require.Equal(t, util.KVPatch{util.ChassisAnnotation: "c1", util.PodMTUAnnotation: "8900"}, NodeInitAnnotations("c1", &Configuration{MTU: 8900}))
+	require.Equal(t, util.KVPatch{util.ChassisAnnotation: "c1"}, NodeInitAnnotations("c1", &Configuration{}))
+}

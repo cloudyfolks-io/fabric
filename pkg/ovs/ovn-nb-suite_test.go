@@ -135,6 +135,10 @@ func (suite *OvnClientTestSuite) Test_SetNodeLocalDNSIP() {
 	suite.testSetNodeLocalDNSIP()
 }
 
+func (suite *OvnClientTestSuite) Test_SetTunnelBFD() {
+	suite.testSetTunnelBFD()
+}
+
 func (suite *OvnClientTestSuite) Test_CreateLogicalSwitch() {
 	suite.testCreateLogicalSwitch()
 }
@@ -217,6 +221,10 @@ func (suite *OvnClientTestSuite) Test_SetLogicalSwitchPortVirtualParents() {
 
 func (suite *OvnClientTestSuite) Test_SetVirtualLogicalSwitchPortVirtualParents() {
 	suite.testSetVirtualLogicalSwitchPortVirtualParents()
+}
+
+func (suite *OvnClientTestSuite) Test_SetGatewayLogicalSwitchPortGarp() {
+	suite.testSetGatewayLogicalSwitchPortGarp()
 }
 
 func (suite *OvnClientTestSuite) Test_SetLogicalSwitchPortArpProxy() {
@@ -549,6 +557,10 @@ func (suite *OvnClientTestSuite) Test_SetLoadBalancerHairpinSNATIP() {
 
 func (suite *OvnClientTestSuite) Test_SetLoadBalancerCtFlush() {
 	suite.testSetLoadBalancerCtFlush()
+}
+
+func (suite *OvnClientTestSuite) Test_LoadBalancerVipOwnership() {
+	suite.testLoadBalancerVipOwnership()
 }
 
 func (suite *OvnClientTestSuite) Test_LoadBalancerAddIPPortMapping() {
@@ -941,6 +953,10 @@ func (suite *OvnClientTestSuite) Test_AddNat() {
 
 func (suite *OvnClientTestSuite) Test_EnsureNatGatewayPort() {
 	suite.testEnsureNatGatewayPort()
+}
+
+func (suite *OvnClientTestSuite) Test_EnsureNatCentralized() {
+	suite.testEnsureNatCentralized()
 }
 
 func (suite *OvnClientTestSuite) Test_GetNATByUUID() {

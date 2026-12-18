@@ -973,6 +973,10 @@ func (c *Controller) Run(ctx context.Context) {
 		util.LogFatalAndExit(err, "failed to set NB_Global ipsec")
 	}
 
+	if err := c.OVNNbClient.SetTunnelBFD(c.config.TunnelBFD); err != nil {
+		util.LogFatalAndExit(err, "failed to set the NB_Global tunnel BFD options")
+	}
+
 	if err := c.InitOVN(); err != nil {
 		util.LogFatalAndExit(err, "failed to initialize ovn resources")
 	}
@@ -1022,16 +1026,22 @@ func (c *Controller) Run(ctx context.Context) {
 func (c *Controller) dbStatus() {
 	const maxFailures = 5
 
+	// The echo holds the read lock of the OVSDB client until it returns, and
+	// the client cannot drop a dead connection (a host cut) while a call holds
+	// it: an echo without a deadline kept fabric-controller off the new raft
+	// leader for 113 s in S1-B.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.config.OvnTimeout)*time.Second)
+	defer cancel()
 	done := make(chan error, 2)
 	go func() {
-		done <- c.OVNNbClient.Echo(context.Background())
+		done <- c.OVNNbClient.Echo(ctx)
 	}()
 	go func() {
-		done <- c.OVNSbClient.Echo(context.Background())
+		done <- c.OVNSbClient.Echo(ctx)
 	}()
 
 	resultsReceived := 0
-	timeout := time.After(time.Duration(c.config.OvnTimeout) * time.Second)
+	timeout := ctx.Done()
 
 	for resultsReceived < 2 {
 		select {
@@ -1223,6 +1233,7 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	}
 
 	if c.config.EnableLb {
+		go wait.Until(c.gcProbeVIPs, 15*time.Second, ctx.Done())
 		go wait.Until(runWorker("delete service", c.deleteServiceQueue, c.handleDeleteService), time.Second, ctx.Done())
 
 		go wait.Until(runWorker("add/update router lb rule", c.addRouterLBRuleQueue, c.handleAddOrUpdateRouterLBRule), time.Second, ctx.Done())
@@ -1297,6 +1308,8 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	go wait.Until(runWorker("delete ovn eip", c.delOvnEipQueue, c.handleDelOvnEip), time.Second, ctx.Done())
 
 	go wait.Until(runWorker("add ovn fip", c.addOvnFipQueue, c.handleAddOvnFip), time.Second, ctx.Done())
+	go wait.Until(c.resyncDynamicRoutingOvnFips, time.Minute, ctx.Done())
+	go wait.Until(c.holdNotReadyGateways, 5*time.Second, ctx.Done())
 	go wait.Until(runWorker("update ovn fip", c.updateOvnFipQueue, c.handleUpdateOvnFip), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete ovn fip", c.delOvnFipQueue, c.handleDelOvnFip), time.Second, ctx.Done())
 

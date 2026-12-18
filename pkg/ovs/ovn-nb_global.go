@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 
 	"k8s.io/klog/v2"
@@ -242,5 +243,52 @@ func (c *OVNNbClient) SetSkipConntrackCidrs(skipConntrackCidrs string) error {
 		return fmt.Errorf("failed to remove NB_Global option skip_conntrack_dst_cidrs, %w", err)
 	}
 
+	return nil
+}
+
+// TunnelBFDTimers are the BFD timers of the tunnel interfaces between the
+// chassis. ovn-northd copies the NB_Global options bfd-min-rx, bfd-min-tx and
+// bfd-mult to SB_Global, and ovn-controller writes them to the bfd column of
+// every tunnel interface. Tunnel BFD decides when a gateway chassis is
+// dead and another one claims its gateway ports. A zero field leaves the
+// option out, so OVS keeps its default (min_rx 1000 ms, min_tx 100 ms,
+// mult 3: about 3 s to detect a dead chassis).
+type TunnelBFDTimers struct {
+	MinRx int
+	MinTx int
+	Mult  int
+}
+
+const (
+	nbGlobalBFDMinRx = "bfd-min-rx"
+	nbGlobalBFDMinTx = "bfd-min-tx"
+	nbGlobalBFDMult  = "bfd-mult"
+)
+
+func (c *OVNNbClient) SetTunnelBFD(timers TunnelBFDTimers) error {
+	nbGlobal, err := c.GetNbGlobal()
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("failed to get nb global: %w", err)
+	}
+
+	options := make(map[string]string, len(nbGlobal.Options)+3)
+	maps.Copy(options, nbGlobal.Options)
+	for key, value := range map[string]int{nbGlobalBFDMinRx: timers.MinRx, nbGlobalBFDMinTx: timers.MinTx, nbGlobalBFDMult: timers.Mult} {
+		if value > 0 {
+			options[key] = strconv.Itoa(value)
+		} else {
+			delete(options, key)
+		}
+	}
+	if maps.Equal(options, nbGlobal.Options) {
+		return nil
+	}
+
+	nbGlobal.Options = options
+	if err := c.UpdateNbGlobal(nbGlobal, &nbGlobal.Options); err != nil {
+		klog.Error(err)
+		return fmt.Errorf("failed to set the tunnel BFD options of NB_Global: %w", err)
+	}
 	return nil
 }

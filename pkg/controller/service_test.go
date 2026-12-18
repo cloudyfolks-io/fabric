@@ -388,22 +388,33 @@ func Test_enqueueUpdateServiceSkipsIrrelevantUpdates(t *testing.T) {
 	}
 }
 
-func TestSwitchRuleServiceHealthCheckChangeQueuesEndpoints(t *testing.T) {
-	controller := &Controller{
-		config:                        &Configuration{EnableLb: true},
-		addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue[string]("EndpointSlice", nil),
-	}
-	t.Cleanup(controller.addOrUpdateEndpointSliceQueue.ShutDown)
-	old := &v1.Service{ObjectMeta: metav1.ObjectMeta{
-		Name: "slr-test", Namespace: "test", ResourceVersion: "1",
-		Annotations: map[string]string{util.SwitchLBRuleVipsAnnotation: "10.0.0.8"},
-	}}
-	updated := old.DeepCopy()
-	updated.ResourceVersion = "2"
-	updated.Annotations[util.ServiceHealthCheck] = "false"
+func TestRuleServiceHealthCheckChangeQueuesEndpoints(t *testing.T) {
+	for _, annotation := range []string{util.SwitchLBRuleVipsAnnotation, util.RouterLBRuleVipsAnnotation} {
+		t.Run(annotation, func(t *testing.T) {
+			controller := &Controller{
+				config:                        &Configuration{EnableLb: true},
+				addOrUpdateEndpointSliceQueue: newTypedRateLimitingQueue[string]("EndpointSlice", nil),
+			}
+			t.Cleanup(controller.addOrUpdateEndpointSliceQueue.ShutDown)
+			enabled := &v1.Service{ObjectMeta: metav1.ObjectMeta{
+				Name: "rule-test", Namespace: "test", ResourceVersion: "1",
+				Annotations: map[string]string{annotation: "10.0.0.8"},
+			}}
+			disabled := enabled.DeepCopy()
+			disabled.ResourceVersion = "2"
+			disabled.Annotations[util.ServiceHealthCheck] = "false"
+			reEnabled := enabled.DeepCopy()
+			reEnabled.ResourceVersion = "3"
 
-	controller.enqueueUpdateService(old, updated)
-	require.Equal(t, 1, controller.addOrUpdateEndpointSliceQueue.Len())
+			for _, change := range [][2]*v1.Service{{enabled, disabled}, {disabled, reEnabled}} {
+				controller.enqueueUpdateService(change[0], change[1])
+				require.Equal(t, 1, controller.addOrUpdateEndpointSliceQueue.Len())
+				key, _ := controller.addOrUpdateEndpointSliceQueue.Get()
+				require.Equal(t, "test/rule-test", key)
+				controller.addOrUpdateEndpointSliceQueue.Done(key)
+			}
+		})
+	}
 }
 
 func Test_enqueueUpdateEndpointSliceSkipsContentlessUpdates(t *testing.T) {

@@ -23,7 +23,7 @@ UDP_CONN_CHECK_PORT=${UDP_CONN_CHECK_PORT:-8101}
 showHelp(){
   echo "kubectl ko {subcommand} [option...]"
   echo "Available Subcommands:"
-  echo "  [nb|sb] [status|kick|backup|dbstatus|restore]     ovn-db operations show cluster status, kick stale server, backup database, get db consistency status or restore ovn nb db when met 'inconsistent data' error"
+  echo "  [nb|sb] [status|stale|kick|backup|dbstatus|restore]     ovn-db operations show cluster status, list stale raft members, kick stale server, backup database, get db consistency status or restore ovn nb db when met 'inconsistent data' error"
   echo "  nbctl [ovn-nbctl options ...]    invoke ovn-nbctl"
   echo "  sbctl [ovn-sbctl options ...]    invoke ovn-sbctl"
   echo "  vsctl {nodeName} [ovs-vsctl options ...]   invoke ovs-vsctl on the specified node"
@@ -932,6 +932,80 @@ checkKubeProxy(){
   echo "kube-proxy ready"
 }
 
+# usage: cluster/status output | raftStaleMembers "CONFIGURED_IP..." "LIVE_SID..."
+# Prints "SID ADDRESS REASON" for every raft member that is stale:
+#   not-configured  its address is not one of the configured master IPs
+#   replaced        another member uses the same address and this one is not
+#                   the server that runs there now (its SID is not in LIVE_SID)
+# A configured member that is only down is not stale. LIVE_SID holds the full
+# server IDs that the running ovn-central pods report with cluster/sid.
+raftStaleMembers(){
+  awk -v configured="$1" -v live="$2" '
+    BEGIN {
+      n = split(configured, ips, /[ ,]+/)
+      for (i = 1; i <= n; i++) if (ips[i] != "") wanted[ips[i]] = 1
+      nlive = split(live, sids, /[ ,]+/)
+    }
+    /^Servers:/ { servers = 1; next }
+    servers && /^[ \t]+[0-9a-f]+ \(/ {
+      if (!match($0, / at [^)]+\)/)) next
+      addr = substr($0, RSTART + 4, RLENGTH - 5)
+      ip = addr
+      sub(/^(ssl|tcp):/, "", ip)
+      if (ip ~ /^\[/) { sub(/^\[/, "", ip); sub(/\].*$/, "", ip) } else { sub(/:[0-9]+$/, "", ip) }
+      count++
+      sid[count] = $1; address[count] = addr; host[count] = ip
+      members[ip]++
+      next
+    }
+    servers && !/^[ \t]/ { servers = 0 }
+    END {
+      for (i = 1; i <= count; i++) {
+        if (!(host[i] in wanted)) { print sid[i], address[i], "not-configured"; continue }
+        if (members[host[i]] < 2) continue
+        running = 0
+        for (j = 1; j <= nlive; j++) if (sids[j] != "" && index(sids[j], sid[i]) == 1) running = 1
+        if (!running) print sid[i], address[i], "replaced"
+      }
+    }
+  '
+}
+
+# usage: raftStale {nb|sb}
+# Lists stale raft members of the NB or SB cluster with the command that
+# removes each. It changes nothing.
+raftStale(){
+  local component=$1 db ctl pod configured live_sids pods
+  case $component in
+    nb) db=OVN_Northbound; ctl=/var/run/ovn/ovnnb_db.ctl; pod=$OVN_NB_POD ;;
+    sb) db=OVN_Southbound; ctl=/var/run/ovn/ovnsb_db.ctl; pod=$OVN_SB_POD ;;
+  esac
+  configured=$(kubectl get deployment -n $FABRIC_NS ovn-central -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="NODE_IPS")].value}')
+  if [ -z "$configured" ]; then
+    echo "NODE_IPS of deployment ovn-central is empty: single-replica ovn-central has no raft members to check"
+    return
+  fi
+  live_sids=
+  pods=$(kubectl get pod -n $FABRIC_NS -l app=ovn-central --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}')
+  for p in $pods; do
+    live_sids="$live_sids $(kubectl exec "$p" -n $FABRIC_NS -c ovn-central -- ovn-appctl -t $ctl cluster/sid $db 2>/dev/null || true)"
+  done
+  local stale
+  stale=$(kubectl exec "$pod" -n $FABRIC_NS -c ovn-central -- ovn-appctl -t $ctl cluster/status $db | raftStaleMembers "$configured" "$live_sids")
+  if [ -z "$stale" ]; then
+    echo "no stale $component raft member (configured: $configured)"
+    return
+  fi
+  # The address is ambiguous for a replaced member: the live member shares it.
+  echo "$stale" | while read -r sid addr reason; do
+    target=$addr
+    if [ "$reason" = "replaced" ]; then
+      target=$sid
+    fi
+    echo "stale $component raft member $sid at $addr ($reason); remove it with: kubectl ko $component kick $target"
+  done
+}
+
 dbtool(){
   suffix=$(date +%m%d%H%M%s)
   component="$1"; shift
@@ -945,6 +1019,9 @@ dbtool(){
           ;;
         kick)
           kubectl exec "$OVN_NB_POD" -n $FABRIC_NS -c ovn-central -- ovn-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/kick OVN_Northbound "$1"
+          ;;
+        stale)
+          raftStale nb
           ;;
         backup)
           kubectl exec "$OVN_NB_POD" -n $FABRIC_NS -c ovn-central -- ovsdb-tool cluster-to-standalone /etc/ovn/ovnnb_db.$suffix.backup /etc/ovn/ovnnb_db.db
@@ -1032,6 +1109,9 @@ dbtool(){
           ;;
         kick)
           kubectl exec "$OVN_SB_POD" -n $FABRIC_NS -c ovn-central -- ovn-appctl -t /var/run/ovn/ovnsb_db.ctl cluster/kick OVN_Southbound "$1"
+          ;;
+        stale)
+          raftStale sb
           ;;
         backup)
           kubectl exec "$OVN_SB_POD" -n $FABRIC_NS -c ovn-central -- ovsdb-tool cluster-to-standalone /etc/ovn/ovnsb_db.$suffix.backup /etc/ovn/ovnsb_db.db

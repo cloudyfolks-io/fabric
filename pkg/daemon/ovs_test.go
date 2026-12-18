@@ -8,37 +8,37 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-func TestClassifyProviderVlanPort(t *testing.T) {
+// TestClassifyProviderVlanPortForBridgeRemovesHostVlanTakeover (F-1bond): an
+// OVS internal port that took the addresses of a host VLAN interface (the
+// one-bond layout, bond0.10) gets no frame while the kernel VLAN device
+// exists, so Fabric must not keep such a port, also for an interface that is
+// still in spec.vlanInterfaces.
+func TestClassifyProviderVlanPortForBridgeRemovesHostVlanTakeover(t *testing.T) {
 	t.Parallel()
 
-	bridge := "br-underlay"
-	const vlanID = 500
+	hostVlanInterfaces := map[string]int{"bond0.10": 10}
 
-	require.Equal(t, providerVlanPortCurrent, classifyProviderVlanPort("kv500-l2bvmi7mc", bridge, vlanID))
-	require.Equal(t, providerVlanPortLegacy, classifyProviderVlanPort("br-underlay-vlan500", bridge, vlanID))
-	require.Equal(t, providerVlanPortCurrent, classifyProviderVlanPort("br-e-vlan10", "br-e", 10))
-	require.Equal(t, providerVlanPortUnrelated, classifyProviderVlanPort("enp16s0f0", bridge, vlanID))
-}
+	kind, vlanID, vlanInterface := classifyProviderVlanPortForBridge(util.VlanInternalPortName("br-public", 10), "br-public", hostVlanInterfaces, true)
+	require.Equal(t, providerVlanPortStale, kind)
+	require.Equal(t, 10, vlanID)
+	require.Equal(t, "bond0.10", vlanInterface)
 
-func TestClassifyProviderVlanPortForBridge(t *testing.T) {
-	t.Parallel()
+	kind, vlanID, vlanInterface = classifyProviderVlanPortForBridge("br-e-vlan10", "br-e", hostVlanInterfaces, true)
+	require.Equal(t, providerVlanPortStale, kind)
+	require.Equal(t, 10, vlanID)
+	require.Equal(t, "bond0.10", vlanInterface)
 
-	vlanInterfaces := map[string]int{"bond0.20": 20}
-
-	kind, vlanID, vlanInterface := classifyProviderVlanPortForBridge(util.VlanInternalPortName("br-underlay", 20), "br-underlay", vlanInterfaces, true)
-	require.Equal(t, providerVlanPortCurrent, kind)
-	require.Equal(t, 20, vlanID)
-	require.Equal(t, "bond0.20", vlanInterface)
-
-	kind, vlanID, vlanInterface = classifyProviderVlanPortForBridge(util.VlanInternalPortName("br-underlay", 30), "br-underlay", vlanInterfaces, true)
+	kind, vlanID, vlanInterface = classifyProviderVlanPortForBridge(util.VlanInternalPortName("br-public", 30), "br-public", hostVlanInterfaces, true)
 	require.Equal(t, providerVlanPortStale, kind)
 	require.Equal(t, 30, vlanID)
 	require.Empty(t, vlanInterface)
 
-	kind, vlanID, vlanInterface = classifyProviderVlanPortForBridge("br-underlay-vlan20", "br-underlay", vlanInterfaces, false)
+	kind, vlanID, _ = classifyProviderVlanPortForBridge("br-underlay-vlan20", "br-underlay", hostVlanInterfaces, false)
 	require.Equal(t, providerVlanPortForeign, kind)
 	require.Equal(t, 20, vlanID)
-	require.Empty(t, vlanInterface)
+
+	kind, _, _ = classifyProviderVlanPortForBridge("bond0", "br-public", hostVlanInterfaces, true)
+	require.Equal(t, providerVlanPortUnrelated, kind)
 }
 
 func TestProviderBridgePortCleanupAction(t *testing.T) {

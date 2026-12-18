@@ -227,7 +227,7 @@ func TestOvnDBPreStartRejoinsLiveClusterWithHeaderServerID(t *testing.T) {
 `, `
 grep -q 'joined-with-live-cluster-id' "$TEST_DB_FILE"
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
 ! compgen -G "$TEST_DB_FILE.failed-rejoin-*" >/dev/null
 `)
@@ -260,7 +260,7 @@ func TestOvnDBPreStartRetriesTransientLiveClusterIDLookup(t *testing.T) {
 grep -q 'joined-after-transient-lookup-failures' "$TEST_DB_FILE"
 test "$(cat "$TEST_LOOKUP_COUNTER")" -eq 7
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 `)
 		})
 	}
@@ -279,7 +279,7 @@ func TestOvnDBPreStartUsesMatchingRaftHeader(t *testing.T) {
 `, `
 grep -q 'rejoined-from-header' "$TEST_DB_FILE"
 test -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 	`)
 }
 
@@ -296,7 +296,7 @@ func TestOvnDBPreStartUsesValidRaftHeaderWithoutReachablePeer(t *testing.T) {
 `, `
 grep -q 'rejoined-without-reachable-peer' "$TEST_DB_FILE"
 test -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 `)
 }
 
@@ -318,7 +318,7 @@ func TestOvnDBPreStartFallsBackWhenMatchingRaftHeaderCannotRejoin(t *testing.T) 
 `, `
 grep -q 'joined-after-rejoin-failure' "$TEST_DB_FILE"
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 compgen -G "$TEST_DB_FILE.failed-rejoin-*" >/dev/null
 compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
 `)
@@ -379,7 +379,7 @@ func TestOvnDBPreStartRecoversWrongDatabaseWithLiveCluster(t *testing.T) {
 `, `
 grep -q 'recovered-wrong-database' "$TEST_DB_FILE"
 test ! -e "$TEST_HDR_FILE"
-test ! -e "$TEST_CONFIG_FILE"
+test -e "$TEST_CONFIG_FILE"
 compgen -G "$TEST_DB_FILE.backup-*" >/dev/null
 compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
 `)

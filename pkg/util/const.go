@@ -41,6 +41,9 @@ const (
 	ChassisAnnotation            = "fabric.cloudyfolks.io/chassis"
 	VMAnnotation                 = "fabric.cloudyfolks.io/virtualmachine"
 	ActivationStrategyAnnotation = "fabric.cloudyfolks.io/activation_strategy"
+	// BgpRouterIDAnnotation on a Node sets the BGP router id that the
+	// fabric-frr agent of that node renders.
+	BgpRouterIDAnnotation = "fabric.cloudyfolks.io/bgp_router_id"
 
 	VpcEipAnnotation  = "fabric.cloudyfolks.io/vpc_eip"
 	VpcDnatEPortLabel = "fabric.cloudyfolks.io/vpc_dnat_eport"
@@ -103,9 +106,28 @@ const (
 	ProviderNetworkInterfaceTemplate  = "%s.provider-network.cloudyfolks.io/interface"
 	ProviderNetworkMtuTemplate        = "%s.provider-network.cloudyfolks.io/mtu"
 	ProviderNetworkVlanIntTemplate    = "%s.provider-network.cloudyfolks.io/vlan_interfaces"
+	// ProviderNetworkUplinkDownTemplate is the node label that fabric-daemon
+	// sets to "true" while the interface of the provider network on the node
+	// has no carrier. The controller then moves the external gateways on that
+	// provider network to other nodes.
+	ProviderNetworkUplinkDownTemplate = "%s.provider-network.cloudyfolks.io/uplink_down"
 	MirrorControlAnnotationTemplate   = "%s.cloudyfolks.io/mirror"
 	PodNicAnnotationTemplate          = "%s.cloudyfolks.io/pod_nic_type"
 	VMAnnotationTemplate              = "%s.cloudyfolks.io/virtualmachine"
+
+	// GatewayHoldLabel keeps the external gateways of every VPC off a node
+	// while it is set, whatever its value. The controller sets it to
+	// GatewayHoldNotReady on a gateway node that is not Ready, and
+	// fabric-daemon removes that value once the node has been ready to carry
+	// gateways for its hold time. Another value belongs to whoever set it,
+	// for example a host upgrade that restarts the node's ovs-ovn, which then
+	// hands it to fabric-daemon by setting GatewayHoldNotReady.
+	GatewayHoldLabel    = "fabric.cloudyfolks.io/gateway-hold"
+	GatewayHoldNotReady = "not-ready"
+	// BGPIsolatedLabel is set to "true" by fabric-frr while the node has no
+	// established BGP session. The controller then moves the external
+	// gateways of every VPC to other nodes.
+	BGPIsolatedLabel = "fabric.cloudyfolks.io/bgp-isolated"
 
 	ExcludeIpsAnnotation = "fabric.cloudyfolks.io/exclude_ips"
 
@@ -119,6 +141,10 @@ const (
 
 	TunnelInterfaceAnnotation = "fabric.cloudyfolks.io/tunnel_interface"
 	NodeNetworksAnnotation    = "fabric.cloudyfolks.io/node_networks"
+	// PodMTUAnnotation on a Node is the MTU that fabric-daemon gives pod
+	// interfaces on a subnet without mtu: the tunnel interface MTU minus the
+	// encapsulation overhead.
+	PodMTUAnnotation = "fabric.cloudyfolks.io/pod_mtu"
 
 	OvsDpTypeLabel = "fabric.cloudyfolks.io/ovs_dp_type"
 

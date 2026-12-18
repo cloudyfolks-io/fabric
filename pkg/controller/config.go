@@ -21,6 +21,7 @@ import (
 	anpclientset "sigs.k8s.io/network-policy-api/pkg/client/clientset/versioned"
 
 	clientset "github.com/cloudyfolks-io/fabric/pkg/client/clientset/versioned"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -65,6 +66,13 @@ func (config LeaderElectionConfiguration) validate() error {
 	}
 	if config.RenewDeadline <= time.Duration(leaderelection.JitterFactor*float64(config.RetryPeriod)) {
 		return fmt.Errorf("--leader-elect-renew-deadline must be greater than --leader-elect-retry-period multiplied by %.1f", leaderelection.JitterFactor)
+	}
+	// A leader that cannot renew gives up one retry period plus the renew
+	// deadline after its last renewal. The other candidates take the Lease
+	// one lease duration after they saw that renewal, so the leader must have
+	// stopped by then.
+	if config.RenewDeadline+config.RetryPeriod >= config.LeaseDuration {
+		return errors.New("--leader-elect-lease-duration must be greater than --leader-elect-renew-deadline plus --leader-elect-retry-period")
 	}
 	return nil
 }
@@ -133,6 +141,9 @@ type Configuration struct {
 	DefaultVlanID           int
 	LsDnatModDlDst          bool
 	LsCtSkipDstLportIPs     bool
+	// TunnelBFD are the BFD timers of the tunnel interfaces (gateway
+	// chassis failure detection); zero keeps the OVS default.
+	TunnelBFD ovs.TunnelBFDTimers
 
 	EnableLb                    bool
 	EnableOVNLBPreferLocal      bool
@@ -223,6 +234,9 @@ func ParseFlags() (*Configuration, error) {
 		argDefaultVlanID               = pflag.Int("default-vlan-id", 1, "The default vlan id")
 		argLsDnatModDlDst              = pflag.Bool("ls-dnat-mod-dl-dst", true, "Set ethernet destination address for DNAT on logical switch")
 		argLsCtSkipDstLportIPs         = pflag.Bool("ls-ct-skip-dst-lport-ips", true, "Skip conntrack for direct traffic between lports")
+		argTunnelBFDMinRx              = pflag.Int("tunnel-bfd-min-rx", 0, "BFD min_rx in ms of the tunnel interfaces, which detect a dead gateway chassis (NB_Global bfd-min-rx); 0 keeps the OVS default 1000")
+		argTunnelBFDMinTx              = pflag.Int("tunnel-bfd-min-tx", 0, "BFD min_tx in ms of the tunnel interfaces (NB_Global bfd-min-tx); 0 keeps the OVS default 100")
+		argTunnelBFDMult               = pflag.Int("tunnel-bfd-mult", 0, "BFD detect multiplier of the tunnel interfaces (NB_Global bfd-mult); 0 keeps the OVS default 3")
 		argPodNicType                  = pflag.String("pod-nic-type", "veth-pair", "The default pod network nic implementation type")
 		argEnableLb                    = pflag.Bool("enable-lb", true, "Enable load balancer")
 		argEnableOVNLBPreferLocal      = pflag.Bool("enable-ovn-lb-prefer-local", false, "Whether to support ovn loadbalancer prefer local")
@@ -311,6 +325,7 @@ func ParseFlags() (*Configuration, error) {
 		DefaultVlanID:                  *argDefaultVlanID,
 		LsDnatModDlDst:                 *argLsDnatModDlDst,
 		LsCtSkipDstLportIPs:            *argLsCtSkipDstLportIPs,
+		TunnelBFD:                      ovs.TunnelBFDTimers{MinRx: *argTunnelBFDMinRx, MinTx: *argTunnelBFDMinTx, Mult: *argTunnelBFDMult},
 		DefaultProviderName:            *argDefaultProviderName,
 		DefaultHostInterface:           *argDefaultInterfaceName,
 		DefaultExchangeLinkName:        *argDefaultExchangeLinkName,
@@ -370,6 +385,11 @@ func ParseFlags() (*Configuration, error) {
 		config.DefaultGateway = gw
 	}
 
+	if err := validateTunnelBFD(config.TunnelBFD); err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+
 	if config.DefaultExcludeIps == "" {
 		config.DefaultExcludeIps = config.DefaultGateway
 	}
@@ -381,6 +401,15 @@ func ParseFlags() (*Configuration, error) {
 			return nil, err
 		}
 		config.NodeSwitchGateway = gw
+	}
+
+	if err := checkGatewaysInCIDR("--default-gateway", config.DefaultGateway, "--default-cidr", config.DefaultCIDR); err != nil {
+		klog.Error(err)
+		return nil, err
+	}
+	if err := checkGatewaysInCIDR("--node-switch-gateway", config.NodeSwitchGateway, "--node-switch-cidr", config.NodeSwitchCIDR); err != nil {
+		klog.Error(err)
+		return nil, err
 	}
 
 	if err := config.initKubeClient(); err != nil {
@@ -520,5 +549,45 @@ func (config *Configuration) initKubeFactoryClient() error {
 		return err
 	}
 	config.KubeFactoryClient = kubeClient
+	return nil
+}
+
+// checkGatewaysInCIDR refuses a gateway outside its CIDR. A custom pod or join
+// CIDR installed with the gateway of the default range would otherwise create
+// a subnet that never becomes ready. Leave the gateway empty to use the first
+// address of the CIDR.
+func checkGatewaysInCIDR(gatewayFlag, gateways, cidrFlag, cidrs string) error {
+	gwList := strings.Split(gateways, ",")
+	cidrList := strings.Split(cidrs, ",")
+	if len(gwList) != len(cidrList) {
+		return fmt.Errorf("%s %q must have one address for each CIDR of %s %q", gatewayFlag, gateways, cidrFlag, cidrs)
+	}
+	for _, gw := range gwList {
+		if !util.IsValidIP(gw) {
+			return fmt.Errorf("%s %q is not an IP address", gatewayFlag, gw)
+		}
+		if !util.CIDRContainIP(cidrs, gw) {
+			return fmt.Errorf("%s %s is not inside %s %s; leave it empty to use the first address of the CIDR", gatewayFlag, gw, cidrFlag, cidrs)
+		}
+	}
+	return nil
+}
+
+const (
+	maxTunnelBFDInterval = 60000
+	maxTunnelBFDMult     = 255
+)
+
+// validateTunnelBFD checks the tunnel BFD flags against the ranges that OVS
+// accepts in the bfd column of an interface; 0 keeps the OVS default.
+func validateTunnelBFD(timers ovs.TunnelBFDTimers) error {
+	for flag, value := range map[string]int{"--tunnel-bfd-min-rx": timers.MinRx, "--tunnel-bfd-min-tx": timers.MinTx} {
+		if value < 0 || value > maxTunnelBFDInterval {
+			return fmt.Errorf("%s %d: want 0 (OVS default) or 1 to %d ms", flag, value, maxTunnelBFDInterval)
+		}
+	}
+	if timers.Mult < 0 || timers.Mult > maxTunnelBFDMult {
+		return fmt.Errorf("--tunnel-bfd-mult %d: want 0 (OVS default) or 1 to %d", timers.Mult, maxTunnelBFDMult)
+	}
 	return nil
 }

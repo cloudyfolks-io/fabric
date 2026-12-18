@@ -380,6 +380,15 @@ false
 			<td>Annotations to be added to all top-level ovn-central objects (resources under templates/central)</td>
 		</tr>
 		<tr>
+			<td>central.electionTimer</td>
+			<td>int</td>
+			<td><pre lang="json">
+0
+</pre>
+</td>
+			<td>Raft election timer of the OVN NB and SB databases, in milliseconds. 0 keeps the current timer: 5000 ms in the Fabric image (OVN upstream uses 1000). The leader applies a new value step by step, because a change may at most double the timer. Accepted values are 0 and 100 to 600000.</td>
+		</tr>
+		<tr>
 			<td>central.extraEnv</td>
 			<td>list</td>
 			<td><pre lang="json">
@@ -897,7 +906,7 @@ false
 }
 </pre>
 </td>
-			<td>Leader election timing configuration.</td>
+			<td>Leader election timing configuration. The lease duration must be greater than the renew deadline plus the retry period, so that a leader that cannot renew stops before another replica takes the lease.</td>
 		</tr>
 		<tr>
 			<td>controller.leaderElection.leaseDuration</td>
@@ -2064,25 +2073,25 @@ false
 "{}"
 </pre>
 </td>
-			<td>Gateways used in the pod subnet.</td>
+			<td>Gateways used in the pod subnet. Leave them empty to use the first address of each pod CIDR, which is what a custom .networking.pods.cidr needs. The controller refuses to start with a gateway outside the pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.gateways.v4</td>
 			<td>string</td>
 			<td><pre lang="json">
-"10.16.0.1"
+""
 </pre>
 </td>
-			<td>IPv4 gateway.</td>
+			<td>IPv4 gateway. Empty uses the first address of the IPv4 pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.gateways.v6</td>
 			<td>string</td>
 			<td><pre lang="json">
-"fd00:10:16::1"
+""
 </pre>
 </td>
-			<td>IPv6 gateway.</td>
+			<td>IPv6 gateway. Empty uses the first address of the IPv6 pod CIDR.</td>
 		</tr>
 		<tr>
 			<td>networking.pods.mtu</td>
@@ -2182,6 +2191,19 @@ false
 </pre>
 </td>
 			<td>Minimum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.</td>
+		</tr>
+		<tr>
+			<td>networking.tunnelBfd</td>
+			<td>object</td>
+			<td><pre lang="json">
+{
+  "minRx": 0,
+  "minTx": 0,
+  "mult": 0
+}
+</pre>
+</td>
+			<td>BFD timers of the tunnel interfaces between the chassis, which detect a dead gateway chassis (NB_Global bfd-min-rx, bfd-min-tx and bfd-mult). 0 keeps the OVS default (min_rx 1000 ms, min_tx 100 ms, mult 3: about 3 s). Detection takes about mult times the larger of min_rx and the min_tx of the peer.</td>
 		</tr>
 		<tr>
 			<td>networking.tunnelType</td>
