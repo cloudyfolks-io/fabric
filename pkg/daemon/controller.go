@@ -68,6 +68,9 @@ type Controller struct {
 	// uplinks tracks the carrier of the provider network interfaces; only
 	// loopProviderUplinkCheck uses it.
 	uplinks *uplinkTracker
+	// gatewayHold times the readiness of the node; only
+	// loopGatewayHoldCheck uses it.
+	gatewayHold *gatewayHoldTracker
 
 	servicesLister listerv1.ServiceLister
 	servicesSynced cache.InformerSynced
@@ -998,6 +1001,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 	go wait.Until(c.loopOvnExt0Check, 5*time.Second, stopCh)
 	go wait.Until(c.loopTunnelCheck, 5*time.Second, stopCh)
 	go wait.Until(c.loopProviderUplinkCheck, providerUplinkCheckInterval, stopCh)
+	go wait.Until(c.loopGatewayHoldCheck, gatewayHoldCheckInterval, stopCh)
 	go wait.Until(c.runAddOrUpdateProviderNetworkWorker, time.Second, stopCh)
 	go wait.Until(c.runAddOrUpdateServiceWorker, time.Second, stopCh)
 	go wait.Until(c.runDeleteProviderNetworkWorker, time.Second, stopCh)

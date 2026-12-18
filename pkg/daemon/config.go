@@ -76,6 +76,7 @@ type Configuration struct {
 	TCPConnCheckPort          int32
 	UDPConnCheckPort          int32
 	EnableTProxy              bool
+	GatewayReadyHold          time.Duration
 	OVSVsctlConcurrency       int32
 	LogPerm                   string
 	EnableNonPrimaryCNI       bool
@@ -123,6 +124,7 @@ func ParseFlags() *Configuration {
 		argTCPConnectivityCheckPort  = pflag.Int32("tcp-conn-check-port", 8100, "TCP connectivity Check Port")
 		argUDPConnectivityCheckPort  = pflag.Int32("udp-conn-check-port", 8101, "UDP connectivity Check Port")
 		argEnableTProxy              = pflag.Bool("enable-tproxy", false, "enable tproxy for vpc pod liveness or readiness probe")
+		argGatewayReadyHold          = pflag.Duration("gateway-ready-hold", 30*time.Second, "How long a gateway node that was not ready must be Ready, with ovn-controller connected, before it takes external gateways again")
 		argOVSVsctlConcurrency       = pflag.Int32("ovs-vsctl-concurrency", 100, "concurrency limit of ovs-vsctl")
 		argEnableOVNIPSec            = pflag.Bool("enable-ovn-ipsec", false, "Whether to enable ovn ipsec")
 		argCertManagerIPSecCert      = pflag.Bool("cert-manager-ipsec-cert", false, "Whether to use cert-manager for signing IPSec certificates")
@@ -190,6 +192,7 @@ func ParseFlags() *Configuration {
 		TCPConnCheckPort:          *argTCPConnectivityCheckPort,
 		UDPConnCheckPort:          *argUDPConnectivityCheckPort,
 		EnableTProxy:              *argEnableTProxy,
+		GatewayReadyHold:          *argGatewayReadyHold,
 		OVSVsctlConcurrency:       *argOVSVsctlConcurrency,
 		LogPerm:                   *argLogPerm,
 		TLSMinVersion:             *argTLSMinVersion,

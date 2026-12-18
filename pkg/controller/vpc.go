@@ -1312,7 +1312,11 @@ func (c *Controller) externalGatewayChassises(vpcName, subnet string) ([]string,
 		if uplinkDown {
 			klog.Warningf("node %s lost the provider uplink of external subnet %s, lowering its gateway priority for vpc %s", gwNode.Name, subnet, vpcName)
 		}
-		candidates = append(candidates, gatewayCandidate{chassis: chassis.Name, uplinkDown: uplinkDown})
+		held := gwNode.Labels[util.GatewayHoldLabel] != ""
+		if held {
+			klog.Infof("node %s has the gateway hold %q, lowering its gateway priority for vpc %s", gwNode.Name, gwNode.Labels[util.GatewayHoldLabel], vpcName)
+		}
+		candidates = append(candidates, gatewayCandidate{chassis: chassis.Name, uplinkDown: uplinkDown || held})
 	}
 	return orderGatewayChassises(vpcName, candidates), nil
 }

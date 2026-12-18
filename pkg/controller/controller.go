@@ -1303,6 +1303,7 @@ func (c *Controller) startWorkers(ctx context.Context) {
 
 	go wait.Until(runWorker("add ovn fip", c.addOvnFipQueue, c.handleAddOvnFip), time.Second, ctx.Done())
 	go wait.Until(c.resyncDynamicRoutingOvnFips, time.Minute, ctx.Done())
+	go wait.Until(c.holdNotReadyGateways, 5*time.Second, ctx.Done())
 	go wait.Until(runWorker("update ovn fip", c.updateOvnFipQueue, c.handleUpdateOvnFip), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete ovn fip", c.delOvnFipQueue, c.handleDelOvnFip), time.Second, ctx.Done())
 

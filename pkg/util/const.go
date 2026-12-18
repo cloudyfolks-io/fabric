@@ -115,6 +115,16 @@ const (
 	PodNicAnnotationTemplate          = "%s.cloudyfolks.io/pod_nic_type"
 	VMAnnotationTemplate              = "%s.cloudyfolks.io/virtualmachine"
 
+	// GatewayHoldLabel keeps the external gateways of every VPC off a node
+	// while it is set, whatever its value. The controller sets it to
+	// GatewayHoldNotReady on a gateway node that is not Ready, and
+	// fabric-daemon removes that value once the node has been ready to carry
+	// gateways for its hold time. Another value belongs to whoever set it,
+	// for example a host upgrade that restarts the node's ovs-ovn, which then
+	// hands it to fabric-daemon by setting GatewayHoldNotReady.
+	GatewayHoldLabel    = "fabric.cloudyfolks.io/gateway-hold"
+	GatewayHoldNotReady = "not-ready"
+
 	ExcludeIpsAnnotation = "fabric.cloudyfolks.io/exclude_ips"
 
 	IngressRateAnnotation  = "fabric.cloudyfolks.io/ingress_rate"
