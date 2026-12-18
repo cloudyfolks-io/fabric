@@ -292,6 +292,38 @@ func TestRenderHostTables(t *testing.T) {
 	}
 }
 
+// TestBuildRenderInputPeerReplacesNeighbour checks that a peer listed in
+// neighbours too is rendered once, with its own ASN. Bedrock listed every peer
+// in both, and the second ToR got the ASN of the first one after a reload
+// (S1-B S1-34).
+func TestBuildRenderInputPeerReplacesNeighbour(t *testing.T) {
+	conf := &fabricv1.BgpConf{
+		Spec: fabricv1.BgpConfSpec{
+			LocalASN:   65010,
+			PeerASN:    65101,
+			Neighbours: []string{"100.65.0.2", "100.65.0.3"},
+			Peers: []fabricv1.BgpPeer{
+				{Address: "100.65.0.2", ASN: 65101, BFD: true},
+				{Address: "100.65.0.3", ASN: 65102, BFD: true},
+			},
+		},
+	}
+	input := BuildRenderInput(conf, "node1", "10.0.0.1", nil)
+	if len(input.Neighbors) != 2 {
+		t.Fatalf("expected 2 neighbors, got %+v", input.Neighbors)
+	}
+	for _, n := range input.Neighbors {
+		want := map[string]uint32{"100.65.0.2": 65101, "100.65.0.3": 65102}[n.Address]
+		if n.ASN != want || !n.BFD {
+			t.Errorf("neighbor %+v, want asn %d with bfd", n, want)
+		}
+	}
+	out := Render(input)
+	if strings.Count(out, "neighbor 100.65.0.3 remote-as") != 1 || strings.Contains(out, "neighbor 100.65.0.3 remote-as 65101") {
+		t.Errorf("100.65.0.3 must have one remote-as 65102:\n%s", out)
+	}
+}
+
 func TestBuildRenderInputHostTables(t *testing.T) {
 	conf := &fabricv1.BgpConf{
 		Spec: fabricv1.BgpConfSpec{

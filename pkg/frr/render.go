@@ -106,7 +106,16 @@ func BuildRenderInput(conf *fabricv1.BgpConf, nodeName, routerID string, vpcs []
 	if input.KeepaliveTime > 0 && input.HoldTime == 0 {
 		input.HoldTime = input.KeepaliveTime * 3
 	}
+	// A peer replaces the neighbours entry of its address: two entries gave
+	// two remote-as lines, and a reload could keep the ASN of peerASN.
+	peered := make(map[string]bool, len(conf.Spec.Peers))
+	for _, n := range conf.Spec.Peers {
+		peered[n.Address] = true
+	}
 	for _, addr := range conf.Spec.Neighbours {
+		if peered[addr] {
+			continue
+		}
 		input.Neighbors = append(input.Neighbors, Neighbor{
 			Address:  addr,
 			ASN:      conf.Spec.PeerASN,
