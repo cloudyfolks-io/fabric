@@ -4497,6 +4497,7 @@ $(ovn_central_tls_env)
               command:
                 - bash
                 - /fabric/ovn-healthcheck.sh
+                - liveness
             initialDelaySeconds: 30
             periodSeconds: 15
             failureThreshold: 10
