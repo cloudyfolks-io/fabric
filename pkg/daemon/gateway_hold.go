@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -53,9 +54,31 @@ func ovnControllerConnected() bool {
 	return err == nil && strings.TrimSpace(out) == "connected"
 }
 
+// tunnelsForwarding reports whether every Geneve tunnel with BFD forwards
+// (the output of ovs-vsctl find interface type=geneve, column bfd_status).
+// OVN moves a gateway by the BFD of these tunnels, so a node that takes
+// gateways back before they are up loses the traffic it takes.
+func tunnelsForwarding(bfdStatus string) bool {
+	for line := range strings.SplitSeq(bfdStatus, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if !slices.Contains(fields, "state=up") || !slices.Contains(fields, "forwarding=true") {
+			return false
+		}
+	}
+	return true
+}
+
+func geneveTunnelsForwarding() bool {
+	out, err := ovs.Exec("--data=bare", "--no-heading", "--columns=bfd_status", "find", "interface", "type=geneve")
+	return err == nil && tunnelsForwarding(out)
+}
+
 // loopGatewayHoldCheck lifts the gateway hold of a node that has been Ready,
-// with ovn-controller connected to the southbound database, for the hold
-// time: long enough for the restarted node to install its flows, bring up
+// with ovn-controller connected to the southbound database and the BFD of
+// every Geneve tunnel up, for the hold time: long enough for the restarted node to install its flows, bring up
 // its BFD and BGP sessions and announce what it takes over.
 func (c *Controller) loopGatewayHoldCheck() {
 	if c.gatewayHold == nil {
@@ -67,7 +90,7 @@ func (c *Controller) loopGatewayHoldCheck() {
 		return
 	}
 	held := node.Labels[util.GatewayHoldLabel] == util.GatewayHoldNotReady
-	ready := held && nodeIsReady(node) && ovnControllerConnected()
+	ready := held && nodeIsReady(node) && ovnControllerConnected() && geneveTunnelsForwarding()
 	patch := c.gatewayHold.patch(node.Labels, ready, time.Now())
 	if len(patch) == 0 {
 		return

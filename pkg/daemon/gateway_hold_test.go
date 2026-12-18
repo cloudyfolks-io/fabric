@@ -34,3 +34,25 @@ func TestGatewayHoldLiftsAfterTheHold(t *testing.T) {
 	require.Nil(t, other.patch(upgrade, true, t0.Add(time.Hour)), "a hold of someone else")
 	require.Nil(t, other.patch(map[string]string{}, true, t0.Add(2*time.Hour)), "no hold")
 }
+
+// TestTunnelsForwarding checks the BFD state of the Geneve tunnels that the
+// gateway hold waits for: in S1-B a node took the gateways back right after
+// it returned and the traffic it took was lost for 8 to 16 s.
+func TestTunnelsForwarding(t *testing.T) {
+	up := "diagnostic=No Diagnostic flap_count=1 forwarding=true remote_diagnostic=No Diagnostic remote_state=up state=up"
+	for _, tc := range []struct {
+		name, out string
+		want      bool
+	}{
+		{"no tunnel", "", true},
+		{"all up", up + "\n\n" + up + "\n", true},
+		{"tunnel without bfd", up + "\n\n\n", true},
+		{"one down", up + "\n\ndiagnostic=Control Detection Time Expired flap_count=2 forwarding=false remote_diagnostic=No Diagnostic remote_state=down state=down\n", false},
+		{"init", "diagnostic=No Diagnostic flap_count=0 forwarding=false remote_diagnostic=No Diagnostic remote_state=down state=init", false},
+		{"up but not forwarding", "forwarding=false remote_state=up state=up", false},
+	} {
+		if got := tunnelsForwarding(tc.out); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
