@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,9 +18,7 @@ func providerLabels(pn, nic string, extra map[string]string) map[string]string {
 		pn + ".provider-network.cloudyfolks.io/interface": nic,
 		pn + ".provider-network.cloudyfolks.io/mtu":       "1500",
 	}
-	for k, v := range extra {
-		labels[k] = v
-	}
+	maps.Copy(labels, extra)
 	return labels
 }
 
@@ -86,9 +85,7 @@ func TestProviderUplinkLabelOfAProviderNetworkThatIsNotReady(t *testing.T) {
 
 func TestProviderUplinkTracksEachProviderNetwork(t *testing.T) {
 	labels := providerLabels("provider", "bond1", nil)
-	for k, v := range providerLabels("storage", "bond2", nil) {
-		labels[k] = v
-	}
+	maps.Copy(labels, providerLabels("storage", "bond2", nil))
 	patch := providerUplinkPatch(labels, newUplinkTracker(time.Second),
 		carriers(map[string]carrierState{"bond1": carrierUp, "bond2": carrierDown}), time.Unix(0, 0))
 	require.Equal(t, util.KVPatch{"storage.provider-network.cloudyfolks.io/uplink_down": "true"}, patch)

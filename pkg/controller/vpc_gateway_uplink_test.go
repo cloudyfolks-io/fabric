@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"testing"
 
@@ -17,9 +18,7 @@ import (
 
 func gatewayNodeWithChassis(name string, labels map[string]string) *corev1.Node {
 	all := map[string]string{util.ExGatewayLabel: "true"}
-	for k, v := range labels {
-		all[k] = v
-	}
+	maps.Copy(all, labels)
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name:        name,
 		Labels:      all,
