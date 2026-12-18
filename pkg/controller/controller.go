@@ -1026,16 +1026,22 @@ func (c *Controller) Run(ctx context.Context) {
 func (c *Controller) dbStatus() {
 	const maxFailures = 5
 
+	// The echo holds the read lock of the OVSDB client until it returns, and
+	// the client cannot drop a dead connection (a host cut) while a call holds
+	// it: an echo without a deadline kept fabric-controller off the new raft
+	// leader for 113 s in S1-B.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.config.OvnTimeout)*time.Second)
+	defer cancel()
 	done := make(chan error, 2)
 	go func() {
-		done <- c.OVNNbClient.Echo(context.Background())
+		done <- c.OVNNbClient.Echo(ctx)
 	}()
 	go func() {
-		done <- c.OVNSbClient.Echo(context.Background())
+		done <- c.OVNSbClient.Echo(ctx)
 	}()
 
 	resultsReceived := 0
-	timeout := time.After(time.Duration(c.config.OvnTimeout) * time.Second)
+	timeout := ctx.Done()
 
 	for resultsReceived < 2 {
 		select {
