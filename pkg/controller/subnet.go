@@ -1657,6 +1657,12 @@ func (c *Controller) reconcileOvnDefaultVpcRoute(subnet *fabricv1.Subnet) error 
 					klog.Errorf("failed to delete lrp %s: %v", lrpName, err)
 					return err
 				}
+			} else if err := c.addCommonRoutesForSubnet(subnet); err != nil {
+				// The leg is a router port: replies to its addresses (the
+				// clients of a load balancer VIP on it) leave through the
+				// port, not through the node reroute of their source.
+				klog.Error(err)
+				return err
 			}
 		}
 

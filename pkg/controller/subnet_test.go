@@ -171,12 +171,17 @@ func TestDefaultVpcVlanRoutePreservesExplicitExternalConnection(t *testing.T) {
 		vpc        *fabricv1.Vpc
 		wantDelete bool
 		wantError  bool
+		wantAllow  bool
 	}{
 		{
+			// The leg also gets the allow policy of its CIDR: without it the
+			// replies of a load balancer VIP on the leg follow the node
+			// reroute of the backend and never reach the client (S1-B S1-24).
 			name: "enabled explicit external subnet retains both ports",
 			vpc: &fabricv1.Vpc{Spec: fabricv1.VpcSpec{
 				EnableExternal: true, ExtraExternalSubnets: []string{"services"},
 			}},
+			wantAllow: true,
 		},
 		{
 			name: "disabled external connection retains ordinary VLAN cleanup",
@@ -219,8 +224,14 @@ func TestDefaultVpcVlanRoutePreservesExplicitExternalConnection(t *testing.T) {
 			subnet := &fabricv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{Name: "services"},
 				Spec: fabricv1.SubnetSpec{
-					Vpc: util.DefaultVpc, Vlan: "services-vlan", CIDRBlock: "100.66.0.0/15",
+					Vpc: util.DefaultVpc, Vlan: "services-vlan", CIDRBlock: "100.66.0.0/15", Gateway: "100.66.0.1",
 				},
+			}
+			if tc.wantAllow {
+				fc.mockOvnClient.EXPECT().AddLogicalRouterPolicy(
+					util.DefaultVpc, util.SubnetRouterPolicyPriority, "ip4.dst == 100.66.0.0/15",
+					string(fabricv1.PolicyRouteActionAllow), gomock.Nil(), gomock.Nil(), gomock.Any(),
+				).Return(nil)
 			}
 			if tc.wantDelete {
 				fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort("services-" + util.DefaultVpc).Return(nil)
