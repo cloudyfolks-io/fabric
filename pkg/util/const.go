@@ -124,6 +124,10 @@ const (
 	// hands it to fabric-daemon by setting GatewayHoldNotReady.
 	GatewayHoldLabel    = "fabric.cloudyfolks.io/gateway-hold"
 	GatewayHoldNotReady = "not-ready"
+	// BGPIsolatedLabel is set to "true" by fabric-frr while the node has no
+	// established BGP session. The controller then moves the external
+	// gateways of every VPC to other nodes.
+	BGPIsolatedLabel = "fabric.cloudyfolks.io/bgp-isolated"
 
 	ExcludeIpsAnnotation = "fabric.cloudyfolks.io/exclude_ips"
 

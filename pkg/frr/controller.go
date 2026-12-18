@@ -52,6 +52,12 @@ type Controller struct {
 	fabricInformerFactory fabricinformer.SharedInformerFactory
 
 	trigger chan struct{}
+
+	// neighbors are the neighbor addresses of the last rendered
+	// configuration and isolation the state of their sessions; only the
+	// Run loop uses them.
+	neighbors []string
+	isolation *isolationTracker
 }
 
 func NewController(config *Configuration) (*Controller, error) {
@@ -144,6 +150,8 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	reassert := time.NewTicker(c.config.ReassertInterval)
 	defer reassert.Stop()
+	isolation := time.NewTicker(isolationCheckInterval)
+	defer isolation.Stop()
 
 	c.requestReconcile()
 	for {
@@ -156,6 +164,8 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.reconcile()
 		case <-reassert.C:
 			c.reconcile()
+		case <-isolation.C:
+			c.checkIsolation()
 		}
 	}
 }
@@ -205,6 +215,10 @@ func (c *Controller) reconcile() {
 			c.reportNodeState(conf.Name, fabricv1.BgpNodeStateFailed, "", err.Error())
 		}
 		return
+	}
+	c.neighbors = c.neighbors[:0]
+	for _, n := range input.Neighbors {
+		c.neighbors = append(c.neighbors, n.Address)
 	}
 	if c.config.EnableMetrics {
 		c.refreshMetrics(input)

@@ -51,10 +51,20 @@ func TestHoldNotReadyGateways(t *testing.T) {
 	}
 }
 
-// TestGatewayLeavesAHeldNode checks that the gateway hold lowers the priority
-// of a node on every external subnet, also one without a provider network
-// (the transit subnet of a VPC with dynamic routing in BGP mode).
+// TestGatewayLeavesAHeldNode checks that the gateway hold, and the label of a
+// node without an established BGP session, lower the priority of a node on
+// every external subnet, also one without a provider network (the transit
+// subnet of a VPC with dynamic routing in BGP mode).
 func TestGatewayLeavesAHeldNode(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"hold":         {util.GatewayHoldLabel: util.GatewayHoldNotReady},
+		"bgp isolated": {util.BGPIsolatedLabel: "true"},
+	} {
+		t.Run(name, func(t *testing.T) { testGatewayLeavesAHeldNode(t, labels) })
+	}
+}
+
+func testGatewayLeavesAHeldNode(t *testing.T, held map[string]string) {
 	names := []string{"gw-a", "gw-b", "gw-c"}
 	chassises := make([]string, 0, len(names))
 	for _, name := range names {
@@ -67,7 +77,7 @@ func TestGatewayLeavesAHeldNode(t *testing.T) {
 	for _, name := range names {
 		var labels map[string]string
 		if name == activeNode {
-			labels = map[string]string{util.GatewayHoldLabel: util.GatewayHoldNotReady}
+			labels = held
 		}
 		nodes = append(nodes, gatewayNodeWithChassis(name, labels))
 	}

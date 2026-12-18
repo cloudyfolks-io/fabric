@@ -1316,6 +1316,10 @@ func (c *Controller) externalGatewayChassises(vpcName, subnet string) ([]string,
 		if held {
 			klog.Infof("node %s has the gateway hold %q, lowering its gateway priority for vpc %s", gwNode.Name, gwNode.Labels[util.GatewayHoldLabel], vpcName)
 		}
+		if gwNode.Labels[util.BGPIsolatedLabel] == "true" {
+			klog.Warningf("node %s has no established BGP session, lowering its gateway priority for vpc %s", gwNode.Name, vpcName)
+			held = true
+		}
 		candidates = append(candidates, gatewayCandidate{chassis: chassis.Name, uplinkDown: uplinkDown || held})
 	}
 	return orderGatewayChassises(vpcName, candidates), nil
