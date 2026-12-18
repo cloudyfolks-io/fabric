@@ -394,7 +394,9 @@ func (c *Controller) reconcileRouters(event *subnetEvent) error {
 	}
 	toAdd, toDel := routeDiff(nodeNicRoutes, allRoutes, cidrs, joinCIDR, joinIPv4, joinIPv6, gateway, net.ParseIP(nodeIPv4), net.ParseIP(nodeIPv6))
 	for _, r := range toDel {
-		if err = netlink.RouteDel(&netlink.Route{Dst: r.Dst}); err != nil {
+		// Only the route of the node nic: a delete by destination alone removes the first route to
+		// it, which can be a route of another interface.
+		if err = netlink.RouteDel(&netlink.Route{Dst: r.Dst, LinkIndex: nic.Attrs().Index, Table: r.Table}); err != nil {
 			klog.Errorf("failed to del route %v", err)
 		}
 	}
@@ -645,6 +647,13 @@ func routeDiff(nodeNicRoutes, allRoutes []netlink.Route, cidrs, joinCIDR []strin
 		if found {
 			continue
 		}
+		// A route of the host to this CIDR through another interface wins: for example the connected
+		// route of a host VLAN interface (a BGP transit leg) in a provider subnet. Replacing it would
+		// take the interface's own subnet away from the host.
+		if hostRouteOnOtherLink(allRoutes, c, nodeNicRoutes) {
+			klog.V(3).Infof("[routeDiff] the host routes %s through another interface, not adding a route", c)
+			continue
+		}
 		for _, r := range nodeNicRoutes {
 			if r.Dst == nil || r.Dst.String() != c {
 				continue
@@ -682,6 +691,27 @@ func routeDiff(nodeNicRoutes, allRoutes []netlink.Route, cidrs, joinCIDR []strin
 		klog.Infof("routes to add: %v", toAdd)
 	}
 	return toAdd, toDel
+}
+
+// hostRouteOnOtherLink reports whether allRoutes has a route to cidr through an interface other than
+// the one of the node nic routes (a route of the host that Fabric does not own).
+func hostRouteOnOtherLink(allRoutes []netlink.Route, cidr string, nodeNicRoutes []netlink.Route) bool {
+	for _, ar := range allRoutes {
+		if ar.Dst == nil || ar.Dst.String() != cidr {
+			continue
+		}
+		own := false
+		for _, r := range nodeNicRoutes {
+			if r.LinkIndex == ar.LinkIndex {
+				own = true
+				break
+			}
+		}
+		if !own {
+			return true
+		}
+	}
+	return false
 }
 
 func getRulesToAdd(oldRules, newRules []netlink.Rule) []netlink.Rule {
