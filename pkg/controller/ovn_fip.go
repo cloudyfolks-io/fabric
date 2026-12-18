@@ -190,9 +190,18 @@ func (c *Controller) handleAddOvnFip(key string) error {
 		klog.Errorf("failed to resolve nat gateway port for fip %s, %v", key, err)
 		return err
 	}
+	centralized, err := c.fipCentralized(vpcName)
+	if err != nil {
+		klog.Errorf("failed to get vpc %s of fip %s, %v", vpcName, key, err)
+		return err
+	}
+	natMac, natPort := mac, cachedFip.Spec.IPName
+	if centralized {
+		natMac, natPort = "", ""
+	}
 
 	for _, nat := range ovnFipNats(v4Eip, v6Eip, v4IP, v6IP) {
-		if err = c.OVNNbClient.AddNat(vpcName, ovnnb.NATTypeDNATAndSNAT, nat.externalIP, nat.logicalIP, mac, cachedFip.Spec.IPName, gatewayPort, options); err != nil {
+		if err = c.OVNNbClient.AddNat(vpcName, ovnnb.NATTypeDNATAndSNAT, nat.externalIP, nat.logicalIP, natMac, natPort, gatewayPort, options); err != nil {
 			klog.Errorf("failed to create fip %s -> %s, %v", nat.externalIP, nat.logicalIP, err)
 			return err
 		}
@@ -553,13 +562,38 @@ func (c *Controller) convergeOvnFipGatewayPort(cachedFip *fabricv1.OvnFip) error
 		klog.Errorf("failed to resolve nat gateway port for fip %s, %v", cachedFip.Name, err)
 		return err
 	}
+	centralized, err := c.fipCentralized(cachedFip.Status.Vpc)
+	if err != nil {
+		klog.Errorf("failed to get vpc %s of fip %s, %v", cachedFip.Status.Vpc, cachedFip.Name, err)
+		return err
+	}
 	for _, nat := range ovnFipNats(cachedFip.Status.V4Eip, cachedFip.Status.V6Eip, cachedFip.Status.V4Ip, cachedFip.Status.V6Ip) {
 		if err = c.OVNNbClient.EnsureNatGatewayPort(cachedFip.Status.Vpc, ovnnb.NATTypeDNATAndSNAT, nat.externalIP, nat.logicalIP, gatewayPort); err != nil {
 			klog.Errorf("failed to converge gateway port on fip %s -> %s, %v", nat.externalIP, nat.logicalIP, err)
 			return err
 		}
+		if !centralized {
+			continue
+		}
+		if err = c.OVNNbClient.EnsureNatCentralized(cachedFip.Status.Vpc, nat.externalIP, nat.logicalIP); err != nil {
+			klog.Errorf("failed to centralize fip %s -> %s, %v", nat.externalIP, nat.logicalIP, err)
+			return err
+		}
 	}
 	return nil
+}
+
+// fipCentralized reports whether the floating IPs of a VPC must be NATed on its gateway chassis. A VPC
+// with dynamic routing advertises its NAT addresses by BGP with the address of its gateway router port
+// as the next hop, and OVN installs a route only where the port of the route is bound: with distributed
+// NAT (a logical port and an external MAC on the rule) the address of a workload on another chassis is
+// never advertised, and traffic that reaches the gateway chassis is not translated there.
+func (c *Controller) fipCentralized(vpcName string) (bool, error) {
+	vpc, err := c.vpcsLister.Get(vpcName)
+	if err != nil {
+		return false, err
+	}
+	return vpc.Spec.DynamicRouting.IsEnabled(), nil
 }
 
 func (c *Controller) GetOvnEip(eipName string) (*fabricv1.OvnEip, error) {

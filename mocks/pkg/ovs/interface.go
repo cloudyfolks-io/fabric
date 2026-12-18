@@ -3211,6 +3211,20 @@ func (mr *MockNATMockRecorder) DeleteNats(lrName, natType, logicalIP any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNats", reflect.TypeOf((*MockNAT)(nil).DeleteNats), lrName, natType, logicalIP)
 }
 
+// EnsureNatCentralized mocks base method.
+func (m *MockNAT) EnsureNatCentralized(lrName, externalIP, logicalIP string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureNatCentralized", lrName, externalIP, logicalIP)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnsureNatCentralized indicates an expected call of EnsureNatCentralized.
+func (mr *MockNATMockRecorder) EnsureNatCentralized(lrName, externalIP, logicalIP any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureNatCentralized", reflect.TypeOf((*MockNAT)(nil).EnsureNatCentralized), lrName, externalIP, logicalIP)
+}
+
 // EnsureNatGatewayPort mocks base method.
 func (m *MockNAT) EnsureNatGatewayPort(lrName, natType, externalIP, logicalIP, gatewayPort string) error {
 	m.ctrl.T.Helper()
@@ -4634,6 +4648,20 @@ func (m *MockNbClient) EnsureDNSZone(zone string, records map[string]string) (st
 func (mr *MockNbClientMockRecorder) EnsureDNSZone(zone, records any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureDNSZone", reflect.TypeOf((*MockNbClient)(nil).EnsureDNSZone), zone, records)
+}
+
+// EnsureNatCentralized mocks base method.
+func (m *MockNbClient) EnsureNatCentralized(lrName, externalIP, logicalIP string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureNatCentralized", lrName, externalIP, logicalIP)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnsureNatCentralized indicates an expected call of EnsureNatCentralized.
+func (mr *MockNbClientMockRecorder) EnsureNatCentralized(lrName, externalIP, logicalIP any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureNatCentralized", reflect.TypeOf((*MockNbClient)(nil).EnsureNatCentralized), lrName, externalIP, logicalIP)
 }
 
 // EnsureNatGatewayPort mocks base method.
