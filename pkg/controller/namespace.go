@@ -167,7 +167,8 @@ func (c *Controller) handleAddNamespace(key string) error {
 	}
 
 	for _, ipPool := range ipPoolList {
-		if slices.Contains(ipPool.Spec.Namespaces, key) {
+		// A pool on its way out stays listed until its finalizer is removed.
+		if ipPool.DeletionTimestamp.IsZero() && slices.Contains(ipPool.Spec.Namespaces, key) {
 			ipPoolsAnnotation = append(ipPoolsAnnotation, ipPool.Name)
 		}
 	}
