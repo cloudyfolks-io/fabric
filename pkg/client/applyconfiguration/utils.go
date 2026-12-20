@@ -38,6 +38,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.BFDPortApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("BFDPortStatus"):
 		return &fabricv1.BFDPortStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("BgpBFD"):
+		return &fabricv1.BgpBFDApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("BgpConf"):
 		return &fabricv1.BgpConfApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("BgpConfSpec"):

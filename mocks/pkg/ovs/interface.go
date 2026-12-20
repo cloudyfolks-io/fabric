@@ -300,6 +300,20 @@ func (mr *MockNBGlobalMockRecorder) SetSkipConntrackCidrs(skipConntrackCidrs any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSkipConntrackCidrs", reflect.TypeOf((*MockNBGlobal)(nil).SetSkipConntrackCidrs), skipConntrackCidrs)
 }
 
+// SetTunnelBFD mocks base method.
+func (m *MockNBGlobal) SetTunnelBFD(timers ovs.TunnelBFDTimers) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetTunnelBFD", timers)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetTunnelBFD indicates an expected call of SetTunnelBFD.
+func (mr *MockNBGlobalMockRecorder) SetTunnelBFD(timers any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetTunnelBFD", reflect.TypeOf((*MockNBGlobal)(nil).SetTunnelBFD), timers)
+}
+
 // SetUseCtInvMatch mocks base method.
 func (m *MockNBGlobal) SetUseCtInvMatch() error {
 	m.ctrl.T.Helper()
@@ -1564,6 +1578,20 @@ func (mr *MockLogicalSwitchPortMockRecorder) SetLogicalSwitchPortMigrateOptions(
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName)
 }
 
+// SetGatewayLogicalSwitchPortGarp mocks base method.
+func (m *MockLogicalSwitchPort) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
+func (mr *MockLogicalSwitchPortMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
+}
+
 // SetLogicalSwitchPortNatAddresses mocks base method.
 func (m *MockLogicalSwitchPort) SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error {
 	m.ctrl.T.Helper()
@@ -1787,6 +1815,20 @@ func (mr *MockLoadBalancerMockRecorder) LoadBalancerAddVip(lbName, vip any, back
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerAddVip), varargs...)
 }
 
+// LoadBalancerClaimVip mocks base method.
+func (m *MockLoadBalancer) LoadBalancerClaimVip(lbName, vip string, claim ovs.LoadBalancerVipClaim) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerClaimVip", lbName, vip, claim)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LoadBalancerClaimVip indicates an expected call of LoadBalancerClaimVip.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerClaimVip(lbName, vip, claim any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerClaimVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerClaimVip), lbName, vip, claim)
+}
+
 // LoadBalancerDeleteHealthCheck mocks base method.
 func (m *MockLoadBalancer) LoadBalancerDeleteHealthCheck(lbName, uuid string) error {
 	m.ctrl.T.Helper()
@@ -1842,6 +1884,36 @@ func (m *MockLoadBalancer) LoadBalancerExists(lbName string) (bool, error) {
 func (mr *MockLoadBalancerMockRecorder) LoadBalancerExists(lbName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerExists", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerExists), lbName)
+}
+
+// LoadBalancerDetachDuplicateHealthChecks mocks base method.
+func (m *MockLoadBalancer) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerDetachDuplicateHealthChecks", lbName)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerDetachDuplicateHealthChecks indicates an expected call of LoadBalancerDetachDuplicateHealthChecks.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
+}
+
+// LoadBalancerReleaseVip mocks base method.
+func (m *MockLoadBalancer) LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerReleaseVip", lbName, vip, owner, uid)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerReleaseVip indicates an expected call of LoadBalancerReleaseVip.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerReleaseVip(lbName, vip, owner, uid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerReleaseVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerReleaseVip), lbName, vip, owner, uid)
 }
 
 // LoadBalancerUpdateIPPortMapping mocks base method.
@@ -3137,6 +3209,20 @@ func (m *MockNAT) DeleteNats(lrName, natType, logicalIP string) error {
 func (mr *MockNATMockRecorder) DeleteNats(lrName, natType, logicalIP any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNats", reflect.TypeOf((*MockNAT)(nil).DeleteNats), lrName, natType, logicalIP)
+}
+
+// EnsureNatCentralized mocks base method.
+func (m *MockNAT) EnsureNatCentralized(lrName, externalIP, logicalIP string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureNatCentralized", lrName, externalIP, logicalIP)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnsureNatCentralized indicates an expected call of EnsureNatCentralized.
+func (mr *MockNATMockRecorder) EnsureNatCentralized(lrName, externalIP, logicalIP any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureNatCentralized", reflect.TypeOf((*MockNAT)(nil).EnsureNatCentralized), lrName, externalIP, logicalIP)
 }
 
 // EnsureNatGatewayPort mocks base method.
@@ -4564,6 +4650,20 @@ func (mr *MockNbClientMockRecorder) EnsureDNSZone(zone, records any) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureDNSZone", reflect.TypeOf((*MockNbClient)(nil).EnsureDNSZone), zone, records)
 }
 
+// EnsureNatCentralized mocks base method.
+func (m *MockNbClient) EnsureNatCentralized(lrName, externalIP, logicalIP string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureNatCentralized", lrName, externalIP, logicalIP)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EnsureNatCentralized indicates an expected call of EnsureNatCentralized.
+func (mr *MockNbClientMockRecorder) EnsureNatCentralized(lrName, externalIP, logicalIP any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureNatCentralized", reflect.TypeOf((*MockNbClient)(nil).EnsureNatCentralized), lrName, externalIP, logicalIP)
+}
+
 // EnsureNatGatewayPort mocks base method.
 func (m *MockNbClient) EnsureNatGatewayPort(lrName, natType, externalIP, logicalIP, gatewayPort string) error {
 	m.ctrl.T.Helper()
@@ -5194,6 +5294,20 @@ func (mr *MockNbClientMockRecorder) LoadBalancerAddVip(lbName, vip any, backends
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerAddVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerAddVip), varargs...)
 }
 
+// LoadBalancerClaimVip mocks base method.
+func (m *MockNbClient) LoadBalancerClaimVip(lbName, vip string, claim ovs.LoadBalancerVipClaim) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerClaimVip", lbName, vip, claim)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LoadBalancerClaimVip indicates an expected call of LoadBalancerClaimVip.
+func (mr *MockNbClientMockRecorder) LoadBalancerClaimVip(lbName, vip, claim any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerClaimVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerClaimVip), lbName, vip, claim)
+}
+
 // LoadBalancerDeleteHealthCheck mocks base method.
 func (m *MockNbClient) LoadBalancerDeleteHealthCheck(lbName, uuid string) error {
 	m.ctrl.T.Helper()
@@ -5264,6 +5378,36 @@ func (m *MockNbClient) LoadBalancerHealthCheckExists(lbName, vip string) (bool, 
 func (mr *MockNbClientMockRecorder) LoadBalancerHealthCheckExists(lbName, vip any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerHealthCheckExists", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerHealthCheckExists), lbName, vip)
+}
+
+// LoadBalancerDetachDuplicateHealthChecks mocks base method.
+func (m *MockNbClient) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerDetachDuplicateHealthChecks", lbName)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerDetachDuplicateHealthChecks indicates an expected call of LoadBalancerDetachDuplicateHealthChecks.
+func (mr *MockNbClientMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
+}
+
+// LoadBalancerReleaseVip mocks base method.
+func (m *MockNbClient) LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerReleaseVip", lbName, vip, owner, uid)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerReleaseVip indicates an expected call of LoadBalancerReleaseVip.
+func (mr *MockNbClientMockRecorder) LoadBalancerReleaseVip(lbName, vip, owner, uid any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerReleaseVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerReleaseVip), lbName, vip, owner, uid)
 }
 
 // LoadBalancerUpdateIPPortMapping mocks base method.
@@ -5832,6 +5976,20 @@ func (mr *MockNbClientMockRecorder) SetLogicalSwitchPortMigrateOptions(lspName, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockNbClient)(nil).SetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName)
 }
 
+// SetGatewayLogicalSwitchPortGarp mocks base method.
+func (m *MockNbClient) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
+func (mr *MockNbClientMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockNbClient)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
+}
+
 // SetLogicalSwitchPortNatAddresses mocks base method.
 func (m *MockNbClient) SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error {
 	m.ctrl.T.Helper()
@@ -6003,6 +6161,20 @@ func (m *MockNbClient) SetSkipConntrackCidrs(skipConntrackCidrs string) error {
 func (mr *MockNbClientMockRecorder) SetSkipConntrackCidrs(skipConntrackCidrs any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSkipConntrackCidrs", reflect.TypeOf((*MockNbClient)(nil).SetSkipConntrackCidrs), skipConntrackCidrs)
+}
+
+// SetTunnelBFD mocks base method.
+func (m *MockNbClient) SetTunnelBFD(timers ovs.TunnelBFDTimers) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetTunnelBFD", timers)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetTunnelBFD indicates an expected call of SetTunnelBFD.
+func (mr *MockNbClientMockRecorder) SetTunnelBFD(timers any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetTunnelBFD", reflect.TypeOf((*MockNbClient)(nil).SetTunnelBFD), timers)
 }
 
 // SetUseCtInvMatch mocks base method.

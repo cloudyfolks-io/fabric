@@ -32,6 +32,7 @@ type NBGlobal interface {
 	SetOVNIPSec(enabled bool) error
 	SetNodeLocalDNSIP(nodeLocalDNSIP string) error
 	SetSkipConntrackCidrs(skipConntrackCidrs string) error
+	SetTunnelBFD(timers TunnelBFDTimers) error
 	GetNbGlobal() (*ovnnb.NBGlobal, error)
 	MigrateVendorExternalIDs() error
 }
@@ -119,6 +120,7 @@ type LogicalSwitchPort interface {
 	SetLogicalSwitchPortArpProxy(lspName string, enableArpProxy bool) error
 	SetLogicalSwitchPortArpProxyIPs(lspName, mac string, ips []string) error
 	SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error
+	SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error
 	SetLogicalSwitchPortExternalIDs(lspName string, externalIDs map[string]string) error
 	SetLogicalSwitchPortVlanTag(lspName string, vlanID int) error
 	SetLogicalSwitchPortsSecurityGroup(sgName, op string) error
@@ -145,6 +147,9 @@ type LoadBalancer interface {
 	SetLoadBalancerPreferLocalBackend(lbName string, preferLocalBackend bool) error
 	SetLoadBalancerHairpinSNATIP(lbName, hairpinSNATIP string) error
 	LoadBalancerDeleteVip(lbName, vip string, ignoreHealthCheck bool) error
+	LoadBalancerClaimVip(lbName, vip string, claim LoadBalancerVipClaim) error
+	LoadBalancerReleaseVip(lbName, vip, owner, uid string) (bool, error)
+	LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error)
 	LoadBalancerAddIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerUpdateIPPortMapping(lbName, vip string, ipPortMappings map[string]string) error
 	LoadBalancerDeleteIPPortMapping(lbName, vip string) error
@@ -246,6 +251,7 @@ type NAT interface {
 	GetNATByUUID(uuid string) (*ovnnb.NAT, error)
 	AddNat(lrName, natType, externalIP, logicalIP, logicalMac, port, gatewayPort string, options map[string]string) error
 	EnsureNatGatewayPort(lrName, natType, externalIP, logicalIP, gatewayPort string) error
+	EnsureNatCentralized(lrName, externalIP, logicalIP string) error
 	EnsureSnat(lrName, externalIP, logicalIP string) error
 	UpdateDnatAndSnat(lrName, externalIP, logicalIP, lspName, externalMac, gatewayType string) error
 	DeleteNats(lrName, natType, logicalIP string) error

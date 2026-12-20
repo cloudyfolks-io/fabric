@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -342,22 +343,6 @@ func (c *Controller) handleSubnetFinalizer(subnet *fabricv1.Subnet) (*fabricv1.S
 	return subnet, false, nil
 }
 
-func (c *Controller) deleteHealthCheckVip(subnetName string) error {
-	vip, err := c.virtualIpsLister.Get(subnetName)
-	if err != nil || vip.Spec.Subnet != subnetName {
-		return nil
-	}
-	if !vip.DeletionTimestamp.IsZero() {
-		return nil
-	}
-	klog.Infof("delete health check vip %s of deleting subnet %s", vip.Name, subnetName)
-	if err = c.config.FabricClient.FabricV1().Vips().Delete(context.Background(), vip.Name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
-		klog.Errorf("failed to delete health check vip %s, %v", vip.Name, err)
-		return err
-	}
-	return nil
-}
-
 func (c *Controller) validateVpcBySubnet(subnet *fabricv1.Subnet) (*fabricv1.Vpc, error) {
 	vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
 	if err != nil {
@@ -455,6 +440,13 @@ func (c *Controller) checkSubnetConflict(subnet *fabricv1.Subnet) error {
 	return nil
 }
 
+// getSubnetMTU returns the MTU that DHCP and router advertisements give on
+// subnet: the MTU that fabric-daemon gives the pod interfaces of the subnet
+// (see the CNI handler). A subnet without mtu uses, as the daemon does, the
+// provider network MTU of the nodes for an underlay subnet, and the pod MTU
+// of the nodes (util.PodMTUAnnotation) otherwise; the lowest value over the
+// nodes, so that no guest gets more than its interface carries. Without node
+// data it falls back to 1500, minus the tunnel overhead off the underlay.
 func (c *Controller) getSubnetMTU(subnet *fabricv1.Subnet) (int, error) {
 	var mtu int
 	if subnet.Spec.Mtu > 0 {
@@ -474,6 +466,11 @@ func (c *Controller) getSubnetMTU(subnet *fabricv1.Subnet) (int, error) {
 				return 0, fmt.Errorf("invalid network type: %s", c.config.NetworkType)
 			}
 		}
+		if nodeMTU, err := c.nodeSubnetMTU(subnet); err != nil {
+			return 0, err
+		} else if nodeMTU > 0 {
+			mtu = nodeMTU
+		}
 	}
 
 	if mtu < util.IPv6MinMTU {
@@ -483,6 +480,58 @@ func (c *Controller) getSubnetMTU(subnet *fabricv1.Subnet) (int, error) {
 		}
 	}
 	return mtu, nil
+}
+
+// nodeSubnetMTU returns the lowest MTU that the nodes give the pod interfaces
+// of subnet, a subnet without mtu, or 0 when no node reports one.
+func (c *Controller) nodeSubnetMTU(subnet *fabricv1.Subnet) (int, error) {
+	key := util.PodMTUAnnotation
+	fromLabel := false
+	if subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway && !subnet.Spec.U2OInterconnection {
+		vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("failed to get vlan %s of subnet %s: %w", subnet.Spec.Vlan, subnet.Name, err)
+		}
+		if vlan.Spec.Provider == "" {
+			return 0, nil
+		}
+		key, fromLabel = fmt.Sprintf(util.ProviderNetworkMtuTemplate, vlan.Spec.Provider), true
+	}
+	nodes, err := c.nodesLister.List(labels.Everything())
+	if err != nil {
+		return 0, fmt.Errorf("failed to list nodes: %w", err)
+	}
+	lowest := 0
+	for _, node := range nodes {
+		value := node.Annotations[key]
+		if fromLabel {
+			value = node.Labels[key]
+		}
+		if mtu, err := strconv.Atoi(value); err == nil && mtu > 0 && (lowest == 0 || mtu < lowest) {
+			lowest = mtu
+		}
+	}
+	return lowest, nil
+}
+
+// ipv6RAConfigsWithMTU adds the subnet MTU to the IPv6 router advertisement
+// options unless they set one.
+func ipv6RAConfigsWithMTU(configs string, mtu int) string {
+	if mtu <= 0 {
+		return configs
+	}
+	for item := range strings.SplitSeq(configs, ",") {
+		if key, _, _ := strings.Cut(strings.TrimSpace(item), "="); key == "mtu" {
+			return configs
+		}
+	}
+	if strings.TrimSpace(configs) == "" {
+		return "mtu=" + strconv.Itoa(mtu)
+	}
+	return configs + ",mtu=" + strconv.Itoa(mtu)
 }
 
 func (c *Controller) updateSubnetDHCPOption(subnet *fabricv1.Subnet, needRouter bool) error {
@@ -505,7 +554,7 @@ func (c *Controller) updateSubnetDHCPOption(subnet *fabricv1.Subnet, needRouter 
 
 	if needRouter {
 		lrpName := fmt.Sprintf("%s-%s", vpc.Status.Router, subnet.Name)
-		if err := c.OVNNbClient.UpdateLogicalRouterPortRA(lrpName, subnet.Spec.IPv6RAConfigs, subnet.Spec.EnableIPv6RA); err != nil {
+		if err := c.OVNNbClient.UpdateLogicalRouterPortRA(lrpName, ipv6RAConfigsWithMTU(subnet.Spec.IPv6RAConfigs, mtu), subnet.Spec.EnableIPv6RA); err != nil {
 			klog.Errorf("update ipv6 ra configs for logical router port %s, %v", lrpName, err)
 			return err
 		}
@@ -543,9 +592,6 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 	klog.V(3).Infof("handle add or update subnet %s", cachedSubnet.Name)
 
 	if !cachedSubnet.DeletionTimestamp.IsZero() {
-		if err = c.deleteHealthCheckVip(cachedSubnet.Name); err != nil {
-			return err
-		}
 		_, _, err = c.handleSubnetFinalizer(cachedSubnet.DeepCopy())
 		return err
 	}
@@ -1611,6 +1657,12 @@ func (c *Controller) reconcileOvnDefaultVpcRoute(subnet *fabricv1.Subnet) error 
 					klog.Errorf("failed to delete lrp %s: %v", lrpName, err)
 					return err
 				}
+			} else if err := c.addCommonRoutesForSubnet(subnet); err != nil {
+				// The leg is a router port: replies to its addresses (the
+				// clients of a load balancer VIP on it) leave through the
+				// port, not through the node reroute of their source.
+				klog.Error(err)
+				return err
 			}
 		}
 

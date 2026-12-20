@@ -209,9 +209,9 @@ func initChassisAnno(cfg *daemon.Configuration) error {
 		klog.Error(err)
 		return err
 	}
-	patch := util.KVPatch{util.ChassisAnnotation: chassisName}
+	patch := daemon.NodeInitAnnotations(chassisName, cfg)
 	if err = util.PatchAnnotations(cfg.KubeClient.CoreV1().Nodes(), cfg.NodeName, patch); err != nil {
-		klog.Errorf("failed to patch chassis annotation of node %s: %v", cfg.NodeName, err)
+		klog.Errorf("failed to patch chassis and pod MTU annotations of node %s: %v", cfg.NodeName, err)
 		return err
 	}
 

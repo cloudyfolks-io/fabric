@@ -2111,221 +2111,52 @@ func (c *Controller) cleanupAutoCreatedVlanInterfaces(providerName, nic string, 
 	return nil
 }
 
-func (c *Controller) configProviderVlanInterfaces(vlanInterfaceMap map[string]int, brName string) error {
-	for vlanIfName, vlanID := range vlanInterfaceMap {
-		internalPortName := util.VlanInternalPortName(brName, vlanID)
-		portExists, err := ovs.PortExists(internalPortName)
-		if err != nil {
-			return fmt.Errorf("failed to check OVS port %s: %w", internalPortName, err)
-		}
-		state := providerVlanPortSourceState{exists: portExists}
-		if portExists {
-			state.owned, err = ovs.ValidatePortVendor(internalPortName)
-			if err != nil {
-				return fmt.Errorf("failed to check vendor of OVS port %s: %w", internalPortName, err)
-			}
-			state.recorded, err = ovs.Get("Port", internalPortName, "external_ids", providerVlanInterfaceExternalID, true)
-			if err != nil {
-				return fmt.Errorf("failed to get source VLAN interface for OVS port %s: %w", internalPortName, err)
-			}
-			if state.owned && !hasRecordedProviderVlanInterface(state.recorded) {
-				state.candidates, state.requestedHasState, err = providerVlanSourceCandidates(vlanID, vlanIfName)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		if err := validateProviderVlanPortSource(internalPortName, vlanIfName, state); err != nil {
-			return err
-		}
-	}
-
-	for vlanIfName, vlanID := range vlanInterfaceMap {
-		klog.V(3).Infof("configuring VLAN interface %s (VLAN %d) on bridge %s", vlanIfName, vlanID, brName)
-
-		internalPortName, args := providerVlanPortArgs(brName, vlanIfName, vlanID)
-
-		if _, err := ovs.Exec(args...); err != nil {
-			klog.Errorf("failed to create OVS internal port %s: %v", internalPortName, err)
-			return err
-		}
-
-		if err := util.SetLinkUp(internalPortName); err != nil {
-			klog.Errorf("failed to set OVS internal port %s up: %v", internalPortName, err)
-			return err
-		}
-
-		if err := c.transferVlanAddrsToInternalPort(vlanIfName, internalPortName); err != nil {
-			klog.Errorf("failed to transfer addresses and routes from %s to %s: %v", vlanIfName, internalPortName, err)
-			return err
-		}
-
-		klog.Infof("Successfully configured OVS internal port %s for VLAN %d", internalPortName, vlanID)
-	}
-
-	return nil
-}
-
-func providerVlanSourceCandidates(vlanID int, requested string) ([]string, bool, error) {
-	links, err := netlink.LinkList()
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to list kernel VLAN interfaces for VLAN %d: %w", vlanID, err)
-	}
-	candidates := make([]string, 0, 1)
-	requestedHasState := false
-	for _, link := range links {
-		if vlan, ok := link.(*netlink.Vlan); ok && vlan.VlanId == vlanID {
-			candidates = append(candidates, vlan.Attrs().Name)
-			if vlan.Attrs().Name == requested {
-				requestedHasState, err = providerVlanLinkHasNetworkState(vlan)
-				if err != nil {
-					return nil, false, err
-				}
-			}
-		}
-	}
-	return candidates, requestedHasState, nil
-}
-
-func providerVlanLinkHasNetworkState(link netlink.Link) (bool, error) {
-	addrs, err := util.AddrList(link, netlink.FAMILY_ALL)
-	if err != nil {
-		return false, fmt.Errorf("failed to list addresses on candidate source VLAN interface %s: %w", link.Attrs().Name, err)
-	}
-	if slices.ContainsFunc(addrs, func(addr netlink.Addr) bool { return !addr.IP.IsLinkLocalUnicast() }) {
-		return true, nil
-	}
-	routes, err := netlink.RouteList(link, netlink.FAMILY_ALL)
-	if err != nil {
-		return false, fmt.Errorf("failed to list routes on candidate source VLAN interface %s: %w", link.Attrs().Name, err)
-	}
-	return slices.ContainsFunc(routes, func(route netlink.Route) bool {
-		return route.Gw != nil || route.Dst == nil || !route.Dst.IP.IsLinkLocalUnicast()
-	}), nil
-}
-
-type providerVlanPortSourceState struct {
-	exists            bool
-	owned             bool
-	recorded          string
-	candidates        []string
-	requestedHasState bool
-}
-
-func validateProviderVlanPortSource(portName, requestedVlanInterface string, state providerVlanPortSourceState) error {
-	if !state.exists {
-		return nil
-	}
-	if !state.owned {
-		return fmt.Errorf("OVS port %s already exists but is not owned by %s", portName, util.CniTypeName)
-	}
-	if hasRecordedProviderVlanInterface(state.recorded) {
-		if state.recorded == requestedVlanInterface {
-			return nil
-		}
-		return fmt.Errorf("OVS port %s records source VLAN interface %s, refusing to replace it with %s", portName, state.recorded, requestedVlanInterface)
-	}
-	if len(state.candidates) == 1 && state.candidates[0] == requestedVlanInterface && !state.requestedHasState {
-		return nil
-	}
-	return fmt.Errorf("existing OVS port %s has no recorded source VLAN interface; local VLAN candidates are %v, refusing to adopt %s", portName, state.candidates, requestedVlanInterface)
-}
-
-func hasRecordedProviderVlanInterface(value string) bool {
-	return value != "" && value != "[]"
-}
-
-func validateProviderVlanInterfaceMap(vlanInterfaceMap map[string]int) error {
-	interfacesByVlanID := make(map[int]string, len(vlanInterfaceMap))
-	for vlanIfName, vlanID := range vlanInterfaceMap {
-		if existing, ok := interfacesByVlanID[vlanID]; ok && existing != vlanIfName {
+// validateHostVlanInterfaces checks the host VLAN interfaces of a provider
+// network (spec.vlanInterfaces and the ones that preserveVlanInterfaces
+// detects). They stay kernel VLAN devices on the provider NIC: Linux hands a
+// tagged frame to a matching VLAN device before the OVS receive handler of
+// the parent (vlan_do_receive runs before rx_handler in
+// __netif_receive_skb_core), so a host VLAN and a provider VLAN with the same
+// id cannot share the NIC, and an OVS internal port with that tag would
+// never receive a frame.
+func validateHostVlanInterfaces(hostVlanInterfaces map[string]int, trunks []string) error {
+	interfacesByVlanID := make(map[int]string, len(hostVlanInterfaces))
+	for _, vlanIfName := range slices.Sorted(maps.Keys(hostVlanInterfaces)) {
+		vlanID := hostVlanInterfaces[vlanIfName]
+		if existing, ok := interfacesByVlanID[vlanID]; ok {
 			return fmt.Errorf("vlan interfaces %s and %s use the same VLAN ID %d", existing, vlanIfName, vlanID)
 		}
 		interfacesByVlanID[vlanID] = vlanIfName
+		if slices.Contains(trunks, strconv.Itoa(vlanID)) {
+			return fmt.Errorf("host VLAN interface %s uses VLAN %d, which is also a VLAN of the provider network: the kernel delivers VLAN %d to %s before OVS, so the provider VLAN would get no traffic", vlanIfName, vlanID, vlanID, vlanIfName)
+		}
 	}
 	return nil
 }
 
 const providerVlanInterfaceExternalID = "provider-vlan-interface"
 
-func providerVlanPortArgs(brName, vlanIfName string, vlanID int) (string, []string) {
-	internalPortName := util.VlanInternalPortName(brName, vlanID)
-	args := []string{
-		ovs.MayExist, "add-port", brName, internalPortName,
-		"--", "set", "interface", internalPortName, "type=internal",
-		"--", "set", "port", internalPortName, fmt.Sprintf("tag=%d", vlanID),
-		"external_ids:vendor=" + util.VendorTag,
-		"external_ids:" + providerVlanInterfaceExternalID + "=" + vlanIfName,
-	}
-	return internalPortName, args
-}
+const (
+	restoredAddressAnnounceCount    = 3
+	restoredAddressAnnounceInterval = 200 * time.Millisecond
+)
 
-func (c *Controller) transferVlanAddrsToInternalPort(srcName, dstName string) error {
-	klog.Infof("transferring addresses and routes from %s to %s", srcName, dstName)
-
-	src, err := netlink.LinkByName(srcName)
-	if err != nil {
-		return fmt.Errorf("failed to get source interface %s: %w", srcName, err)
-	}
-	dst, err := netlink.LinkByName(dstName)
-	if err != nil {
-		return fmt.Errorf("failed to get destination interface %s: %w", dstName, err)
-	}
-
-	addrs, err := util.AddrList(src, netlink.FAMILY_ALL)
-	if err != nil {
-		return fmt.Errorf("failed to get addresses on source %s: %w", srcName, err)
-	}
-	if err := transferProviderVlanAddresses(src, dst, addrs, netlink.AddrReplace, netlink.AddrDel); err != nil {
-		return err
-	}
-
-	if err = netlink.LinkSetUp(dst); err != nil {
-		return fmt.Errorf("failed to set link %s up: %w", dstName, err)
-	}
-
-	routes, err := netlink.RouteList(src, netlink.FAMILY_ALL)
-	if err != nil {
-		return fmt.Errorf("failed to get routes on source %s: %w", srcName, err)
-	}
-	return transferProviderVlanRoutes(dst, routes, netlink.RouteReplace)
-}
-
-func transferProviderVlanRoutes(dst netlink.Link, routes []netlink.Route, routeReplace func(*netlink.Route) error) error {
-	for _, current := range routes {
-		route := current
-		if route.Gw == nil && route.Dst != nil && route.Dst.IP.IsLinkLocalUnicast() {
+// announceRestoredAddresses sends gratuitous ARP for the IPv4 addresses that
+// moved back from an OVS internal port to the kernel VLAN device, so peers
+// drop the MAC of the removed internal port at once.
+func announceRestoredAddresses(vlanLink netlink.Link, addrs []netlink.Addr) {
+	for _, addr := range addrs {
+		if addr.IP.To4() == nil || addr.IP.IsLinkLocalUnicast() {
 			continue
 		}
-		route.LinkIndex = dst.Attrs().Index
-		if err := routeReplace(&route); err != nil {
-			return fmt.Errorf("failed to add/replace route %s on destination %s: %w", route.String(), dst.Attrs().Name, err)
+		if err := util.AnnounceArpAddress(vlanLink.Attrs().Name, addr.IP.String(), vlanLink.Attrs().HardwareAddr, restoredAddressAnnounceCount, restoredAddressAnnounceInterval); err != nil {
+			klog.Warningf("failed to announce address %s on %s: %v", addr.IP, vlanLink.Attrs().Name, err)
 		}
-		klog.Infof("route %q has been added/replaced to link %s", route.String(), dst.Attrs().Name)
 	}
-	return nil
 }
 
-func transferProviderVlanAddresses(src, dst netlink.Link, addrs []netlink.Addr, addrReplace, addrDelete func(netlink.Link, *netlink.Addr) error) error {
-	for _, current := range addrs {
-		addr := current
-		if addr.IP.IsLinkLocalUnicast() {
-			continue
-		}
-
-		addr.Label = ""
-		addr.PreferedLft, addr.ValidLft = 0, 0
-		if err := addrReplace(dst, &addr); err != nil {
-			return fmt.Errorf("failed to replace address %q on destination %s: %w", addr.String(), dst.Attrs().Name, err)
-		}
-		klog.Infof("address %q has been added/replaced to link %s", addr.String(), dst.Attrs().Name)
-
-		if err := addrDelete(src, &current); err != nil {
-			return fmt.Errorf("failed to delete address %q on source %s after copying it to %s: %w", current.String(), src.Attrs().Name, dst.Attrs().Name, err)
-		}
-		klog.Infof("address %q has been removed from link %s", current.String(), src.Attrs().Name)
-	}
-	return nil
+func hasRecordedProviderVlanInterface(value string) bool {
+	return value != "" && value != "[]"
 }
 
 func selectProviderVlanSourceInterface(recordedVlanInterface string, vlanInterfaces []string, vlanID int, interfaceExists func(string) bool) (string, error) {
@@ -2532,6 +2363,7 @@ func (c *Controller) removeProviderVlanInterface(internalPortName string, ctx pr
 		if err := restoreProviderVlanNetworkState(vlanLink, addrs, routes, netlink.AddrReplace, netlink.RouteReplace); err != nil {
 			return err
 		}
+		defer announceRestoredAddresses(vlanLink, addrs)
 	}
 
 	if _, err = ovs.Exec(ovs.IfExists, "del-port", ctx.bridge, internalPortName); err != nil {

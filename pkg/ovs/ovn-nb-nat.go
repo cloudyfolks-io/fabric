@@ -65,6 +65,29 @@ func (c *OVNNbClient) EnsureNatGatewayPort(lrName, natType, externalIP, logicalI
 	return nil
 }
 
+// EnsureNatCentralized clears the logical port and the external MAC of a dnat_and_snat rule, so the
+// gateway chassis of the router does the NAT instead of the chassis of the logical port. A missing
+// rule is left alone.
+func (c *OVNNbClient) EnsureNatCentralized(lrName, externalIP, logicalIP string) error {
+	nat, err := c.GetNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, true)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	if nat == nil || (nat.LogicalPort == nil && nat.ExternalMAC == nil) {
+		return nil
+	}
+
+	nat.LogicalPort = nil
+	nat.ExternalMAC = nil
+	if err = c.UpdateNat(nat, &nat.LogicalPort, &nat.ExternalMAC); err != nil {
+		klog.Error(err)
+		return fmt.Errorf("centralize dnat_and_snat external ip %s logical ip %s of logical router %s: %w", externalIP, logicalIP, lrName, err)
+	}
+
+	return nil
+}
+
 func setNatGatewayPort(nat *ovnnb.NAT, gatewayPort string) {
 	if gatewayPort != "" {
 		nat.GatewayPort = &gatewayPort

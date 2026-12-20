@@ -103,6 +103,53 @@ func TestLoadBalancer_EipFrontendTranslatesToRouterRule(t *testing.T) {
 	assert.Equal(t, "lb2", child.Labels[util.LoadBalancerOwnerLabel])
 }
 
+func TestLoadBalancerEipParentReconcilesTheHealthCheckSettingOnUpdate(t *testing.T) {
+	lb := makeUnifiedLB("lb-eip-toggle", fabricv1.LoadBalancerFrontend{OvnEip: "eip1"})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		LoadBalancers: []*fabricv1.LoadBalancer{lb},
+		OvnEips:       []*fabricv1.OvnEip{makeUnifiedLBEip("eip1", "192.0.2.9", util.OvnEipTypeNAT, "pubnet")},
+	})
+	require.NoError(t, err)
+	ctrl := fc.fakeController
+	parents := ctrl.config.FabricClient.FabricV1().LoadBalancers()
+	children := ctrl.config.FabricClient.FabricV1().RouterLBRules()
+	child := lbChildName(lb.Name)
+
+	require.NoError(t, ctrl.handleAddOrUpdateLoadBalancer(lb.Name))
+	rule, err := children.Get(context.Background(), child, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, rule.Annotations, util.ServiceHealthCheck, "an omitted parent setting must stay omitted")
+	require.Len(t, rule.Spec.Ports, len(lb.Spec.Ports), "the child must still carry every forwarding port")
+
+	// An unrelated annotation on the existing child must survive the toggle.
+	rule.Annotations = map[string]string{"example.com/keep": "yes"}
+	_, err = children.Update(context.Background(), rule, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	for _, setting := range []string{"false", "true", ""} {
+		parent, err := parents.Get(context.Background(), lb.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		if setting == "" {
+			delete(parent.Annotations, util.ServiceHealthCheck)
+		} else {
+			parent.Annotations = map[string]string{util.ServiceHealthCheck: setting}
+		}
+		_, err = parents.Update(context.Background(), parent, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, ctrl.handleAddOrUpdateLoadBalancer(lb.Name))
+
+		rule, err = children.Get(context.Background(), child, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, setting, rule.Annotations[util.ServiceHealthCheck])
+		require.Equal(t, "yes", rule.Annotations["example.com/keep"])
+		require.Len(t, rule.Spec.Ports, len(lb.Spec.Ports), "opt-out must not drop forwarding ports")
+
+		service := generateRlrHeadlessService(rule, nil, generateRlrSvcName(rule.Name), "default", "192.0.2.9")
+		require.Equal(t, setting, service.Annotations[util.ServiceHealthCheck])
+		require.Len(t, service.Spec.Ports, len(lb.Spec.Ports))
+	}
+}
+
 func TestLoadBalancer_FrontendSwitchReplacesTheChild(t *testing.T) {
 	lb := makeUnifiedLB("lb3", fabricv1.LoadBalancerFrontend{OvnEip: "eip1"})
 	subnet := &fabricv1.Subnet{

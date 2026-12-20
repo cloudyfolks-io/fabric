@@ -627,3 +627,52 @@ func (suite *OvnClientTestSuite) testSetNodeLocalDNSIP() {
 		require.NoError(t, err)
 	})
 }
+
+func (suite *OvnClientTestSuite) testSetTunnelBFD() {
+	t := suite.T()
+
+	nbClient := suite.ovnNBClient
+
+	t.Cleanup(func() {
+		err := nbClient.DeleteNbGlobal()
+		require.NoError(t, err)
+	})
+
+	nbGlobal := mockNBGlobal()
+	nbGlobal.Options = map[string]string{"use_ct_inv_match": "false"}
+	err := nbClient.CreateNbGlobal(nbGlobal)
+	require.NoError(t, err)
+
+	t.Run("defaults leave the options out", func(t *testing.T) {
+		require.NoError(t, nbClient.SetTunnelBFD(TunnelBFDTimers{}))
+		out, err := nbClient.GetNbGlobal()
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"use_ct_inv_match": "false"}, out.Options)
+	})
+
+	t.Run("set the timers", func(t *testing.T) {
+		require.NoError(t, nbClient.SetTunnelBFD(TunnelBFDTimers{MinRx: 300, MinTx: 300, Mult: 3}))
+		out, err := nbClient.GetNbGlobal()
+		require.NoError(t, err)
+		require.Equal(t, "300", out.Options["bfd-min-rx"])
+		require.Equal(t, "300", out.Options["bfd-min-tx"])
+		require.Equal(t, "3", out.Options["bfd-mult"])
+		require.Equal(t, "false", out.Options["use_ct_inv_match"])
+	})
+
+	t.Run("zero removes one option", func(t *testing.T) {
+		require.NoError(t, nbClient.SetTunnelBFD(TunnelBFDTimers{MinRx: 500, Mult: 5}))
+		out, err := nbClient.GetNbGlobal()
+		require.NoError(t, err)
+		require.Equal(t, "500", out.Options["bfd-min-rx"])
+		require.NotContains(t, out.Options, "bfd-min-tx")
+		require.Equal(t, "5", out.Options["bfd-mult"])
+	})
+
+	t.Run("back to the defaults", func(t *testing.T) {
+		require.NoError(t, nbClient.SetTunnelBFD(TunnelBFDTimers{}))
+		out, err := nbClient.GetNbGlobal()
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"use_ct_inv_match": "false"}, out.Options)
+	})
+}

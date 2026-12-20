@@ -69,11 +69,13 @@ func CmdMain() {
 		Component: ovnLeaderResource,
 		Host:      os.Getenv(util.EnvNodeName),
 	})
+	identity := controller.LeaderElectionIdentity(config.PodName)
+	klog.InfoS("leader election", "lease", config.PodNamespace+"/"+ovnLeaderResource, "identity", identity)
 	rl, err := resourcelock.NewFromKubeconfig(resourcelock.LeasesResourceLock,
 		config.PodNamespace,
 		ovnLeaderResource,
 		resourcelock.ResourceLockConfig{
-			Identity:      config.PodName,
+			Identity:      identity,
 			EventRecorder: recorder,
 		},
 		config.KubeRestConfig,
@@ -82,30 +84,32 @@ func CmdMain() {
 		klog.Fatalf("error creating lock: %v", err)
 	}
 
-	leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
-		Lock:          rl,
-		LeaseDuration: config.LeaderElection.LeaseDuration,
-		RenewDeadline: config.LeaderElection.RenewDeadline,
-		RetryPeriod:   config.LeaderElection.RetryPeriod,
-		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(ctx context.Context) {
-				controller.Run(ctx, config)
-			},
-			OnStoppedLeading: func() {
-				select {
-				case <-ctx.Done():
-					klog.InfoS("Requested to terminate, exiting")
-					os.Exit(0)
-				default:
-					klog.ErrorS(nil, "leaderelection lost")
-					klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-				}
-			},
+	elector, err := controller.NewLeaderElector(rl, config.LeaderElection, ovnLeaderResource, leaderelection.LeaderCallbacks{
+		OnStartedLeading: func(ctx context.Context) {
+			controller.Run(ctx, config)
 		},
-		WatchDog:        nil,
-		ReleaseOnCancel: true,
-		Name:            ovnLeaderResource,
+		OnStoppedLeading: func() {
+			select {
+			case <-ctx.Done():
+				klog.InfoS("Requested to terminate, exiting")
+				releaseCtx, cancel := context.WithTimeout(context.Background(), config.LeaderElection.RenewDeadline)
+				defer cancel()
+				if released, err := controller.ReleaseLease(releaseCtx, rl); err != nil {
+					klog.ErrorS(err, "failed to release the lease")
+				} else if released {
+					klog.InfoS("released the lease", "identity", identity)
+				}
+				klog.FlushAndExit(klog.ExitFlushTimeout, 0)
+			default:
+				klog.ErrorS(nil, "leaderelection lost")
+				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			}
+		},
 	})
+	if err != nil {
+		klog.Fatalf("error creating leader elector: %v", err)
+	}
+	elector.Run(ctx)
 }
 
 func checkPermission(config *controller.Configuration) error {

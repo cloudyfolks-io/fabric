@@ -643,7 +643,7 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 
 	patch := util.KVPatch{}
 	for _, podNet := range needAllocatePodNets {
-		v4IP, v6IP, mac, subnet, err := c.acquireAddress(pod, podNet)
+		v4IP, v6IP, mac, subnet, err := c.acquireUnownedAddress(pod, podNet)
 		if err != nil {
 			c.recorder.Eventf(pod, v1.EventTypeWarning, "AcquireAddressFailed", "stage=acquireAddress error=%v", err)
 			klog.Error(err)
@@ -1103,7 +1103,25 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 	var hasAliveVMSibling bool
 	isVMPod, vmName := isVMPod(pod)
 	if isVMPod && c.config.EnableKeepVMIP {
+		// The port is shared by every virt-launcher pod of the VM. KubeVirt
+		// deletes the completed source pods of earlier migrations while a
+		// later migration ends; clearing requested-chassis then lets the
+		// source chassis of that migration, whose interface is still
+		// plugged, take the port back from the target. Keep the options
+		// while another alive virt-launcher pod of the VM runs on a
+		// requested chassis; clear them otherwise, so that a VM restarted
+		// on another node (after its node was lost) can claim the port.
+		stage = "listVMPodSiblings"
+		siblings, listErr := c.podsLister.Pods(pod.Namespace).List(labels.Everything())
+		if listErr != nil {
+			klog.Errorf("failed to list pods in namespace %s: %v", pod.Namespace, listErr)
+			return listErr
+		}
 		for _, port := range ports {
+			if node := aliveSiblingVMPodOnRequestedChassis(siblings, vmName, pod.Name, port.Options["requested-chassis"]); node != "" {
+				klog.Infof("keep migrate options of lsp %s: virt-launcher pod of vm %s/%s alive on requested chassis %s", port.Name, pod.Namespace, vmName, node)
+				continue
+			}
 			stage = "cleanLogicalSwitchPortMigrateOptions"
 			if err := c.OVNNbClient.CleanLogicalSwitchPortMigrateOptions(port.Name); err != nil {
 				err = fmt.Errorf("failed to clean migrate options for vm lsp %s, %w", port.Name, err)
@@ -2755,6 +2773,28 @@ func isVMPod(pod *v1.Pod) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// aliveSiblingVMPodOnRequestedChassis returns the node of an alive
+// virt-launcher pod of the VM, other than excludePodName, whose node is one of
+// the comma-separated requested chassis, or "" if there is none.
+func aliveSiblingVMPodOnRequestedChassis(pods []*v1.Pod, vmName, excludePodName, requestedChassis string) string {
+	if requestedChassis == "" {
+		return ""
+	}
+	requested := strings.Split(requestedChassis, ",")
+	for _, p := range pods {
+		if p == nil || p.Name == excludePodName || p.Spec.NodeName == "" {
+			continue
+		}
+		if isVM, name := isVMPod(p); !isVM || name != vmName || !isPodAlive(p) {
+			continue
+		}
+		if slices.Contains(requested, p.Spec.NodeName) {
+			return p.Spec.NodeName
+		}
+	}
+	return ""
 }
 
 func hasAliveSiblingVMPod(pods []*v1.Pod, vmName, excludePodName string) bool {

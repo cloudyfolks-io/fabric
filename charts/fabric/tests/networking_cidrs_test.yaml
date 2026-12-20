@@ -1,0 +1,67 @@
+suite: custom pod, service and join CIDRs
+templates:
+  - controller/controller-deployment.yaml
+  - agent/agent-daemonset.yaml
+tests:
+  - it: passes custom IPv4 ranges to the controller and lets it derive the pod gateway
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      networking.pods.cidr.v4: 172.20.0.0/16
+      networking.services.cidr.v4: 172.21.0.0/16
+      networking.join.cidr.v4: 100.65.0.0/16
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-cidr=172.20.0.0/16
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --service-cluster-ip-range=172.21.0.0/16
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --node-switch-cidr=100.65.0.0/16
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --default-gateway=
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --default-gateway=10.16.0.1
+
+  - it: passes an explicit pod gateway
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      networking.pods.cidr.v4: 172.20.0.0/16
+      networking.pods.gateways.v4: 172.20.0.254
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-gateway=172.20.0.254
+
+  - it: passes both gateways in dual stack only when both are set
+    template: controller/controller-deployment.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      networking.stack: Dual
+      networking.pods.gateways.v4: 10.16.0.1
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --default-gateway=10.16.0.1,
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-cidr=10.16.0.0/16,fd00:10:16::/112
+
+  - it: passes the custom service range to the agent
+    template: agent/agent-daemonset.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      networking.services.cidr.v4: 172.21.0.0/16
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --service-cluster-ip-range=172.21.0.0/16

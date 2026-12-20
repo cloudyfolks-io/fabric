@@ -25,16 +25,26 @@ import (
 // BgpConfSpecApplyConfiguration represents a declarative configuration of the BgpConfSpec type for use
 // with apply.
 type BgpConfSpecApplyConfiguration struct {
-	LocalASN           *uint32                     `json:"localASN,omitempty"`
-	PeerASN            *uint32                     `json:"peerASN,omitempty"`
-	RouterID           *string                     `json:"routerId,omitempty"`
-	Neighbours         []string                    `json:"neighbours,omitempty"`
-	Password           *string                     `json:"password,omitempty"`
-	HoldTime           *metav1.Duration            `json:"holdTime,omitempty"`
-	KeepaliveTime      *metav1.Duration            `json:"keepaliveTime,omitempty"`
-	ConnectTime        *metav1.Duration            `json:"connectTime,omitempty"`
-	EbgpMultiHop       *bool                       `json:"ebgpMultiHop,omitempty"`
-	GracefulRestart    *bool                       `json:"gracefulRestart,omitempty"`
+	LocalASN *uint32 `json:"localASN,omitempty"`
+	PeerASN  *uint32 `json:"peerASN,omitempty"`
+	// RouterID is the BGP router id of the node that owns this address.
+	// Every BGP speaker needs its own router id, so the agent of any other
+	// node ignores it, reports that in its node status and uses the IPv4
+	// InternalIP of its node. The annotation
+	// fabric.cloudyfolks.io/bgp_router_id on a Node sets the id of that
+	// node and wins over this field.
+	RouterID        *string          `json:"routerId,omitempty"`
+	Neighbours      []string         `json:"neighbours,omitempty"`
+	Password        *string          `json:"password,omitempty"`
+	HoldTime        *metav1.Duration `json:"holdTime,omitempty"`
+	KeepaliveTime   *metav1.Duration `json:"keepaliveTime,omitempty"`
+	ConnectTime     *metav1.Duration `json:"connectTime,omitempty"`
+	EbgpMultiHop    *bool            `json:"ebgpMultiHop,omitempty"`
+	GracefulRestart *bool            `json:"gracefulRestart,omitempty"`
+	// BFD sets the BFD timers of every peer with bfd: true. Without it, or
+	// for a field left out, FRR uses its defaults: detect multiplier 3,
+	// receive and transmit intervals 300 ms.
+	BFD                *BgpBFDApplyConfiguration   `json:"bfd,omitempty"`
 	NodeSelector       map[string]string           `json:"nodeSelector,omitempty"`
 	Peers              []BgpPeerApplyConfiguration `json:"peers,omitempty"`
 	AdvertiseFilter    []string                    `json:"advertiseFilter,omitempty"`
@@ -126,6 +136,14 @@ func (b *BgpConfSpecApplyConfiguration) WithEbgpMultiHop(value bool) *BgpConfSpe
 // If called multiple times, the GracefulRestart field is set to the value of the last call.
 func (b *BgpConfSpecApplyConfiguration) WithGracefulRestart(value bool) *BgpConfSpecApplyConfiguration {
 	b.GracefulRestart = &value
+	return b
+}
+
+// WithBFD sets the BFD field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BFD field is set to the value of the last call.
+func (b *BgpConfSpecApplyConfiguration) WithBFD(value *BgpBFDApplyConfiguration) *BgpConfSpecApplyConfiguration {
+	b.BFD = value
 	return b
 }
 

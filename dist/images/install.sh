@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REGISTRY="ghcr.io/cloudyfolks-io"
-VERSION="v1.2.8"
+VERSION="v1.2.9"
 
 DEL_NON_HOST_NET_POD=${DEL_NON_HOST_NET_POD:-true}
 IPV6=${IPV6:-false}
@@ -448,6 +448,37 @@ spec:
                 items:
                   type: string
                 type: array
+              bfd:
+                description: |-
+                  BFD sets the BFD timers of every peer with bfd: true. Without it, or
+                  for a field left out, FRR uses its defaults: detect multiplier 3,
+                  receive and transmit intervals 300 ms.
+                properties:
+                  detectMultiplier:
+                    description: |-
+                      DetectMultiplier is the number of control packets that may be missed
+                      before the session goes down.
+                    format: int32
+                    maximum: 255
+                    minimum: 2
+                    type: integer
+                  receiveIntervalMs:
+                    description: |-
+                      ReceiveIntervalMs is the shortest interval, in milliseconds, at which
+                      this node wants to receive control packets.
+                    format: int32
+                    maximum: 60000
+                    minimum: 10
+                    type: integer
+                  transmitIntervalMs:
+                    description: |-
+                      TransmitIntervalMs is the shortest interval, in milliseconds, at which
+                      this node sends control packets.
+                    format: int32
+                    maximum: 60000
+                    minimum: 10
+                    type: integer
+                type: object
               connectTime:
                 type: string
               ebgpMultiHop:
@@ -503,6 +534,13 @@ spec:
                   type: integer
                 type: array
               routerId:
+                description: |-
+                  RouterID is the BGP router id of the node that owns this address.
+                  Every BGP speaker needs its own router id, so the agent of any other
+                  node ignores it, reports that in its node status and uses the IPv4
+                  InternalIP of its node. The annotation
+                  fabric.cloudyfolks.io/bgp_router_id on a Node sets the id of that
+                  node and wins over this field.
                 type: string
             type: object
           status:
@@ -1998,11 +2036,20 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               preserveVlanInterfaces:
-                description: Enable automatic detection and preservation of VLAN interfaces
+                description: |-
+                  Keep every kernel VLAN interface <interface>.<id> of the provider
+                  interface as a host interface, as for vlanInterfaces.
                 type: boolean
               vlanInterfaces:
-                description: Optional explicit list of VLAN interface names to preserve
-                  (e.g., eth0.10, bond0.20)
+                description: |-
+                  Host VLAN interfaces of the provider interface (e.g., bond0.10 for the
+                  management network of a host with one bond). They stay kernel VLAN
+                  devices with their addresses and routes: the kernel delivers their VLAN
+                  before OVS, so they keep working, also through an ovs-ovn restart,
+                  while the provider interface is a bridge port. Their VLAN ids stay off
+                  the bridge trunk and must not be VLANs of the provider network. An OVS
+                  internal port that an older version made for one is removed, and its
+                  addresses and routes go back to the VLAN interface.
                 items:
                   type: string
                 type: array
@@ -4450,6 +4497,7 @@ $(ovn_central_tls_env)
               command:
                 - bash
                 - /fabric/ovn-healthcheck.sh
+                - liveness
             initialDelaySeconds: 30
             periodSeconds: 15
             failureThreshold: 10

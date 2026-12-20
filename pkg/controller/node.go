@@ -41,6 +41,48 @@ func (c *Controller) enqueueAddNode(obj any) {
 	c.addNodeQueue.Add(key)
 	c.enqueueVpcBFDPortByNodeChange(nil, node)
 	c.enqueueVpcExternalGatewayByNodeChange(nil, node)
+	if nodeMTUChanged(nil, node) {
+		c.enqueueDHCPSubnets()
+	}
+}
+
+// nodeMTUChanged tells whether the MTU that the node gives pod interfaces
+// changed: its pod MTU or the MTU of one of its provider networks. The DHCP
+// and router advertisement MTU of a subnet without mtu follows them.
+func nodeMTUChanged(oldNode, newNode *v1.Node) bool {
+	mtus := func(node *v1.Node) map[string]string {
+		out := map[string]string{}
+		if node == nil {
+			return out
+		}
+		if value := node.Annotations[util.PodMTUAnnotation]; value != "" {
+			out[util.PodMTUAnnotation] = value
+		}
+		suffix := strings.TrimPrefix(util.ProviderNetworkMtuTemplate, "%s")
+		for key, value := range node.Labels {
+			if strings.HasSuffix(key, suffix) {
+				out[key] = value
+			}
+		}
+		return out
+	}
+	return !maps.Equal(mtus(oldNode), mtus(newNode))
+}
+
+// enqueueDHCPSubnets reconciles the subnets with DHCP, so their DHCP options
+// and router advertisements take the MTU of the nodes.
+func (c *Controller) enqueueDHCPSubnets() {
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list subnets: %v", err)
+		return
+	}
+	for _, subnet := range subnets {
+		if subnet.Spec.EnableDHCP || subnet.Spec.EnableIPv6RA {
+			klog.V(3).Infof("enqueue update subnet %s for a node MTU change", subnet.Name)
+			c.addOrUpdateSubnetQueue.Add(subnet.Name)
+		}
+	}
 }
 
 func nodeReady(node *v1.Node) bool {
@@ -170,6 +212,9 @@ func (c *Controller) enqueueUpdateNode(oldObj, newObj any) {
 	if nodeLabelsChanged || fabricAnnotationsChanged(oldNode.Annotations, newNode.Annotations) {
 		c.enqueueVpcExternalGatewayByNodeChange(oldNode, newNode)
 	}
+	if nodeMTUChanged(oldNode, newNode) {
+		c.enqueueDHCPSubnets()
+	}
 }
 
 func (c *Controller) enqueueDeleteNode(obj any) {
@@ -195,6 +240,9 @@ func (c *Controller) enqueueDeleteNode(obj any) {
 	c.deleteNodeQueue.Add(key)
 	c.enqueueVpcBFDPortByNodeChange(node, nil)
 	c.enqueueVpcExternalGatewayByNodeChange(node, nil)
+	if nodeMTUChanged(node, nil) {
+		c.enqueueDHCPSubnets()
+	}
 }
 
 func nodeUnderlayAddressSetName(node string, af int) string {

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/test/e2e"
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
@@ -282,6 +284,64 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.ExpectNotEqual(newBirth, birth, "birth time of db file %q on node %s should change after corruption recovery", dbFileHost, nodeName)
 }
 
+const fabricControllerName = "fabric-controller"
+
+func leaseHolder(f *framework.Framework) string {
+	ginkgo.GinkgoHelper()
+
+	lease, err := f.ClientSet.CoordinationV1().Leases(framework.FabricNamespace).Get(context.Background(), fabricControllerName, metav1.GetOptions{})
+	framework.ExpectNoError(err, "getting lease "+fabricControllerName)
+	if lease.Spec.HolderIdentity == nil {
+		return ""
+	}
+	return *lease.Spec.HolderIdentity
+}
+
+// leaderPod returns the fabric-controller pod whose process holds the Lease.
+// A holder identity is the pod name, an underscore and a per-process suffix.
+func leaderPod(pods []corev1.Pod, holder string) *corev1.Pod {
+	for i := range pods {
+		if strings.HasPrefix(holder, pods[i].Name+"_") {
+			return &pods[i]
+		}
+	}
+	return nil
+}
+
+func controllerContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == fabricControllerName {
+			return &pod.Status.ContainerStatuses[i]
+		}
+	}
+	return nil
+}
+
+// expectNoDuplicateAddresses fails when two IP objects hold the same address
+// in one subnet.
+func expectNoDuplicateAddresses(f *framework.Framework) {
+	ginkgo.GinkgoHelper()
+
+	ips, err := f.FabricClientSet.FabricV1().IPs().List(context.Background(), metav1.ListOptions{})
+	framework.ExpectNoError(err, "listing IPs")
+	holders := make(map[string]string, len(ips.Items))
+	for _, ip := range ips.Items {
+		if ip.DeletionTimestamp != nil {
+			continue
+		}
+		for _, address := range []string{ip.Spec.V4IPAddress, ip.Spec.V6IPAddress} {
+			if address == "" {
+				continue
+			}
+			key := ip.Spec.Subnet + "/" + address
+			if other, ok := holders[key]; ok {
+				framework.Failf("address %s of subnet %s is held by IP %s and IP %s", address, ip.Spec.Subnet, other, ip.Name)
+			}
+			holders[key] = ip.Name
+		}
+	}
+}
+
 var _ = framework.SerialDescribe("[group:ha]", func() {
 	f := framework.NewDefaultFramework("ha")
 	f.SkipNamespaceCreation = true
@@ -420,5 +480,54 @@ rm -f %[3]q
 		ginkgo.By("Checking every ovn-central pod sees a converged three-member OVN DB cluster")
 		clusterDbSids := getDbSidsFromClusterStatus(f, deploy)
 		framework.ExpectHaveLen(clusterDbSids["nb"], int(replicas), "unexpected number of ovnnb db servers after invalid raft header recovery")
+	})
+	framework.DisruptiveIt("fabric-controller restarted in its pod should not take the lease as its own", func() {
+		ginkgo.By("Getting deployment " + fabricControllerName)
+		deployClient := f.DeploymentClientNS(framework.FabricNamespace)
+		deploy := deployClient.RolloutStatus(fabricControllerName)
+
+		ginkgo.By("Getting the holder of lease " + fabricControllerName)
+		pods, err := deployClient.GetPods(deploy)
+		framework.ExpectNoError(err)
+		var holder string
+		var leader *corev1.Pod
+		framework.WaitUntil(2*time.Second, time.Minute, func(_ context.Context) (bool, error) {
+			holder = leaseHolder(f)
+			leader = leaderPod(pods.Items, holder)
+			return leader != nil, nil
+		}, "a fabric-controller process holds lease "+fabricControllerName)
+		framework.Logf("lease %s is held by %s in pod %s", fabricControllerName, holder, leader.Name)
+		framework.ExpectNotEqual(holder, leader.Name, "the lease identity must be unique per process, not the pod name")
+
+		status := controllerContainerStatus(leader)
+		framework.ExpectNotNil(status, "container status of %s", leader.Name)
+		restarts := status.RestartCount
+		_, containerID, _ := strings.Cut(status.ContainerID, "://")
+		node := kindNodes[leader.Spec.NodeName]
+		framework.ExpectNotNil(node, "kind node %s", leader.Spec.NodeName)
+
+		ginkgo.By("Killing container " + fabricControllerName + " of pod " + leader.Name + " so that the kubelet restarts it in the same pod")
+		stdout, stderr, err := node.Exec("crictl", "stop", "--timeout", "0", containerID)
+		framework.ExpectNoError(err, "stopping container %s: stdout = %q, stderr = %q", containerID, stdout, stderr)
+
+		ginkgo.By("Waiting for the container to restart")
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(ctx context.Context) (bool, error) {
+			pod, err := f.ClientSet.CoreV1().Pods(leader.Namespace).Get(ctx, leader.Name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			status := controllerContainerStatus(pod)
+			return status != nil && status.RestartCount > restarts && status.Ready, nil
+		}, "container "+fabricControllerName+" of pod "+leader.Name+" restarted and ready")
+
+		ginkgo.By("Waiting for a new process to hold the lease")
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			newHolder := leaseHolder(f)
+			return newHolder != "" && newHolder != holder && leaderPod(pods.Items, newHolder) != nil, nil
+		}, "lease "+fabricControllerName+" held by a new fabric-controller process")
+		framework.Logf("lease %s is now held by %s", fabricControllerName, leaseHolder(f))
+
+		ginkgo.By("Checking that no two IP objects hold the same address")
+		expectNoDuplicateAddresses(f)
 	})
 })

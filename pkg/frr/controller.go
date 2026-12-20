@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"slices"
 	"sort"
@@ -51,6 +52,12 @@ type Controller struct {
 	fabricInformerFactory fabricinformer.SharedInformerFactory
 
 	trigger chan struct{}
+
+	// neighbors are the neighbor addresses of the last rendered
+	// configuration and isolation the state of their sessions; only the
+	// Run loop uses them.
+	neighbors []string
+	isolation *isolationTracker
 }
 
 func NewController(config *Configuration) (*Controller, error) {
@@ -143,6 +150,8 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	reassert := time.NewTicker(c.config.ReassertInterval)
 	defer reassert.Stop()
+	isolation := time.NewTicker(isolationCheckInterval)
+	defer isolation.Stop()
 
 	c.requestReconcile()
 	for {
@@ -155,6 +164,8 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.reconcile()
 		case <-reassert.C:
 			c.reconcile()
+		case <-isolation.C:
+			c.checkIsolation()
 		}
 	}
 }
@@ -177,6 +188,19 @@ func nodeApplyState(serial string, st ApplyStatus) (string, string) {
 	}
 }
 
+// withNotice adds a notice to the message of a node status that is not
+// Failed: a failure message stays as FRR reported it.
+func withNotice(state, message, notice string) string {
+	switch {
+	case notice == "" || state == fabricv1.BgpNodeStateFailed:
+		return message
+	case message == "":
+		return notice
+	default:
+		return message + "; " + notice
+	}
+}
+
 func (c *Controller) reconcile() {
 	conf, err := c.selectedBgpConf()
 	if err != nil {
@@ -184,13 +208,17 @@ func (c *Controller) reconcile() {
 		return
 	}
 
-	input, err := c.desiredInput()
+	input, notice, err := c.desiredInput()
 	if err != nil {
 		klog.Errorf("failed to compute desired FRR configuration: %v", err)
 		if conf != nil {
 			c.reportNodeState(conf.Name, fabricv1.BgpNodeStateFailed, "", err.Error())
 		}
 		return
+	}
+	c.neighbors = c.neighbors[:0]
+	for _, n := range input.Neighbors {
+		c.neighbors = append(c.neighbors, n.Address)
 	}
 	if c.config.EnableMetrics {
 		c.refreshMetrics(input)
@@ -207,6 +235,7 @@ func (c *Controller) reconcile() {
 
 	st := c.applier.Status()
 	state, message := nodeApplyState(s, st)
+	message = withNotice(state, message, notice)
 	switch state {
 	case fabricv1.BgpNodeStateApplied:
 		klog.V(5).Infof("FRR configuration %s applied", s)
@@ -294,43 +323,89 @@ func (c *Controller) reportNodeState(confName, state, serial, message string) {
 	}
 }
 
-func (c *Controller) desiredInput() (RenderInput, error) {
+// desiredInput returns the FRR configuration of the node and a notice for
+// the node status of the bgp-conf, empty when there is nothing to report.
+func (c *Controller) desiredInput() (RenderInput, string, error) {
 	node, err := c.nodeLister.Get(c.config.NodeName)
 	if err != nil {
-		return RenderInput{}, fmt.Errorf("failed to get node %s: %w", c.config.NodeName, err)
+		return RenderInput{}, "", fmt.Errorf("failed to get node %s: %w", c.config.NodeName, err)
 	}
 
 	conf, err := c.selectBgpConf(node)
 	if err != nil {
-		return RenderInput{}, err
+		return RenderInput{}, "", err
 	}
 	if conf == nil {
-		return RenderInput{NodeName: c.config.NodeName}, nil
+		return RenderInput{NodeName: c.config.NodeName}, "", nil
 	}
 
-	routerID := conf.Spec.RouterID
-	if routerID == "" {
-		routerID, _ = util.GetNodeInternalIP(*node)
-	}
-	if routerID == "" {
-		return RenderInput{}, fmt.Errorf("node %s has no IPv4 internal address, set spec.routerId on bgp-conf %s", c.config.NodeName, conf.Name)
+	routerID, notice, err := nodeRouterID(node, conf)
+	if err != nil {
+		return RenderInput{}, "", err
 	}
 
 	vpcs, err := c.collectVpcAdvertisements()
 	if err != nil {
-		return RenderInput{}, err
+		return RenderInput{}, "", err
 	}
 
 	hostRoutes, err := c.collectHostRouteEntries()
 	if err != nil {
-		return RenderInput{}, err
+		return RenderInput{}, "", err
 	}
 	input := BuildRenderInput(conf, c.config.NodeName, routerID, vpcs)
 	input.AdvertiseFilter = mergeAdvertiseEntries(input.AdvertiseFilter, hostRoutes)
 	if err = ValidateRenderInput(input); err != nil {
-		return RenderInput{}, fmt.Errorf("invalid configuration from bgp-conf %s: %w", conf.Name, err)
+		return RenderInput{}, "", fmt.Errorf("invalid configuration from bgp-conf %s: %w", conf.Name, err)
 	}
-	return input, nil
+	return input, notice, nil
+}
+
+// nodeRouterID returns the BGP router id of the node and a notice for the
+// node status. Every BGP speaker needs its own router id, and one bgp-conf
+// selects every gateway node, so a value on the bgp-conf must not be used by
+// more than one node: peers reject or flap sessions of speakers that share an
+// id. In order:
+//
+//   - the BgpRouterIDAnnotation of the node;
+//   - spec.routerId, only on the node that owns that address;
+//   - the IPv4 InternalIP of the node.
+//
+// A spec.routerId that is not an address of the node is ignored with a
+// notice. The id is checked to be IPv4 by ValidateRenderInput.
+func nodeRouterID(node *corev1.Node, conf *fabricv1.BgpConf) (string, string, error) {
+	if id := strings.TrimSpace(node.Annotations[util.BgpRouterIDAnnotation]); id != "" {
+		return id, "", nil
+	}
+	internal, _ := util.GetNodeInternalIP(*node)
+	if spec := conf.Spec.RouterID; spec != "" {
+		if nodeOwnsAddress(node, spec) {
+			return spec, "", nil
+		}
+		if internal == "" {
+			return "", "", fmt.Errorf("spec.routerId %s of bgp-conf %s is not an address of node %s and the node has no IPv4 internal address: set the %s annotation on the node",
+				spec, conf.Name, node.Name, util.BgpRouterIDAnnotation)
+		}
+		return internal, fmt.Sprintf("spec.routerId %s is not an address of this node and would be shared by every node of the bgp-conf, using %s: set the %s annotation to choose the id of a node",
+			spec, internal, util.BgpRouterIDAnnotation), nil
+	}
+	if internal == "" {
+		return "", "", fmt.Errorf("node %s has no IPv4 internal address, set the %s annotation on the node", node.Name, util.BgpRouterIDAnnotation)
+	}
+	return internal, "", nil
+}
+
+func nodeOwnsAddress(node *corev1.Node, address string) bool {
+	want, err := netip.ParseAddr(address)
+	if err != nil {
+		return false
+	}
+	for _, addr := range node.Status.Addresses {
+		if got, err := netip.ParseAddr(addr.Address); err == nil && got == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) refreshMetrics(input RenderInput) {

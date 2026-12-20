@@ -3,6 +3,8 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,8 +24,6 @@ type (
 
 const (
 	providerVlanPortUnrelated providerVlanPortKind = iota
-	providerVlanPortCurrent
-	providerVlanPortLegacy
 	providerVlanPortStale
 	providerVlanPortForeign
 )
@@ -44,19 +44,14 @@ func providerBridgePortCleanupAction(portName, bridge string, owned bool) provid
 	return providerBridgePortRemoveNic
 }
 
-func classifyProviderVlanPort(portName, bridge string, vlanID int) providerVlanPortKind {
-	currentName := util.VlanInternalPortName(bridge, vlanID)
-	if portName == currentName {
-		return providerVlanPortCurrent
-	}
-	legacyName := fmt.Sprintf("%s-vlan%d", bridge, vlanID)
-	if legacyName != currentName && portName == legacyName {
-		return providerVlanPortLegacy
-	}
-	return providerVlanPortUnrelated
-}
-
-func classifyProviderVlanPortForBridge(portName, bridge string, vlanInterfaceMap map[string]int, owned bool) (providerVlanPortKind, int, string) {
+// classifyProviderVlanPortForBridge sorts the VLAN internal ports of a
+// provider bridge. Earlier Fabric versions moved the addresses of a host VLAN
+// interface (spec.vlanInterfaces) to such a port, which never received a
+// frame while the kernel VLAN device existed: the kernel takes the VLAN
+// before OVS. Every port of ours is now stale, also for an interface that is
+// still listed; it returns the listed host VLAN interface of the port, if
+// any, which gets the addresses back.
+func classifyProviderVlanPortForBridge(portName, bridge string, hostVlanInterfaces map[string]int, owned bool) (providerVlanPortKind, int, string) {
 	matched, vlanID := util.IsVlanInternalPortForBridge(portName, bridge)
 	if !matched {
 		return providerVlanPortUnrelated, 0, ""
@@ -64,10 +59,9 @@ func classifyProviderVlanPortForBridge(portName, bridge string, vlanInterfaceMap
 	if !owned {
 		return providerVlanPortForeign, vlanID, ""
 	}
-
-	for vlanInterface, desiredVlanID := range vlanInterfaceMap {
-		if desiredVlanID == vlanID {
-			return classifyProviderVlanPort(portName, bridge, vlanID), vlanID, vlanInterface
+	for vlanInterface, hostVlanID := range hostVlanInterfaces {
+		if hostVlanID == vlanID {
+			return providerVlanPortStale, vlanID, vlanInterface
 		}
 	}
 	return providerVlanPortStale, vlanID, ""
@@ -287,7 +281,7 @@ func removeOvnMapping(name, key string) error {
 	return setOvnMappings(name, mappings)
 }
 
-func (c *Controller) configExternalBridge(provider, bridge, nic string, exchangeLinkName bool, vlanInterfaceMap map[string]int) error {
+func (c *Controller) configExternalBridge(provider, bridge, nic string, exchangeLinkName bool, hostVlanInterfaces map[string]int) error {
 	nicExists, err := linkExists(nic)
 	if err != nil {
 		return fmt.Errorf("failed to check if nic %s exists: %w", nic, err)
@@ -296,7 +290,7 @@ func (c *Controller) configExternalBridge(provider, bridge, nic string, exchange
 		return fmt.Errorf("nic %s does not exist", nic)
 	}
 
-	klog.Infof("Configuring external bridge %s for provider %s, nic %s, and vlan interfaces %v", bridge, provider, nic, vlanInterfaceMap)
+	klog.Infof("Configuring external bridge %s for provider %s, nic %s, and host VLAN interfaces %v", bridge, provider, nic, hostVlanInterfaces)
 
 	brExists, err := ovs.BridgeExists(bridge)
 	if err != nil {
@@ -333,10 +327,7 @@ func (c *Controller) configExternalBridge(provider, bridge, nic string, exchange
 		if exchangeLinkName {
 			providerNic = bridge
 		}
-		vlanInterfaces := make([]string, 0, len(vlanInterfaceMap))
-		for vlanInterface := range vlanInterfaceMap {
-			vlanInterfaces = append(vlanInterfaces, vlanInterface)
-		}
+		vlanInterfaces := slices.Sorted(maps.Keys(hostVlanInterfaces))
 
 		for port := range strings.SplitSeq(output, "\n") {
 			if port == nic {
@@ -347,13 +338,8 @@ func (c *Controller) configExternalBridge(provider, bridge, nic string, exchange
 			if err != nil {
 				return fmt.Errorf("failed to check vendor of port %s: %w", port, err)
 			}
-			vlanPortKind, vlanID, vlanInterface := classifyProviderVlanPortForBridge(port, bridge, vlanInterfaceMap, owned)
-			if vlanPortKind == providerVlanPortCurrent {
-				klog.Infof("Preserving VLAN internal port %s for VLAN interface %s on bridge %s", port, vlanInterface, bridge)
-				continue
-			}
-			if vlanPortKind == providerVlanPortLegacy || vlanPortKind == providerVlanPortStale {
-				klog.Infof("Removing obsolete VLAN internal port %s from bridge %s", port, bridge)
+			if vlanPortKind, vlanID, vlanInterface := classifyProviderVlanPortForBridge(port, bridge, hostVlanInterfaces, owned); vlanPortKind == providerVlanPortStale {
+				klog.Infof("Removing VLAN internal port %s from bridge %s: the kernel VLAN interface %s keeps the host VLAN", port, bridge, vlanInterface)
 				ctx := providerVlanRestoreContext{provider: provider, bridge: bridge, nic: providerNic, vlanInterfaces: vlanInterfaces}
 				if err = c.removeProviderVlanInterface(port, ctx, vlanID); err != nil {
 					return fmt.Errorf("failed to remove obsolete VLAN internal port %s from OVS bridge %s: %w", port, bridge, err)
