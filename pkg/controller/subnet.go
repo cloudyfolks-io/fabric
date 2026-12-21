@@ -1052,6 +1052,7 @@ func (c *Controller) reconcileVips(subnet *fabricv1.Subnet) error {
 	}
 
 	existVips := make(map[string]string)
+	vipCRPorts := make(map[string]bool)
 	for _, lsp := range lsps {
 		vip, ok := lsp.Options["virtual-ip"]
 		if !ok {
@@ -1062,12 +1063,19 @@ func (c *Controller) reconcileVips(subnet *fabricv1.Subnet) error {
 			continue
 		}
 
+		// only the ports CreateVirtualLogicalSwitchPorts made for subnet.spec.vips are ours to delete,
+		// the others belong to Vip objects
+		if lsp.Name != fmt.Sprintf("%s-vip-%s", subnet.Name, vip) {
+			vipCRPorts[vip] = true
+			continue
+		}
+
 		existVips[vip] = lsp.Name
 	}
 
 	var newVips []string
 	for _, vip := range subnet.Spec.Vips {
-		if _, ok := existVips[vip]; !ok {
+		if _, ok := existVips[vip]; !ok && !vipCRPorts[vip] {
 			newVips = append(newVips, vip)
 		} else {
 			delete(existVips, vip)
