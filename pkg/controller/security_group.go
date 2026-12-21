@@ -88,6 +88,12 @@ func (c *Controller) syncSecurityGroup() error {
 		return err
 	}
 	for _, sg := range sgs {
+		// An object stored before a validation existed must not stop the
+		// controller from starting.
+		if err := c.validateSgRule(sg); err != nil {
+			klog.Errorf("skip syncing invalid security group %s: %v", sg.Name, err)
+			continue
+		}
 		lost, err := c.OVNNbClient.SGLostACL(sg)
 		if err != nil {
 			err = fmt.Errorf("failed to check if security group %s lost acl: %w", sg.Name, err)
@@ -112,17 +118,6 @@ func (c *Controller) updateDenyAllSgPorts() error {
 
 	addPorts := make([]string, 0, len(lsps))
 	for _, lsp := range lsps {
-		sgs := strings.Split(lsp.ExternalIDs[sgsKey], "/")
-		allNotExist, err := c.securityGroupAllNotExist(sgs)
-		if err != nil {
-			klog.Error(err)
-			return err
-		}
-
-		if allNotExist {
-			continue
-		}
-
 		addPorts = append(addPorts, lsp.Name)
 	}
 	pgName := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
@@ -237,7 +232,7 @@ func (c *Controller) programSgDirection(sg *fabricv1.SecurityGroup, direction st
 }
 
 func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
-	allRules := append(sg.Spec.IngressRules, sg.Spec.EgressRules...)
+	allRules := slices.Concat(sg.Spec.IngressRules, sg.Spec.EgressRules)
 	if err := util.ValidateSecurityGroupTier(sg.Spec.Tier); err != nil {
 		return err
 	}
@@ -257,14 +252,8 @@ func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
 
 		switch rule.RemoteType {
 		case fabricv1.SgRemoteTypeAddress:
-			if strings.Contains(rule.RemoteAddress, "/") {
-				if err := util.CheckCidrs(rule.RemoteAddress); err != nil {
-					return fmt.Errorf("invalid CIDR '%s'", rule.RemoteAddress)
-				}
-			} else {
-				if !util.IsValidIP(rule.RemoteAddress) {
-					return fmt.Errorf("invalid ip address '%s'", rule.RemoteAddress)
-				}
+			if err := validateSgAddress(rule.IPVersion, rule.RemoteAddress); err != nil {
+				return fmt.Errorf("remote address: %w", err)
 			}
 		case fabricv1.SgRemoteTypeSg:
 			_, err := c.sgsLister.Get(rule.RemoteSecurityGroup)
@@ -276,15 +265,13 @@ func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
 		}
 
 		if rule.LocalAddress != "" {
-			if strings.Contains(rule.LocalAddress, "/") {
-				if err := util.CheckCidrs(rule.LocalAddress); err != nil {
-					return fmt.Errorf("invalid CIDR '%s'", rule.LocalAddress)
-				}
-			} else {
-				if !util.IsValidIP(rule.LocalAddress) {
-					return fmt.Errorf("invalid ip address '%s'", rule.LocalAddress)
-				}
+			if err := validateSgAddress(rule.IPVersion, rule.LocalAddress); err != nil {
+				return fmt.Errorf("local address: %w", err)
 			}
+		}
+
+		if err := fabricv1.ValidateSgProtocol(rule.Protocol); err != nil {
+			return err
 		}
 
 		if rule.Protocol == fabricv1.SgProtocolTCP || rule.Protocol == fabricv1.SgProtocolUDP {
@@ -303,6 +290,19 @@ func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// validateSgAddress accepts one IP or CIDR of the rule's IP version. OVN ignores
+// an ACL whose match it cannot parse, so anything else turns a drop rule off.
+func validateSgAddress(ipVersion, address string) error {
+	ip := util.IPToString(address)
+	if ip == "" {
+		return fmt.Errorf("invalid IP or CIDR '%s'", address)
+	}
+	if (ipVersion == "ipv6") != strings.Contains(ip, ":") {
+		return fmt.Errorf("'%s' is not an %s address", address, ipVersion)
 	}
 	return nil
 }
@@ -339,6 +339,9 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 	defer func() { _ = c.sgKeyMutex.UnlockKey(key) }()
 	klog.Infof("sync lsp for security group %s", key)
 
+	// The deny-all membership does not depend on the group being ready.
+	c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
+
 	sgPorts, err := c.OVNNbClient.ListLogicalSwitchPorts(false, map[string]string{"associated_sg_" + key: "true"}, nil)
 	if err != nil {
 		klog.Errorf("failed to find logical port, %v", err)
@@ -372,8 +375,6 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			klog.Warningf("no security group %s", key)
-
-			c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
 			return nil
 		}
 		klog.Errorf("failed to get security group %s: %v", key, err)
@@ -397,7 +398,6 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 		return err
 	}
 
-	c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
 	return nil
 }
 
@@ -448,27 +448,8 @@ func (c *Controller) reconcilePortSg(portName, securityGroups string) error {
 		return err
 	}
 
+	// The group events queued above may have been handled before
+	// security_groups was written.
+	c.addOrUpdateSgQueue.Add(util.DenyAllSecurityGroup)
 	return nil
-}
-
-func (c *Controller) securityGroupAllNotExist(sgs []string) (bool, error) {
-	if len(sgs) == 0 {
-		return true, nil
-	}
-
-	notExistsCount := 0
-
-	for _, sg := range sgs {
-		ok, err := c.OVNNbClient.PortGroupExists(ovs.GetSgPortGroupName(sg))
-		if err != nil {
-			klog.Error(err)
-			return true, err
-		}
-
-		if !ok {
-			notExistsCount++
-		}
-	}
-
-	return notExistsCount == len(sgs), nil
 }
