@@ -520,6 +520,11 @@ func (c *Controller) handleAddOrUpdatePod(key string) (err error) {
 		return nil
 	}
 	needAllocatePodNets := needAllocateSubnets(pod, podNets)
+	if len(needAllocatePodNets) != 0 && c.isSettledMigrationPod(pod) {
+		needAllocatePodNets = slices.DeleteFunc(needAllocatePodNets, func(n *fabricNet) bool {
+			return pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, n.ProviderName)] == "true"
+		})
+	}
 	if len(needAllocatePodNets) != 0 {
 		if pod, err = c.reconcileAllocateSubnets(pod, needAllocatePodNets); err != nil {
 			klog.Error(err)
@@ -1715,6 +1720,26 @@ func getNextHopByTunnelIP(gw []net.IP) string {
 		nextHop = gw[0].String() + "," + gw[1].String()
 	}
 	return nextHop
+}
+
+// isSettledMigrationPod reports whether a pod that was the target of a migration is no longer one:
+// the VMI runs on its node, or it is the source of the migration the VMI records. It keeps the
+// migration annotation for life, and allocating it again would rewrite its ports.
+func (c *Controller) isSettledMigrationPod(pod *v1.Pod) bool {
+	isVM, vmName := isVMPod(pod)
+	if !isVM || pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] == "" || c.config.KubevirtClient == nil {
+		return false
+	}
+	vmi, err := c.config.KubevirtClient.VirtualMachineInstance(pod.Namespace).Get(context.Background(), vmName, metav1.GetOptions{})
+	if err != nil {
+		klog.V(3).Infof("failed to get VMI %s/%s of migration pod %s: %v", pod.Namespace, vmName, pod.Name, err)
+		return false
+	}
+	if pod.Spec.NodeName != "" && vmi.Status.NodeName == pod.Spec.NodeName {
+		return true
+	}
+	state := vmi.Status.MigrationState
+	return state != nil && state.SourcePod == pod.Name && state.TargetPod != pod.Name
 }
 
 func needAllocateSubnets(pod *v1.Pod, nets []*fabricNet) []*fabricNet {

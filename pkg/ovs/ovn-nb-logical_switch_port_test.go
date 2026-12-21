@@ -2528,6 +2528,17 @@ func (suite *OvnClientTestSuite) testResetLogicalSwitchPortMigrateOptions() {
 		require.Equal(t, expectedOptions, updatedLsp.Options)
 	})
 
+	t.Run("keep the options of another migration", func(t *testing.T) {
+		lsp.Options = map[string]string{"requested-chassis": "src-node,other-node", "activation-strategy": "rarp"}
+		require.NoError(t, nbClient.UpdateLogicalSwitchPort(lsp, &lsp.Options))
+
+		require.NoError(t, nbClient.ResetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, targetNodeName, false))
+
+		updatedLsp, err := nbClient.GetLogicalSwitchPort(lspName, false)
+		require.NoError(t, err)
+		require.Equal(t, lsp.Options, updatedLsp.Options)
+	})
+
 	t.Run("should print err log when logical switch port does not exist", func(t *testing.T) {
 		nonExistentLspName := "nonexistent-lsp"
 		err = nbClient.ResetLogicalSwitchPortMigrateOptions(nonExistentLspName, srcNodeName, targetNodeName, false)

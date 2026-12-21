@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -134,8 +135,35 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 			klog.Infof("current vmiMigration %s status %s, vmi MigrationState is nil", key, vmiMigration.Status.Phase)
 		}
 
-		if vmiMigration.Status.Phase == kubevirtv1.MigrationSucceeded || vmiMigration.Status.Phase == kubevirtv1.MigrationFailed {
-			klog.V(3).Infof("VirtualMachineInstanceMigration %s migration state is Succeeded/Failed but VMI migration state is stale or nil, skipping", key)
+		if vmiMigration.Status.Phase == kubevirtv1.MigrationSucceeded {
+			klog.V(3).Infof("VirtualMachineInstanceMigration %s migration state is Succeeded but VMI migration state is stale or nil, skipping", key)
+			return nil
+		}
+		// A migration that failed before the VMI recorded it may still have set the options
+		// while it was Pending or Scheduling.
+		if vmiMigration.Status.Phase == kubevirtv1.MigrationFailed {
+			pod, err := c.getMigrationTargetPod(vmiMigration)
+			if err != nil {
+				return err
+			}
+			if pod != nil {
+				targetNodeName = pod.Spec.NodeName
+			}
+		}
+	}
+	if vmiMigration.Status.Phase == kubevirtv1.MigrationFailed && srcNodeName == "" {
+		if srcNodeName = vmi.Status.NodeName; srcNodeName == "" {
+			return nil
+		}
+	}
+	if vmiMigration.Status.Phase == kubevirtv1.MigrationSucceeded || vmiMigration.Status.Phase == kubevirtv1.MigrationFailed {
+		// a finished migration replayed after a restart must not reset the options of a running one
+		running, err := c.hasOtherRunningMigration(vmiMigration)
+		if err != nil {
+			return err
+		}
+		if running {
+			klog.Infof("skip resetting migrate options for VMI migration %s, another migration of the VMI is running", key)
 			return nil
 		}
 	}
@@ -160,25 +188,12 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 	// without the target in requested-chassis its chassis claims the port
 	// and takes it from the source while the VM still runs there.
 	case kubevirtv1.MigrationPending, kubevirtv1.MigrationScheduling:
-		selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
-			MatchLabels: map[string]string{
-				kubevirtv1.MigrationJobLabel: string(vmiMigration.UID),
-			},
-		})
+		targetPod, err := c.getMigrationTargetPod(vmiMigration)
 		if err != nil {
-			err = fmt.Errorf("failed to create label selector for migration job UID %s: %w", vmiMigration.UID, err)
-			klog.Error(err)
 			return err
 		}
 
-		pods, err := c.podsLister.Pods(vmiMigration.Namespace).List(selector)
-		if err != nil {
-			err = fmt.Errorf("failed to list pods with migration job UID %s: %w", vmiMigration.UID, err)
-			klog.Error(err)
-			return err
-		}
-
-		if targetPod := migrationTargetPod(pods); targetPod != nil {
+		if targetPod != nil {
 			sourceNode := srcNodeName
 			if sourceNode == "" {
 				sourceNode = vmi.Status.NodeName
@@ -237,6 +252,37 @@ func (c *Controller) handleAddOrUpdateVMIMigration(key string) error {
 		}
 	}
 	return nil
+}
+
+func (c *Controller) getMigrationTargetPod(vmiMigration *kubevirtv1.VirtualMachineInstanceMigration) (*corev1.Pod, error) {
+	selector := labels.SelectorFromSet(labels.Set{kubevirtv1.MigrationJobLabel: string(vmiMigration.UID)})
+	pods, err := c.podsLister.Pods(vmiMigration.Namespace).List(selector)
+	if err != nil {
+		err = fmt.Errorf("failed to list pods with migration job UID %s: %w", vmiMigration.UID, err)
+		klog.Error(err)
+		return nil, err
+	}
+	return migrationTargetPod(pods), nil
+}
+
+// hasOtherRunningMigration reports whether another unfinished migration of the VMI has its target pod.
+func (c *Controller) hasOtherRunningMigration(vmiMigration *kubevirtv1.VirtualMachineInstanceMigration) (bool, error) {
+	migrations, err := c.config.KubevirtClient.VirtualMachineInstanceMigration(vmiMigration.Namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		err = fmt.Errorf("failed to list VMI migrations in namespace %s: %w", vmiMigration.Namespace, err)
+		klog.Error(err)
+		return false, err
+	}
+	for _, other := range migrations.Items {
+		if other.UID == vmiMigration.UID || other.Spec.VMIName != vmiMigration.Spec.VMIName || other.IsFinal() {
+			continue
+		}
+		pod, err := c.getMigrationTargetPod(&other)
+		if err != nil || pod != nil {
+			return pod != nil, err
+		}
+	}
+	return false, nil
 }
 
 // migrationTargetPod returns the virt-launcher pod among the pods that carry
