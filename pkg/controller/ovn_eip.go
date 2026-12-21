@@ -93,7 +93,10 @@ func (c *Controller) handleAddOvnEip(key string) error {
 		return err
 	}
 	if cachedEip.Status.MacAddress != "" {
-		return nil
+		if controllerutil.ContainsFinalizer(cachedEip, util.FabricControllerFinalizer) {
+			return nil
+		}
+		return c.handleAddOrUpdateOvnEipFinalizer(cachedEip)
 	}
 	klog.Infof("handle add ovn eip %s", cachedEip.Name)
 
@@ -166,7 +169,7 @@ func (c *Controller) handleUpdateOvnEip(key string) error {
 	if !cachedEip.DeletionTimestamp.IsZero() {
 		klog.Infof("handle deleting ovn eip %s", key)
 
-		nat, err := c.getOvnEipNat(cachedEip.Spec.V4Ip, cachedEip.Spec.V6Ip)
+		nat, err := c.getOvnEipNat(cachedEip.Name, cachedEip.Spec.V4Ip, cachedEip.Spec.V6Ip)
 		if err != nil {
 			klog.Errorf("failed to get ovn eip %s nat rules, %v", key, err)
 			return err
@@ -262,6 +265,18 @@ func (c *Controller) handleResetOvnEip(key string) error {
 func (c *Controller) handleDelOvnEip(eip *fabricv1.OvnEip) error {
 	klog.Infof("handle del ovn eip %s (without finalizer)", eip.Name)
 
+	// the object is gone, so only rules that recorded its address count
+	nat, err := c.getOvnEipNat("", eip.Spec.V4Ip, eip.Spec.V6Ip)
+	if err != nil {
+		klog.Errorf("failed to get ovn eip %s nat rules, %v", eip.Name, err)
+		return err
+	}
+	if nat != "" {
+		err := fmt.Errorf("ovn eip %s is still being used by NAT rules: %s, waiting for them to be deleted", eip.Name, nat)
+		klog.Error(err)
+		return err
+	}
+
 	if eip.Spec.Type == util.OvnEipTypeLSP {
 		if err := c.OVNNbClient.DeleteLogicalSwitchPort(eip.Name); err != nil {
 			klog.Errorf("failed to delete lsp %s, %v", eip.Name, err)
@@ -354,6 +369,10 @@ func (c *Controller) createOrUpdateOvnEipCR(key, subnet, v4ip, v6ip, mac, usageT
 			ovnEip.Spec.Type = usageType
 			needUpdate = true
 		}
+		// the finalizer must be there before the status makes the eip usable by NAT rules
+		if ovnEip.DeletionTimestamp.IsZero() && controllerutil.AddFinalizer(ovnEip, util.FabricControllerFinalizer) {
+			needUpdate = true
+		}
 		if needUpdate {
 			if _, err := c.config.FabricClient.FabricV1().OvnEips().Update(context.Background(), ovnEip, metav1.UpdateOptions{}); err != nil {
 				errMsg := fmt.Errorf("failed to update ovn eip '%s', %w", key, err)
@@ -426,7 +445,7 @@ func (c *Controller) patchOvnEipStatus(key string, markEIPAsReady bool) error {
 		ovnEip.Status.Type = ovnEip.Spec.Type
 		changed = true
 	}
-	nat, err := c.getOvnEipNat(ovnEip.Spec.V4Ip, ovnEip.Spec.V6Ip)
+	nat, err := c.getOvnEipNat(ovnEip.Name, ovnEip.Spec.V4Ip, ovnEip.Spec.V6Ip)
 	if err != nil {
 		err = fmt.Errorf("failed to get ovn eip nat: %w", err)
 		klog.Error(err)
@@ -590,7 +609,7 @@ func (c *Controller) handleDelOvnEipFinalizer(cachedEip *fabricv1.OvnEip) error 
 		return nil
 	}
 	var err error
-	nat, err := c.getOvnEipNat(cachedEip.Spec.V4Ip, cachedEip.Spec.V6Ip)
+	nat, err := c.getOvnEipNat(cachedEip.Name, cachedEip.Spec.V4Ip, cachedEip.Spec.V6Ip)
 	if err != nil {
 		err = fmt.Errorf("failed to get ovn eip nat: %w", err)
 		klog.Error(err)
@@ -623,7 +642,7 @@ func (c *Controller) handleDelOvnEipFinalizer(cachedEip *fabricv1.OvnEip) error 
 	return nil
 }
 
-func (c *Controller) getOvnEipNat(eipV4IP, eipV6IP string) (string, error) {
+func (c *Controller) getOvnEipNat(eipName, eipV4IP, eipV6IP string) (string, error) {
 	usingDnat, usingFip, usingSnat := false, false, false
 	check := func(selector labels.Selector) error {
 		dnats, err := c.ovnDnatRulesLister.List(selector)
@@ -662,6 +681,28 @@ func (c *Controller) getOvnEipNat(eipV4IP, eipV6IP string) (string, error) {
 		if err := check(labels.SelectorFromSet(labels.Set{util.EipV6IpLabel: util.IPv6ToLabelValue(eipV6IP)})); err != nil {
 			return "", err
 		}
+	}
+
+	// a rule gets its labels only once it is reconciled, its spec names the eip from the start
+	if eipName != "" {
+		dnats, err := c.ovnDnatRulesLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to get ovn dnats, %v", err)
+			return "", err
+		}
+		fips, err := c.ovnFipsLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to get ovn fips, %v", err)
+			return "", err
+		}
+		snats, err := c.ovnSnatRulesLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to get ovn snats, %v", err)
+			return "", err
+		}
+		usingDnat = usingDnat || slices.ContainsFunc(dnats, func(r *fabricv1.OvnDnatRule) bool { return r.Spec.OvnEip == eipName })
+		usingFip = usingFip || slices.ContainsFunc(fips, func(r *fabricv1.OvnFip) bool { return r.Spec.OvnEip == eipName })
+		usingSnat = usingSnat || slices.ContainsFunc(snats, func(r *fabricv1.OvnSnatRule) bool { return r.Spec.OvnEip == eipName })
 	}
 
 	nats := make([]string, 0, 3)
