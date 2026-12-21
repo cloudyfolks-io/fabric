@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -169,6 +170,38 @@ func TestDenyAllIsRefreshedAfterThePortNamesItsGroups(t *testing.T) {
 	requireDenyAllQueued(t, c)
 }
 
+func TestSecurityGroupIsRetriedWhenItsRemoteGroupAppears(t *testing.T) {
+	refers := func(name, remote string, observed int64) *fabricv1.SecurityGroup {
+		sg := &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1}}
+		sg.Spec.IngressRules = []fabricv1.SecurityGroupRule{{RemoteType: fabricv1.SgRemoteTypeSg, RemoteSecurityGroup: remote}}
+		if observed != 0 {
+			sg.Status = fabricv1.SecurityGroupStatus{ObservedGeneration: observed, PortGroup: name}
+		}
+		return sg
+	}
+	remote := &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: "remote", Generation: 1}}
+	c := newSecurityGroupController(t, remote, refers("waiting", "remote", 0), refers("applied", "remote", 1), refers("unrelated", "other", 0)).fakeController
+
+	c.enqueueAddSg(remote)
+
+	var queued []string
+	for c.addOrUpdateSgQueue.Len() != 0 {
+		key, _ := c.addOrUpdateSgQueue.Get()
+		c.addOrUpdateSgQueue.Done(key)
+		queued = append(queued, key)
+	}
+	require.ElementsMatch(t, []string{"remote", "waiting"}, queued)
+}
+
+func TestPodSecurityGroupsIgnoresWhiteSpace(t *testing.T) {
+	for annotation, want := range map[string]string{
+		"": "", "sg-a": "sg-a", " sg-a ": "sg-a", "sg-a\n": "sg-a", "sg-a, sg-b": "sg-a,sg-b", "sg-a,,\tsg-b,": "sg-a,sg-b",
+	} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"net1.cloudyfolks.io/security_groups": annotation}}}
+		require.Equal(t, want, podSecurityGroups(pod, "net1"), "%q", annotation)
+	}
+}
+
 func TestInvalidStoredSecurityGroupDoesNotStopTheStartupSync(t *testing.T) {
 	invalid := &fabricv1.SecurityGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "invalid"},
@@ -198,6 +231,7 @@ func TestSecurityGroupRulesThatOVNWouldMisreadAreRejected(t *testing.T) {
 		"remote address list":     {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "10.0.0.1/32,10.0.0.2/32" }, want: "remote address: invalid IP or CIDR"},
 		"local address list":      {change: func(r *fabricv1.SecurityGroupRule) { r.LocalAddress = "10.0.0.1/32,10.0.0.2/32" }, want: "local address: invalid IP or CIDR"},
 		"IPv6 address, IPv4 rule": {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "fd00::1" }, want: "is not an ipv4 address"},
+		"IPv4-mapped, IPv4 rule":  {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "::ffff:10.0.0.1" }, want: "is not an ipv4 address"},
 		"IPv4 address, IPv6 rule": {change: func(r *fabricv1.SecurityGroupRule) { r.IPVersion = "ipv6" }, want: "is not an ipv6 address"},
 	} {
 		t.Run(name, func(t *testing.T) {

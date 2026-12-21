@@ -9,8 +9,10 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/cnf/structhash"
+	v1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -28,6 +30,27 @@ func (c *Controller) enqueueAddSg(obj any) {
 	key := cache.MetaObjectToName(obj.(*fabricv1.SecurityGroup)).String()
 	klog.V(3).Infof("enqueue add securityGroup %s", key)
 	c.addOrUpdateSgQueue.Add(key)
+	c.enqueueSgsWaitingFor(key)
+}
+
+// enqueueSgsWaitingFor retries the groups that failed because their rules name
+// a group that did not exist. Their ports are denied until they are applied.
+func (c *Controller) enqueueSgsWaitingFor(name string) {
+	sgs, err := c.sgsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list security groups: %v", err)
+		return
+	}
+	for _, sg := range sgs {
+		if sg.Status.ObservedGeneration == sg.Generation && sg.Status.PortGroup != "" {
+			continue
+		}
+		if slices.ContainsFunc(slices.Concat(sg.Spec.IngressRules, sg.Spec.EgressRules), func(rule fabricv1.SecurityGroupRule) bool {
+			return rule.RemoteType == fabricv1.SgRemoteTypeSg && rule.RemoteSecurityGroup == name
+		}) {
+			c.addOrUpdateSgQueue.Add(sg.Name)
+		}
+	}
 }
 
 func (c *Controller) enqueueUpdateSg(oldObj, newObj any) {
@@ -297,11 +320,10 @@ func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
 // validateSgAddress accepts one IP or CIDR of the rule's IP version. OVN ignores
 // an ACL whose match it cannot parse, so anything else turns a drop rule off.
 func validateSgAddress(ipVersion, address string) error {
-	ip := util.IPToString(address)
-	if ip == "" {
+	if util.IPToString(address) == "" {
 		return fmt.Errorf("invalid IP or CIDR '%s'", address)
 	}
-	if (ipVersion == "ipv6") != strings.Contains(ip, ":") {
+	if (ipVersion == "ipv6") != strings.Contains(address, ":") {
 		return fmt.Errorf("'%s' is not an %s address", address, ipVersion)
 	}
 	return nil
@@ -399,6 +421,15 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 	}
 
 	return nil
+}
+
+// podSecurityGroups returns the names in the pod's security group annotation,
+// separated by commas and without white space or empty names.
+func podSecurityGroups(pod *v1.Pod, provider string) string {
+	annotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, provider)]
+	return strings.Join(strings.FieldsFunc(annotation, func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	}), ",")
 }
 
 func (c *Controller) getPortSg(port *ovnnb.LogicalSwitchPort) ([]string, error) {
