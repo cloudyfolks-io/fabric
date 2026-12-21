@@ -10,7 +10,11 @@ export STATE="$tmp/state"
 mkdir "$tmp/bin"
 cat >"$tmp/bin/ovs-vsctl" <<'STUB'
 #!/bin/sh
-cat "$STATE/bridges"
+case "$*" in
+"--if-exists get open . external-ids:ovn-bridge-mappings") cat "$STATE/mappings" ;;
+"br-exists "*) [ -f "$STATE/$2.flows" ] || exit 2 ;;
+*) echo "unexpected ovs-vsctl $*" >&2; exit 1 ;;
+esac
 STUB
 cat >"$tmp/bin/ovs-ofctl" <<'STUB'
 #!/bin/sh
@@ -43,7 +47,7 @@ setup() {
   rm -rf "$STATE"
   mkdir "$STATE"
   : >"$STATE/added"
-  : >"$STATE/bridges"
+  : >"$STATE/mappings"
 }
 
 check() {
@@ -76,7 +80,7 @@ for script in start-ovs.sh start-ovs-dpdk-v2.sh; do
 
   name="empty bridge"
   setup
-  printf 'br-provider\n\neth0.10\n' >"$STATE/bridges"
+  echo '"provider:br-provider,vlan10:eth0.10,again:br-provider"' >"$STATE/mappings"
   : >"$STATE/br-provider.flows"
   : >"$STATE/eth0.10.flows"
   run
@@ -84,21 +88,21 @@ for script in start-ovs.sh start-ovs-dpdk-v2.sh; do
 
   name="flow already present"
   setup
-  echo br-provider >"$STATE/bridges"
+  echo '"provider:br-provider"' >"$STATE/mappings"
   echo " cookie=0x0, table=0, priority=0 actions=NORMAL" >"$STATE/br-provider.flows"
   run
   check ""
 
   name="only agent flows present"
   setup
-  echo br-provider >"$STATE/bridges"
+  echo '"provider:br-provider"' >"$STATE/mappings"
   echo " cookie=0x1000, table=0, priority=10000,tcp actions=output:1" >"$STATE/br-provider.flows"
   run
   check "br-provider priority=0,actions=NORMAL"
 
   name="flow removed after being added"
   setup
-  echo br-provider >"$STATE/bridges"
+  echo '"provider:br-provider"' >"$STATE/mappings"
   : >"$STATE/br-provider.flows"
   : >"$STATE/br-provider.wipe"
   run
@@ -108,6 +112,13 @@ for script in start-ovs.sh start-ovs-dpdk-v2.sh; do
   setup
   run
   check ""
+
+  name="mapped bridge does not exist"
+  setup
+  echo '"gone:br-gone,provider:br-provider"' >"$STATE/mappings"
+  : >"$STATE/br-provider.flows"
+  run
+  check "br-provider priority=0,actions=NORMAL"
 
   name="extra bridge"
   setup

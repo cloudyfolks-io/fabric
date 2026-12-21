@@ -70,7 +70,9 @@ done < "$CONFIG_FILE"
 
 function restore_provider_bridge_flows() {
   local br flows i
-  for br in $(ovs-vsctl --data=bare --no-heading --columns=name find bridge external-ids:vendor=fabric) "$@"; do
+  # the mappings name every provider bridge, whatever vendor tag it carries
+  for br in $(ovs-vsctl --if-exists get open . external-ids:ovn-bridge-mappings | tr -d '"' | tr ',' '\n' | cut -s -d: -f2 | sort -u) "$@"; do
+    ovs-vsctl br-exists "$br" || continue
     for i in 1 2 3 4 5 6 7 8 9 10; do
       if flows=$(ovs-ofctl dump-flows "$br" table=0); then
         # leave the loop only once the flow is seen, the agent flow sync may replace the table meanwhile

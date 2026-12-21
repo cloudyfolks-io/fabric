@@ -79,10 +79,24 @@ func (c *Controller) storeFlowCache() map[string][]string {
 	}
 	c.flowCacheMutex.RUnlock()
 
+	type lookup struct {
+		id  int
+		err error
+	}
+	lookups := make(map[string]lookup)
+	getPortID := func(name string) (int, error) {
+		result, ok := lookups[name]
+		if !ok {
+			result.id, result.err = c.getPortID(name)
+			lookups[name] = result
+		}
+		return result.id, result.err
+	}
+
 	snapshot := make(map[string][]string, len(rulesByBridge))
 	for bridgeName, rules := range rulesByBridge {
 		for _, rule := range rules {
-			flow, err := rule.flow(c.getPortID)
+			flow, err := rule.flow(getPortID)
 			if err != nil {
 				klog.Warningf("skip underlay service flow: %v", err)
 				continue
