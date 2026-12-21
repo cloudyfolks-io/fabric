@@ -534,6 +534,12 @@ function recover_clustered_database {
     elif [[ $status -ne 0 ]]; then
         echo "$message" >&2
         if [[ "$message" == *"all logs are empty"* ]] && is_unstarted_cluster_database "$db_file"; then
+            local live_status=0
+            get_live_cluster_id "$db_type" >/dev/null || live_status=$?
+            if [[ $live_status -ne 1 ]]; then
+                echo "ERROR! $db_file is a new cluster that was never started, but another master already runs a $db_type cluster; keeping it unchanged" >&2
+                return 1
+            fi
             echo "$db_file is new and was never started" >&2
             return 0
         fi

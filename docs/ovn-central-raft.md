@@ -354,6 +354,24 @@ new cluster"). Kick this node's address if the leader lists it, then:
 rm ovnnb_db.db ovnnb_db.hdr
 ```
 
+### New database while a cluster runs
+
+```
+ERROR! /etc/ovn/ovnnb_db.db is a new cluster that was never started, but another master already runs a nb cluster; keeping it unchanged
+```
+
+`create-cluster` was run on this master, and another master still serves the
+database. Starting both would give two clusters. To keep the running cluster,
+kick this node's address if the leader lists it, then remove the file, and the
+pod joins:
+
+```bash
+rm -f ovnnb_db.db ovnnb_db.hdr
+```
+
+To restore the backup instead, stop ovn-central on every master first and follow
+[Restore](#restore-after-losing-every-member) from step 1.
+
 ### First master, unusable header, no live cluster
 
 ```

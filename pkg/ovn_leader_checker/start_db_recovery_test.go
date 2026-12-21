@@ -168,6 +168,8 @@ func TestStartDBRecovery(t *testing.T) {
 		{name: "not joined, young", tc: recoveryCase{db: "pending", header: header, env: append(liveQuorum, "TEST_BIRTH=9999999999")}, started: true},
 		{name: "not joined, no leader", tc: recoveryCase{db: "pending", header: header}, started: true},
 		{name: "created and never started", tc: recoveryCase{db: unstarted}, started: true},
+		{name: "created while a cluster is live", tc: recoveryCase{db: unstarted, env: []string{"PEER2_CID=" + validClusterID}}},
+		{name: "created while two clusters are live", tc: recoveryCase{db: unstarted, env: []string{"PEER2_CID=" + validClusterID, "PEER3_CID=" + otherClusterID}}},
 		{name: "snapshot without its log", tc: recoveryCase{db: compacted, header: header}},
 		{name: "never started with a partial record", tc: recoveryCase{db: unstarted + "OVSDB CLUS", header: header}},
 		{name: "zero-filled tail", tc: recoveryCase{db: zeroTail, header: header}, started: true},
