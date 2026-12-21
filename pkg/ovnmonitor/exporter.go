@@ -137,13 +137,13 @@ func (e *Exporter) ovnMetricsUpdate() {
 		e.exportOvnLogFileSizeGauge()
 		e.exportOvnDBFileSizeGauge()
 		e.exportOvnRequestErrorGauge()
-		e.exportOvnDBStatusGauge(getDBStatus)
+		e.exportOvnDBStatusGauge(e.getDBStatus)
 
 		e.exportOvnChassisGauge()
 		e.exportLogicalSwitchGauge()
 		e.exportLogicalSwitchPortGauge()
 
-		e.exportOvnClusterMetrics(getClusterEnableState, getClusterInfo)
+		e.exportOvnClusterMetrics(e.getClusterEnableState, e.getClusterInfo)
 
 		time.Sleep(time.Duration(e.pollInterval) * time.Second)
 	}

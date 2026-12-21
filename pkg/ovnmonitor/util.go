@@ -1,12 +1,14 @@
 package ovnmonitor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/kubeovn/ovsdb"
 	"k8s.io/klog/v2"
@@ -22,24 +24,38 @@ func (e *Exporter) IncrementErrorCounter() {
 	atomic.AddInt64(&e.errors, 1)
 }
 
+// Give every read its own budget so one stalled daemon cannot prevent the
+// next check or suppress a result already obtained from its peer.
+func (e *Exporter) commandContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), time.Duration(max(1, e.timeout))*time.Second)
+}
+
+func (e *Exporter) readDatabase(db, command string) (string, error) {
+	ctx, cancel := e.commandContext()
+	defer cancel()
+	return ovs.OvnDatabaseControlContext(ctx, db, command, db)
+}
+
 func (e *Exporter) getOvnStatus() map[string]int {
 	result := make(map[string]int)
 
-	output, err := ovs.OvnDatabaseControl(ovnnb.DatabaseName, "cluster/status", ovnnb.DatabaseName)
+	output, err := e.readDatabase(ovnnb.DatabaseName, "cluster/status")
 	if err != nil {
 		klog.Errorf("get ovn-northbound status failed, err %v", err)
 		result["ovsdb-server-northbound"] = 0
 	}
 	result["ovsdb-server-northbound"] = parseDbStatus(output)
 
-	output, err = ovs.OvnDatabaseControl(ovnsb.DatabaseName, "cluster/status", ovnsb.DatabaseName)
+	output, err = e.readDatabase(ovnsb.DatabaseName, "cluster/status")
 	if err != nil {
 		klog.Errorf("get ovn-southbound status failed, err %v", err)
 		result["ovsdb-server-southbound"] = 0
 	}
 	result["ovsdb-server-southbound"] = parseDbStatus(output)
 
-	if output, err = ovs.Appctl("ovn-northd", "status"); err != nil {
+	ctx, cancel := e.commandContext()
+	defer cancel()
+	if output, err = ovs.AppctlContext(ctx, "ovn-northd", "status"); err != nil {
 		klog.Errorf("get ovn-northd status failed, err %v", err)
 		result["ovn-northd"] = 0
 	} else if len(strings.Split(output, ":")) != 2 {
@@ -60,7 +76,7 @@ func (e *Exporter) getOvnStatus() map[string]int {
 func (e *Exporter) getOvnStatusContent() map[string]string {
 	result := map[string]string{"ovsdb-server-northbound": "", "ovsdb-server-southbound": ""}
 
-	output, err := ovs.OvnDatabaseControl(ovnnb.DatabaseName, "cluster/status", ovnnb.DatabaseName)
+	output, err := e.readDatabase(ovnnb.DatabaseName, "cluster/status")
 	if err != nil {
 		klog.Errorf("get ovn-northbound status failed, err %v", err)
 	}
@@ -69,7 +85,7 @@ func (e *Exporter) getOvnStatusContent() map[string]string {
 		result["ovsdb-server-northbound"] = servers
 	}
 
-	output, err = ovs.OvnDatabaseControl(ovnsb.DatabaseName, "cluster/status", ovnsb.DatabaseName)
+	output, err = e.readDatabase(ovnsb.DatabaseName, "cluster/status")
 	if err != nil {
 		klog.Errorf("get ovn-southbound status failed, err %v", err)
 	}
@@ -81,9 +97,15 @@ func (e *Exporter) getOvnStatusContent() map[string]string {
 	return result
 }
 
-func getClusterEnableState(dbName string) (bool, error) {
-	cmd := exec.Command("ovsdb-tool", "db-is-clustered", dbName) // #nosec G204
+func (e *Exporter) getClusterEnableState(dbName string) (bool, error) {
+	ctx, cancel := e.commandContext()
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ovsdb-tool", "db-is-clustered", dbName) // #nosec G204
+	cmd.WaitDelay = time.Second
 	_, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if err != nil {
 		// ovsdb-tool uses exit 2 for a non-clustered database and 1 for an error.
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 2 {
@@ -158,8 +180,8 @@ func (e *Exporter) setLogicalSwitchPortInfoMetric() {
 	}
 }
 
-func getClusterInfo(dbName string) (*OVNDBClusterStatus, error) {
-	output, err := ovs.OvnDatabaseControl(dbName, "cluster/status", dbName)
+func (e *Exporter) getClusterInfo(dbName string) (*OVNDBClusterStatus, error) {
+	output, err := e.readDatabase(dbName, "cluster/status")
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve cluster/status info for database %s: %w", dbName, err)
 	}
@@ -302,8 +324,8 @@ func parseDbStatus(output string) int {
 	return result
 }
 
-func getDBStatus(dbName string) (bool, error) {
-	output, err := ovs.OvnDatabaseControl(dbName, "ovsdb-server/get-db-storage-status", dbName)
+func (e *Exporter) getDBStatus(dbName string) (bool, error) {
+	output, err := e.readDatabase(dbName, "ovsdb-server/get-db-storage-status")
 	if err != nil {
 		return false, err
 	}

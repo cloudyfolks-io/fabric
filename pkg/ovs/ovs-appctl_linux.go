@@ -1,6 +1,7 @@
 package ovs
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnsb"
@@ -26,10 +28,17 @@ var (
 	ovnRunDir = "/var/run/ovn"
 )
 
-func appctlByTarget(appctlCmd, target, command string, args ...string) (string, error) {
+func appctlByTarget(ctx context.Context, appctlCmd, target, command string, args ...string) (string, error) {
 	args = slices.Insert(args, 0, "-t", target, command)
-	cmd := exec.Command(appctlCmd, args...)
+	cmd := exec.CommandContext(ctx, appctlCmd, args...)
+	if _, bounded := ctx.Deadline(); bounded {
+		// A child inheriting an output pipe must not hold up the caller on timeout.
+		cmd.WaitDelay = time.Second
+	}
 	output, err := cmd.CombinedOutput()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to run command %q: %w", cmd.String(), err)
 	}
@@ -59,6 +68,11 @@ func unixctlSocket(runDir, target string) string {
 }
 
 func OvnDatabaseControl(db, command string, args ...string) (string, error) {
+	return OvnDatabaseControlContext(context.Background(), db, command, args...)
+}
+
+// OvnDatabaseControlContext runs a database command with the caller's deadline.
+func OvnDatabaseControlContext(ctx context.Context, db, command string, args ...string) (string, error) {
 	var socket string
 	switch db {
 	case "nb", ovnnb.DatabaseName:
@@ -68,10 +82,15 @@ func OvnDatabaseControl(db, command string, args ...string) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown db %q", db)
 	}
-	return Appctl(socket, command, args...)
+	return AppctlContext(ctx, socket, command, args...)
 }
 
 func Appctl(target, command string, args ...string) (string, error) {
+	return AppctlContext(context.Background(), target, command, args...)
+}
+
+// AppctlContext runs appctl with the caller's deadline and discards partial output on error.
+func AppctlContext(ctx context.Context, target, command string, args ...string) (string, error) {
 	var cmd string
 	switch {
 	case strings.IndexRune(target, os.PathSeparator) == 0:
@@ -86,5 +105,5 @@ func Appctl(target, command string, args ...string) (string, error) {
 		return "", fmt.Errorf("unknown target %q", target)
 	}
 
-	return appctlByTarget(cmd, target, command, args...)
+	return appctlByTarget(ctx, cmd, target, command, args...)
 }

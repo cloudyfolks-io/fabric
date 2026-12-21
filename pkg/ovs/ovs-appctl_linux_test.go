@@ -1,6 +1,7 @@
 package ovs
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -92,4 +93,18 @@ func TestAppctlUsesControlSocket(t *testing.T) {
 
 	_, err := Appctl("unknown", "version")
 	require.Error(t, err)
+}
+
+func TestOvnDatabaseControlContext(t *testing.T) {
+	fakeAppctl(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	out, err := OvnDatabaseControlContext(ctx, "sb", "cluster/status", "OVN_Southbound")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, out)
+
+	// Cancellation of a monitor read must not affect other callers.
+	out, err = OvnDatabaseControl("sb", "cluster/status", "OVN_Southbound")
+	require.NoError(t, err)
+	require.Equal(t, "ovn-appctl -t "+ovnSBCtlSocket+" cluster/status OVN_Southbound", strings.TrimSpace(out))
 }
