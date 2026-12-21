@@ -58,6 +58,7 @@ esac
 
 const recoveryOvsdbClient = `#!/usr/bin/env bash
 peer=$(sed -E 's/.*10\.0\.0\.([0-9]+).*/\1/' <<< "$2")
+[[ "$2" == *:6642 ]] && peer="${peer}_SB"
 cid_var="PEER${peer}_CID"
 leader_var="PEER${peer}_LEADER"
 [[ -n "${!cid_var:-}" ]] || exit 1
@@ -114,6 +115,7 @@ func runRecovery(t *testing.T, tc recoveryCase) (bool, string, string) {
 DB_CLUSTER_ADDR=%s
 NODE_IPS=%s
 NB_PORT=6641
+SB_PORT=6642
 NB_CLUSTER_PORT=6643
 DB_ADDRESSES=::
 ENABLE_SSL=false
@@ -124,6 +126,9 @@ function stat { echo "${TEST_BIRTH:-0}"; }
 function /usr/share/ovn/scripts/ovn-ctl { :; }
 trap quit EXIT
 ovn_db_pre_start nb
+if [[ "$(get_leader_addr)" == "$DB_CLUSTER_ADDR" ]] && ! is_clustered; then
+    refuse_second_cluster
+fi
 echo started
 `, tc.address, tc.nodes, loadStartDBShell(t, dir, names...))
 
@@ -194,6 +199,7 @@ func TestStartDBRecovery(t *testing.T) {
 		{name: "last magic cut short", tc: recoveryCase{db: complete + last[:4], header: header}, started: true},
 		{name: "last record with wrong content", tc: recoveryCase{db: complete + strings.Replace(last, "value", "vAlue", 1), header: header}},
 		{name: "cut record before a complete one", tc: recoveryCase{db: complete + last[:len(last)-5] + complete, header: header}},
+		{name: "length of a middle record too large", tc: recoveryCase{db: complete + strings.Replace(last, fmt.Sprintf("CLUSTER %d ", len(`{"value":"0123456789"}`)+1), "CLUSTER 9923 ", 1) + complete + complete, header: header}},
 		{name: "damaged before a cut record", tc: recoveryCase{db: ovsdbRecord("damaged\n") + last[:len(last)-5], header: header}},
 		{name: "only a cut record", tc: recoveryCase{db: last[:len(last)-5], header: header}},
 		{name: "damaged before a zero-filled tail", tc: recoveryCase{db: ovsdbRecord("damaged\n") + strings.Repeat("\x00", 8), header: header}},
@@ -204,6 +210,9 @@ func TestStartDBRecovery(t *testing.T) {
 		{name: "first install", tc: recoveryCase{}, started: true},
 		{name: "wiped first master, live leader", tc: recoveryCase{env: liveQuorum}, started: true},
 		{name: "wiped first master, peers without a leader", tc: recoveryCase{env: []string{"PEER2_CID=" + validClusterID, "PEER3_CID=" + validClusterID}}},
+		{name: "wiped first master, southbound peers without a leader", tc: recoveryCase{env: []string{"PEER2_SB_CID=" + validClusterID}}},
+		{name: "wiped first master, southbound leader only", tc: recoveryCase{env: []string{"PEER2_SB_CID=" + validClusterID, "PEER2_SB_LEADER=true"}}},
+		{name: "wiped first master, two clusters", tc: recoveryCase{env: []string{"PEER2_CID=" + validClusterID, "PEER3_CID=" + otherClusterID}}},
 		{name: "wiped second master, peers without a leader", tc: recoveryCase{address: "10.0.0.2", env: []string{"PEER1_CID=" + validClusterID, "PEER3_CID=" + validClusterID}}, started: true},
 		{name: "unknown storage model", tc: recoveryCase{db: "healthy", env: []string{"TEST_MODEL=unknown"}}},
 	}
@@ -243,6 +252,18 @@ func backupSuffix(t *testing.T, dbFile string) string {
 		t.Fatalf("expected one backup, got %v, %v", matches, err)
 	}
 	return strings.TrimPrefix(matches[0], dbFile+".backup-")
+}
+
+func TestStartDBChecksForAClusterBeforeEachBootstrap(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "dist", "images", "start-db.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := regexp.MustCompile(`(?m)^ *if \[\[ \$\{result\} -eq 1 .*\n`)
+	guarded := regexp.MustCompile(bootstrap.String() + ` *refuse_second_cluster\n`)
+	if all, safe := len(bootstrap.FindAll(script, -1)), len(guarded.FindAll(script, -1)); all != 2 || safe != all {
+		t.Fatalf("%d of %d bootstrap branches check for a live cluster, want 2 of 2", safe, all)
+	}
 }
 
 func TestStartDBArchivesAStalePendingJoinOnlyWithALiveLeader(t *testing.T) {

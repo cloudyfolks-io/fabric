@@ -83,16 +83,14 @@ ovn-central pod.
 ## A master starts a new cluster
 
 The first master in `NODE_IPS` creates a new cluster when it has no database
-and cannot reach any other member at start. While other members answer but have
-no leader, it waits and logs `other masters run a nb cluster that has no leader
-now`. Wiping `/etc/origin/ovn` on that
+and cannot reach any other member at start. Wiping `/etc/origin/ovn` on that
 master while the others are unreachable therefore produces a second cluster
 with a different `Cluster ID`. To recover:
 
 1. Scale the pod of that master down, or delete it and keep it from starting.
 2. Wipe `/etc/origin/ovn` on that master again.
-3. Make sure it can reach at least one other member, then start it. It joins
-   the existing cluster.
+3. Make sure that the other members have a leader and that it can reach them,
+   then start it. It joins the existing cluster.
 4. Kick the member it left behind, if `stale` reports one.
 
 ## When ovn-central refuses to start
@@ -366,6 +364,17 @@ cluster is the right one, kick this node's address if the leader lists it, then:
 rm ovnnb_db.db ovnnb_db.hdr
 ```
 
+### First master without a database, no leader
+
+```
+ERROR! other masters run a nb cluster and this node has no nb database; not creating a second cluster, waiting for a leader to join
+```
+
+The other masters answer, but they have no leader yet. Usually an election is
+running, and the pod joins at a later restart. If it stays like this, too few
+members run for a majority: bring the missing ones back. If they are lost for
+good, recover from the best copy (see "Damaged member, no quorum").
+
 ### New database while a cluster runs
 
 ```
@@ -469,7 +478,9 @@ pod (see "Work on the files of one master") on each master.
    ```
 
 2. On the first master in `NODE_IPS`, put the backup file in `/etc/ovn` (for
-   example `kubectl cp`), and create the new cluster from it:
+   example `kubectl cp`), and create the new cluster from it. With TLS
+   (`ENABLE_SSL=true`), write `ssl:` in place of `tcp:`, or the other masters
+   cannot join:
 
    ```bash
    ovsdb-tool db-name ovnnb_db.backup

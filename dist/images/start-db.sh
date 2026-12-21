@@ -259,6 +259,22 @@ function is_clustered {
   return 1
 }
 
+# is_clustered looks for a northbound leader only, and the members of a cluster
+# can be up and between two leaders. Without a database, the first node would
+# then create a second cluster beside them.
+function refuse_second_cluster {
+    local db_type
+    for db_type in nb sb; do
+        [[ ! -e "/etc/ovn/ovn${db_type}_db.db" ]] || continue
+        local live_status=0
+        get_live_cluster_id "$db_type" >/dev/null || live_status=$?
+        if [[ $live_status -ne 1 ]]; then
+            echo "ERROR! other masters run a $db_type cluster and this node has no $db_type database; not creating a second cluster, waiting for a leader to join" >&2
+            return 1
+        fi
+    done
+}
+
 function set_nb_version_compatibility() {
     if [[ -z "$OVN_VERSION_COMPATIBILITY" ]]; then
         return 0
@@ -411,7 +427,9 @@ with open(sys.argv[1], "rb") as source, open(sys.argv[2], "wb") as prefix:
         prefix.write(header + body)
         records += 1
     if match:
-        unfinished = len((body + source.read()).rstrip(b"\0")) < int(match[1])
+        body += source.read()
+        # With a wrong length in its header, a record swallows the ones after it.
+        unfinished = len(body.rstrip(b"\0")) < int(match[1]) and b"\nOVSDB CLUSTER " not in body
     else:
         tail = (header + source.read()).rstrip(b"\0")
         unfinished = b"OVSDB CLUSTER ".startswith(tail) or re.fullmatch(rb"OVSDB CLUSTER [1-9][0-9]*( [0-9a-f]{0,40})?", tail)
@@ -646,15 +664,6 @@ function ovn_db_pre_start() {
             echo "ERROR! cannot determine the storage model of $db_file; keeping it unchanged" >&2
             return 1
         fi
-    elif [[ "$(get_leader_addr)" == "$DB_CLUSTER_ADDR" ]]; then
-        # This node creates a cluster when it finds no leader to join. The other
-        # members can be up and between two leaders.
-        local live_status=0
-        get_live_cluster_id "$1" >/dev/null || live_status=$?
-        if [[ $live_status -ne 1 ]] && ! has_live_leader "$1"; then
-            echo "ERROR! other masters run a $1 cluster that has no leader now; not creating a second one" >&2
-            return 1
-        fi
     fi
     create_local_config "$1" "$db_eval"
 }
@@ -692,6 +701,7 @@ if [[ "$ENABLE_SSL" == "false" ]]; then
         set -eo pipefail
         # leader up only when no cluster and on the first/only node
         if [[ ${result} -eq 1 && "$nb_leader_addr" == "$DB_CLUSTER_ADDR" ]]; then
+            refuse_second_cluster
             ovn_ctl_args="$DEBUG_OPT \
                 --db-nb-create-insecure-remote=yes \
                 --db-sb-create-insecure-remote=yes \
@@ -820,6 +830,7 @@ else
         result=$?
         set -eo pipefail
         if [[ ${result} -eq 1  &&  "$nb_leader_addr" == "${DB_CLUSTER_ADDR}" ]]; then
+            refuse_second_cluster
             ovn_ctl_args="$DEBUG_OPT
                 $(ovn_db_ssl_args /var/run/tls) \
                 --db-nb-cluster-local-proto=ssl \
