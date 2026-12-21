@@ -25,6 +25,10 @@ case "$1" in
             echo "ovsdb-tool: all logs are empty"
             exit 1
         fi
+        if grep -q prev_index "$2"; then
+            echo "ovsdb-tool: all logs are empty"
+            exit 1
+        fi
         if grep -q damaged "$2" || [[ $(tr -d '\000' < "$2" | wc -c) -ne $(wc -c < "$2") ]]; then
             echo "record 3 advances commit index to 7 but last log index is 6"
             exit 1
@@ -142,6 +146,8 @@ func ovsdbRecord(body string) string {
 func TestStartDBRecovery(t *testing.T) {
 	header := raftHeaderJSON(validClusterID, validServerID)
 	zeroTail := ovsdbRecord("{}\n") + strings.Repeat("\x00", 80)
+	unstarted := ovsdbRecord(`{"prev_index":1,"prev_term":1}` + "\n")
+	compacted := ovsdbRecord(`{"prev_index":9,"prev_term":2}` + "\n")
 	tests := []struct {
 		name    string
 		tc      recoveryCase
@@ -161,6 +167,9 @@ func TestStartDBRecovery(t *testing.T) {
 		{name: "damaged single node", tc: recoveryCase{db: "damaged", header: header, nodes: "10.0.0.1"}},
 		{name: "not joined, young", tc: recoveryCase{db: "pending", header: header, env: append(liveQuorum, "TEST_BIRTH=9999999999")}, started: true},
 		{name: "not joined, no leader", tc: recoveryCase{db: "pending", header: header}, started: true},
+		{name: "created and never started", tc: recoveryCase{db: unstarted}, started: true},
+		{name: "snapshot without its log", tc: recoveryCase{db: compacted, header: header}},
+		{name: "never started with a partial record", tc: recoveryCase{db: unstarted + "OVSDB CLUS", header: header}},
 		{name: "zero-filled tail", tc: recoveryCase{db: zeroTail, header: header}, started: true},
 		{name: "damaged before a zero-filled tail", tc: recoveryCase{db: ovsdbRecord("damaged\n") + strings.Repeat("\x00", 8), header: header}},
 		{name: "garbage after the last record", tc: recoveryCase{db: zeroTail + "x", header: header}},

@@ -426,6 +426,24 @@ PY
     return $status
 }
 
+# check-cluster rejects a database that create-cluster wrote and no server has
+# opened, as after a restore from backup: one snapshot record at index 1.
+function is_unstarted_cluster_database {
+    python3 -I - "$1" <<'PY'
+import hashlib, json, re, sys
+
+with open(sys.argv[1], "rb") as source:
+    match = re.fullmatch(rb"OVSDB CLUSTER ([1-9][0-9]*) ([0-9a-f]{40})\n", source.readline(128))
+    if not match:
+        sys.exit(1)
+    body = source.read(int(match[1]) + 1)
+if len(body) != int(match[1]) or hashlib.sha1(body).hexdigest().encode() != match[2]:
+    sys.exit(1)
+header = json.loads(body)
+sys.exit(0 if header.get("prev_index") == 1 and header.get("prev_term") == 1 else 1)
+PY
+}
+
 function rebuild_clustered_database_from_raft_header {
     local db_file="$1"
     local hdr_file="$2"
@@ -515,6 +533,10 @@ function recover_clustered_database {
         fi
     elif [[ $status -ne 0 ]]; then
         echo "$message" >&2
+        if [[ "$message" == *"all logs are empty"* ]] && is_unstarted_cluster_database "$db_file"; then
+            echo "$db_file is new and was never started" >&2
+            return 0
+        fi
         if check_zero_filled_tail "$db_file"; then
             echo "$db_file has a zero-filled tail, ovsdb-server recovers it" >&2
             return 0
