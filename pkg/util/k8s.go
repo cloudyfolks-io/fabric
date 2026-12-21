@@ -1,6 +1,7 @@
 package util
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -24,6 +25,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/set"
+
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 )
 
 func APIResourceExists(discoveryClient discovery.DiscoveryInterface, gv string, kinds ...string) (bool, error) {
@@ -97,15 +100,21 @@ func DialAPIServer(host string, interval time.Duration, retry int) error {
 	return fmt.Errorf("timed out dialing apiserver %q", host)
 }
 
+// GetNodeInternalIP returns the first InternalIP of each family; a node may report more.
 func GetNodeInternalIP(node v1.Node) (ipv4, ipv6 string) {
-	var ips []string
 	for _, addr := range node.Status.Addresses {
-		if addr.Type == v1.NodeInternalIP {
-			ips = append(ips, addr.Address)
+		if addr.Type != v1.NodeInternalIP {
+			continue
+		}
+		switch CheckProtocol(addr.Address) {
+		case fabricv1.ProtocolIPv4:
+			ipv4 = cmp.Or(ipv4, addr.Address)
+		case fabricv1.ProtocolIPv6:
+			ipv6 = cmp.Or(ipv6, addr.Address)
 		}
 	}
 
-	return SplitStringIP(strings.Join(ips, ","))
+	return ipv4, ipv6
 }
 
 func PodIPs(pod v1.Pod) []string {

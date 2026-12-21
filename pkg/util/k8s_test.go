@@ -254,6 +254,21 @@ func TestGetNodeInternalIP(t *testing.T) {
 			exp4: "192.188.0.43",
 			exp6: "ffff:ffff:ffff:ffff:ffff::23",
 		},
+		{
+			name: "moreThanOnePerFamily",
+			node: corev1.Node{
+				Status: corev1.NodeStatus{
+					Addresses: []corev1.NodeAddress{
+						{Type: "InternalIP", Address: "192.168.0.2"},
+						{Type: "InternalIP", Address: "192.168.1.2"},
+						{Type: "InternalIP", Address: "fd00::2"},
+						{Type: "InternalIP", Address: "fd00::3"},
+					},
+				},
+			},
+			exp4: "192.168.0.2",
+			exp6: "fd00::2",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
