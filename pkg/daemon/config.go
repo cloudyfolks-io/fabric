@@ -278,27 +278,7 @@ func (config *Configuration) initNicConfig(nicBridgeMappings map[string]string) 
 		if err != nil {
 			return fmt.Errorf("failed to get iface addr. %w", err)
 		}
-		for _, addr := range addrs {
-			_, ipCidr, err := net.ParseCIDR(addr.String())
-			if err != nil {
-				klog.Errorf("Failed to parse CIDR address %s: %v, skipping", addr.String(), err)
-				continue
-			}
-
-			if ones, bits := ipCidr.Mask.Size(); ones == bits && !config.HostTunnelSrc {
-				klog.Infof("Skip address %s", ipCidr.String())
-				continue
-			}
-
-			ipStr, _, _ := strings.Cut(addr.String(), "/")
-			if ip := net.ParseIP(ipStr); ip == nil || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
-				continue
-			}
-			if len(srcIPs) == 0 || slices.Contains(srcIPs, ipStr) {
-				encapIP = ipStr
-				break
-			}
-		}
+		encapIP = selectEncapIP(addrs, srcIPs, config.HostTunnelSrc, config.NodeIPv4, config.NodeIPv6)
 		if len(encapIP) == 0 {
 			return fmt.Errorf("iface %s has no valid IP address", tunnelNic)
 		}
@@ -363,6 +343,44 @@ func (config *Configuration) getEncapIP(node *corev1.Node) string {
 		return ipv4
 	}
 	return ipv6
+}
+
+// selectEncapIP returns the tunnel address among the addresses of the tunnel
+// interface, or an empty string. A full-mask address is most likely a VIP, so
+// unless hostTunnelSrc is set it is used only when there is no other address,
+// as with a /32 from a cloud DHCP server, and a node IP wins over the others.
+func selectEncapIP(addrs []net.Addr, srcIPs []string, hostTunnelSrc bool, nodeIPs ...string) string {
+	var fullMask []string
+	for _, addr := range addrs {
+		_, ipCidr, err := net.ParseCIDR(addr.String())
+		if err != nil {
+			klog.Errorf("Failed to parse CIDR address %s: %v, skipping", addr.String(), err)
+			continue
+		}
+
+		ipStr, _, _ := strings.Cut(addr.String(), "/")
+		if ip := net.ParseIP(ipStr); ip == nil || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
+			continue
+		}
+		if len(srcIPs) != 0 && !slices.Contains(srcIPs, ipStr) {
+			continue
+		}
+		if ones, bits := ipCidr.Mask.Size(); ones == bits && !hostTunnelSrc {
+			fullMask = append(fullMask, ipStr)
+			continue
+		}
+		return ipStr
+	}
+
+	for _, ip := range fullMask {
+		if slices.Contains(nodeIPs, ip) {
+			return ip
+		}
+	}
+	if len(fullMask) != 0 {
+		return fullMask[0]
+	}
+	return ""
 }
 
 func findInterface(ifaceStr string) (*net.Interface, error) {

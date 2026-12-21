@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -191,4 +192,37 @@ func TestGetEncapIPByNetworkEmptyNodeNetworks(t *testing.T) {
 func TestNodeInitAnnotationsCarryThePodMTU(t *testing.T) {
 	require.Equal(t, util.KVPatch{util.ChassisAnnotation: "c1", util.PodMTUAnnotation: "8900"}, NodeInitAnnotations("c1", &Configuration{MTU: 8900}))
 	require.Equal(t, util.KVPatch{util.ChassisAnnotation: "c1"}, NodeInitAnnotations("c1", &Configuration{}))
+}
+
+func TestSelectEncapIP(t *testing.T) {
+	addrs := func(cidrs ...string) []net.Addr {
+		result := make([]net.Addr, 0, len(cidrs))
+		for _, cidr := range cidrs {
+			ip, ipNet, err := net.ParseCIDR(cidr)
+			require.NoError(t, err)
+			result = append(result, &net.IPNet{IP: ip, Mask: ipNet.Mask})
+		}
+		return result
+	}
+
+	for _, tc := range []struct {
+		name          string
+		addrs         []net.Addr
+		srcIPs        []string
+		hostTunnelSrc bool
+		nodeIP        string
+		want          string
+	}{
+		{name: "only a /32", addrs: addrs("10.198.0.140/32"), want: "10.198.0.140"},
+		{name: "only a /128", addrs: addrs("fe80::1/64", "fd00::2/128"), want: "fd00::2"},
+		{name: "vip before the subnet address", addrs: addrs("10.0.0.100/32", "10.0.0.2/24"), nodeIP: "10.0.0.100", want: "10.0.0.2"},
+		{name: "node ip among full masks", addrs: addrs("10.0.0.100/32", "10.0.0.2/32"), nodeIP: "10.0.0.2", want: "10.0.0.2"},
+		{name: "other address is not a route source", addrs: addrs("10.0.0.10/32", "10.0.0.11/24"), srcIPs: []string{"10.0.0.10"}, want: "10.0.0.10"},
+		{name: "host tunnel src", addrs: addrs("10.0.0.100/32", "10.0.0.2/24"), hostTunnelSrc: true, want: "10.0.0.100"},
+		{name: "loopback only", addrs: addrs("127.0.0.1/8", "::1/128"), want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, selectEncapIP(tc.addrs, tc.srcIPs, tc.hostTunnelSrc, tc.nodeIP))
+		})
+	}
 }
