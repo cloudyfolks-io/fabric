@@ -2,7 +2,6 @@ package ovnmonitor
 
 import (
 	"os"
-	"os/exec"
 	"sync"
 	"time"
 
@@ -19,8 +18,6 @@ const metricNamespace = "kube_ovn"
 var (
 	appName       = "ovn-monitor"
 	tryConnectCnt = 0
-	checkNbDbCnt  = 0
-	checkSbDbCnt  = 0
 )
 
 type Exporter struct {
@@ -268,56 +265,26 @@ func (e *Exporter) exportOvnClusterMetrics(enabled func(string) (bool, error), i
 	})
 }
 
+// Observing a storage error must never run database recovery. Both
+// databases remain independently observable throughout an incident.
 func (e *Exporter) exportOvnDBStatusGauge(read func(string) (bool, error)) {
 	validUntil := time.Now().Add(e.metricTTL())
 	statuses := make(map[string]float64, 2)
-	// Publish only this poll's observations, including on early returns.
-	publish := func() {
-		dbMetrics.replace(validUntil, func() {
-			for database, status := range statuses {
-				metricDBStatus.WithLabelValues(e.Client.System.Hostname, database).Set(status)
-			}
-		})
-	}
-	defer publish()
-	dbList := []string{ovnnb.DatabaseName, ovnsb.DatabaseName}
-	for _, database := range dbList {
+	for _, database := range []string{ovnnb.DatabaseName, ovnsb.DatabaseName} {
 		ok, err := read(database)
 		if err != nil {
 			klog.Errorf("Failed to get DB status for %s: %v", database, err)
-			return
+			continue
 		}
 		if ok {
 			statuses[database] = 1
 		} else {
 			statuses[database] = 0
-
-			switch database {
-			case ovnnb.DatabaseName:
-				checkNbDbCnt++
-				if checkNbDbCnt < 6 {
-					klog.Warningf("Failed to get OVN NB DB status for %v times", checkNbDbCnt)
-					return
-				}
-				klog.Warningf("Failed to get OVN NB DB status for %v times, ready to restore OVN DB", checkNbDbCnt)
-				checkNbDbCnt = 0
-			case ovnsb.DatabaseName:
-				checkSbDbCnt++
-				if checkSbDbCnt < 6 {
-					klog.Warningf("Failed to get OVN SB DB status for %v times", checkSbDbCnt)
-					return
-				}
-				klog.Warningf("Failed to get OVN SB DB status for %v times, ready to restore OVN DB", checkSbDbCnt)
-				checkSbDbCnt = 0
-			}
-
-			// A synchronous recovery must not hide an observed failure.
-			publish()
-			output, err := exec.Command("/bin/bash", "/fabric/restore-ovn-nb-db.sh").CombinedOutput()
-			if err != nil {
-				klog.Errorf("Failed to restore OVN DB, err %v", err)
-			}
-			klog.Infof("restore OVN DB %v, process output %v", database, string(output))
 		}
 	}
+	dbMetrics.replace(validUntil, func() {
+		for database, status := range statuses {
+			metricDBStatus.WithLabelValues(e.Client.System.Hostname, database).Set(status)
+		}
+	})
 }

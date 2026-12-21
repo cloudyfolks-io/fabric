@@ -305,19 +305,20 @@ func parseDbStatus(output string) int {
 func getDBStatus(dbName string) (bool, error) {
 	output, err := ovs.OvnDatabaseControl(dbName, "ovsdb-server/get-db-storage-status", dbName)
 	if err != nil {
-		klog.Errorf("get %s status failed, err %v", dbName, err)
 		return false, err
 	}
-	for line := range strings.SplitSeq(output, "\n") {
-		if strings.Contains(line, "status: ok") {
-			return true, nil
-		}
-		if strings.Contains(line, "ovsdb error") {
-			return false, nil
-		}
-	}
+	return parseStorageStatus(output)
+}
 
-	return false, nil
+// ovsdb-server reports either "status: ok" or "status: <storage error>".
+// A malformed reply gives us no reading for this database.
+func parseStorageStatus(output string) (bool, error) {
+	value, found := strings.CutPrefix(strings.TrimSpace(output), "status:")
+	value = strings.TrimSpace(value)
+	if !found || value == "" || strings.ContainsAny(value, "\r\n") {
+		return false, errors.New("invalid OVN database storage status response")
+	}
+	return value == "ok", nil
 }
 
 func resetLogicalSwitchMetrics() {

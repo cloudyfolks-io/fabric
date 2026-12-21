@@ -19,7 +19,6 @@ func refreshFixture(t *testing.T) (*Exporter, *prometheus.Registry) {
 	reset := func() {
 		dbMetrics.Reset()
 		clusterMetrics.Reset()
-		checkNbDbCnt, checkSbDbCnt = 0, 0
 	}
 	reset()
 	t.Cleanup(reset)
@@ -152,26 +151,48 @@ func TestDBStatusRefresh(t *testing.T) {
 	})
 	check(map[string]float64{nb: 1, sb: 0})
 
-	// A negative NB result short-circuits the SB read. Never approach the
-	// restore threshold, and distinguish an unhealthy DB from a read error.
-	e.exportOvnDBStatusGauge(func(string) (bool, error) { return false, nil })
-	check(map[string]float64{nb: 0})
-	for _, failed := range []string{sb, nb} {
-		e.exportOvnDBStatusGauge(healthyRead)
-		e.exportOvnDBStatusGauge(func(db string) (bool, error) {
-			if db == failed {
-				return false, errors.New("status unavailable")
-			}
-			return true, nil
-		})
-		if failed == sb {
-			check(map[string]float64{nb: 1})
-		} else {
-			check(nil)
-		}
+	type result struct {
+		healthy bool
+		err     error
 	}
-	e.exportOvnDBStatusGauge(healthyRead)
-	check(map[string]float64{nb: 1, sb: 1})
+	up, down := result{healthy: true}, result{}
+	missing := result{err: errors.New("status unavailable")}
+	poll := func(north, south result, want map[string]float64) {
+		t.Helper()
+		results := map[string]result{nb: north, sb: south}
+		var reads []string
+		e.exportOvnDBStatusGauge(func(db string) (bool, error) {
+			reads = append(reads, db)
+			return results[db].healthy, results[db].err
+		})
+		require.ElementsMatch(t, []string{nb, sb}, reads)
+		check(want)
+	}
+
+	// Each successful read must survive an error on the other database,
+	// including a genuine zero. Failed reads must not retain old samples.
+	healthy := map[string]float64{nb: 1, sb: 1}
+	unhealthy := map[string]float64{nb: 0, sb: 0}
+	poll(down, up, map[string]float64{nb: 0, sb: 1})
+	poll(up, down, map[string]float64{nb: 1, sb: 0})
+	poll(missing, up, map[string]float64{sb: 1})
+	poll(up, missing, map[string]float64{nb: 1})
+	poll(missing, down, map[string]float64{sb: 0})
+	poll(down, missing, map[string]float64{nb: 0})
+	poll(up, up, healthy)
+	poll(missing, missing, nil)
+	poll(up, up, healthy)
+
+	// Neither intermittent nor consecutive failures change the behavior
+	// of polling after the former six-failure threshold.
+	for range 7 {
+		poll(down, down, unhealthy)
+		poll(up, up, healthy)
+	}
+	for range 7 {
+		poll(down, down, unhealthy)
+	}
+	poll(up, up, healthy)
 }
 
 func TestClusterRefresh(t *testing.T) {

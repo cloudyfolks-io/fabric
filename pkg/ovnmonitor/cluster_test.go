@@ -7,6 +7,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStorageStatus(t *testing.T) {
+	for _, line := range []string{"status: ok", "status: ok\n", " status:  ok \r\n"} {
+		ok, err := parseStorageStatus(line)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	for _, line := range []string{"status: ovsdb error: I/O failure", "status: database unavailable", "status: ok is not the result"} {
+		ok, err := parseStorageStatus(line)
+		require.NoError(t, err)
+		require.False(t, ok)
+	}
+	for _, line := range []string{"", "status:", "other status: ok", "status: ok\nstatus: error", "unrecognized output"} {
+		_, err := parseStorageStatus(line)
+		require.Error(t, err)
+	}
+}
+
 const clusterReply = `5b93
 Name: OVN_Northbound
 Cluster ID: 22ae (22ae1819-7f16-413c-8e6d-77e7cf7c620e)
