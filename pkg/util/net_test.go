@@ -1885,3 +1885,16 @@ func TestCIDRContainsCIDR(t *testing.T) {
 		})
 	}
 }
+
+func TestGetIPAddrWithMaskRejectsCIDRWithoutMask(t *testing.T) {
+	for _, tc := range []struct{ ip, cidr string }{
+		{"10.0.0.2", ""},
+		{"10.0.0.2", "10.0.0.0"},
+		{"10.0.0.2,fd00::2", "10.0.0.0,fd00::"},
+	} {
+		require.NotPanics(t, func() {
+			_, err := GetIPAddrWithMask(tc.ip, tc.cidr)
+			require.Error(t, err, "ip %q cidr %q", tc.ip, tc.cidr)
+		})
+	}
+}

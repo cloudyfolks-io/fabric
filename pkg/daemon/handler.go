@@ -163,6 +163,16 @@ func isMacOnlyAllocation(annotations map[string]string, provider, ifName string,
 		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.CidrAnnotationTemplate, appendIfName) == ""
 }
 
+// isAllocationPending reports whether the CNI has to wait for the controller. A
+// static IP annotation is set before the address is allocated.
+func isAllocationPending(annotations map[string]string, provider, ifName string, appendIfName bool) bool {
+	if isMacOnlyAllocation(annotations, provider, ifName, appendIfName) {
+		return false
+	}
+	return util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.IPAddressAnnotationTemplate, appendIfName) == "" ||
+		util.GetAnnotationWithIfNameOverride(annotations, provider, ifName, util.AllocatedAnnotationTemplate, appendIfName) != "true"
+}
+
 func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Response) {
 	podRequest := request.CniRequest{}
 	if err := req.ReadEntity(&podRequest); err != nil {
@@ -220,7 +230,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		ip = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName)
 
 		macOnly = isMacOnlyAllocation(pod.Annotations, podRequest.Provider, podRequest.IfName, appendIfName)
-		if ip == "" && !macOnly {
+		if isAllocationPending(pod.Annotations, podRequest.Provider, podRequest.IfName, appendIfName) {
 			klog.Infof("wait address for pod %s/%s provider %s", podRequest.PodNamespace, podRequest.PodName, podRequest.Provider)
 
 			cniWaitAddressResult.WithLabelValues(nodeName).Inc()
@@ -335,7 +345,7 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		return
 	}
 
-	if !macOnly && util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IPAddressAnnotationTemplate, appendIfName) == "" {
+	if isAllocationPending(pod.Annotations, podRequest.Provider, podRequest.IfName, appendIfName) {
 		err := fmt.Errorf("no address allocated to pod %s/%s provider %s, please see fabric-controller logs to find errors", pod.Namespace, pod.Name, podRequest.Provider)
 		klog.Error(err)
 		recordFailure("wait-address", err)

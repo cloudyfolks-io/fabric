@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -128,6 +130,7 @@ func TestHandleAddSuccessEvent(t *testing.T) {
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Name: "pod", Namespace: "ns", UID: types.UID("real-uid"),
 		Annotations: map[string]string{
+			fmt.Sprintf(util.AllocatedAnnotationTemplate, provider):     "true",
 			fmt.Sprintf(util.IPAddressAnnotationTemplate, provider):     ip,
 			fmt.Sprintf(util.CidrAnnotationTemplate, provider):          "10.0.0.0/24",
 			fmt.Sprintf(util.MacAddressAnnotationTemplate, provider):    mac,
@@ -197,6 +200,7 @@ func TestHandleAddRejectsProviderWithoutSubnet(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)] = "10.0.0.2"
+			annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] = "true"
 			annotations[fmt.Sprintf(util.CidrAnnotationTemplate, provider)] = "10.0.0.0/24"
 			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", Annotations: annotations}}
 			recorder := &cniEventRecorder{}
@@ -351,4 +355,71 @@ func useFakeOVSVsctl(t *testing.T, succeed bool) {
 	dir := t.TempDir()
 	require.NoError(t, os.Symlink(target, filepath.Join(dir, "ovs-vsctl")))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestHandleAddWaitsForAllocation(t *testing.T) {
+	const overlay, macvlan = "attachnet.default.ovn", "macvlan.default"
+	for _, tc := range []struct {
+		name, provider, ifName, ip string
+		allocate                   bool
+		allocateLater              bool
+		wantStatus                 int
+	}{
+		{name: "static IP not allocated", provider: util.OvnProvider, ifName: "eth0", ip: "10.0.0.2", wantStatus: http.StatusInternalServerError},
+		{name: "static IP allocated later", provider: macvlan, ifName: "eth0", ip: "10.0.0.2", allocateLater: true, wantStatus: http.StatusOK},
+		{name: "interface IP not allocated", provider: overlay, ifName: "net1", ip: "10.0.0.2", wantStatus: http.StatusInternalServerError},
+		{name: "MAC only", provider: macvlan, ifName: "eth0", allocate: true, wantStatus: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				key := tc.provider
+				if tc.ifName != "eth0" {
+					key += "." + tc.ifName
+				}
+				subnet := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "subnet"}, Spec: fabricv1.SubnetSpec{Provider: tc.provider}}
+				pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", Annotations: map[string]string{
+					fmt.Sprintf(util.MacAddressAnnotationTemplate, key):    "00:00:00:00:00:02",
+					fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, key): subnet.Name,
+					fmt.Sprintf(util.RoutedAnnotationTemplate, key):        "true",
+				}}}
+				if tc.ip != "" {
+					pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, key)] = tc.ip
+					pod.Annotations[fmt.Sprintf(util.CidrAnnotationTemplate, key)] = "10.0.0.0/24"
+				}
+				if tc.allocate {
+					pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, key)] = "true"
+				}
+
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				require.NoError(t, indexer.Add(pod))
+				handler := cniEventTestHandler(t, nil, subnet, &cniEventRecorder{})
+				handler.Controller.podsLister = listerv1.NewPodLister(indexer)
+				handler.FabricClient = fabricfake.NewSimpleClientset(&fabricv1.IP{
+					ObjectMeta: metav1.ObjectMeta{Name: ovs.PodNameToPortName(pod.Name, pod.Namespace, tc.provider)},
+					Spec:       fabricv1.IPSpec{NodeName: handler.Config.NodeName},
+				})
+				var updateErr error
+				if tc.allocateLater {
+					allocated := pod.DeepCopy()
+					allocated.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, key)] = "true"
+					time.AfterFunc(time.Millisecond, func() { updateErr = indexer.Update(allocated) })
+				}
+
+				start := time.Now()
+				response := serveCNIRequest(t, handler, "/api/v1/add", request.CniRequest{
+					CniType: util.CniTypeName, PodName: pod.Name, PodNamespace: pod.Namespace,
+					Provider: tc.provider, IfName: tc.ifName, ContainerID: "1234567890abcdef",
+				})
+				synctest.Wait()
+				require.NoError(t, updateErr)
+				if tc.allocateLater {
+					require.GreaterOrEqual(t, time.Since(start), time.Millisecond, "returned before the allocation")
+				}
+				require.Equal(t, tc.wantStatus, response.Code, "%s", response.Body.String())
+				if tc.wantStatus != http.StatusOK {
+					require.Contains(t, response.Body.String(), "no address allocated")
+				}
+			})
+		})
+	}
 }
