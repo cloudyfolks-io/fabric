@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -59,6 +61,14 @@ func podForCNIEvent(pod *v1.Pod, podRequest *request.CniRequest) *v1.Pod {
 	}
 }
 
+// hashedNicName names the veth pair of an interface whose name does not fit
+// next to a container ID prefix in the 15 characters Linux allows.
+func hashedNicName(containerID, ifName string) (string, string) {
+	sum := sha256.Sum256([]byte(containerID + "/" + ifName))
+	prefix := hex.EncodeToString(sum[:6])
+	return prefix + "_h", prefix + "_c"
+}
+
 func cniEventInterfaceNames(containerID, ifName string) []string {
 	ifNames := []string{ifName}
 	if ifName == "" {
@@ -77,7 +87,12 @@ func cniEventInterfaceNames(containerID, ifName string) []string {
 			name = name[3 : len(name)-4]
 		}
 		prefixLen := 12 - len(name)
-		if prefixLen < 0 || len(containerID) < prefixLen {
+		if prefixLen < 0 {
+			host, container := hashedNicName(containerID, name)
+			names = append(names, host, container)
+			continue
+		}
+		if len(containerID) < prefixLen {
 			continue
 		}
 		prefix := containerID[:prefixLen] + "_" + name

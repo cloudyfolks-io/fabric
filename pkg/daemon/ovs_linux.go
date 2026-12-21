@@ -436,6 +436,9 @@ func generateNicName(containerID, ifname string) (string, string) {
 		ifname = ifname[3 : len(ifname)-4]
 		return fmt.Sprintf("%s_%s_h", containerID[0:12-len(ifname)], ifname), fmt.Sprintf("%s_%s_c", containerID[0:12-len(ifname)], ifname)
 	}
+	if len(ifname) > 12 {
+		return hashedNicName(containerID, ifname)
+	}
 	return fmt.Sprintf("%s_%s_h", containerID[0:12-len(ifname)], ifname), fmt.Sprintf("%s_%s_c", containerID[0:12-len(ifname)], ifname)
 }
 
