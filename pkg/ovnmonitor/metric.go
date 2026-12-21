@@ -1,6 +1,9 @@
 package ovnmonitor
 
 import (
+	"sync"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
@@ -507,7 +510,66 @@ var (
 			"db_name",
 		},
 	)
+
+	dbMetrics      = &metricGroup{gauges: []*prometheus.GaugeVec{metricDBStatus}}
+	clusterMetrics = &metricGroup{gauges: []*prometheus.GaugeVec{
+		metricClusterEnabled, metricClusterRole, metricClusterStatus, metricClusterTerm,
+		metricClusterLeaderSelf, metricClusterVoteSelf, metricClusterElectionTimer,
+		metricClusterNotCommittedEntryCount, metricClusterNotAppliedEntryCount,
+		metricClusterLogIndexStart, metricClusterLogIndexNext,
+		metricClusterInConnTotal, metricClusterOutConnTotal,
+		metricClusterInConnErrTotal, metricClusterOutConnErrTotal,
+		metricClusterPeerNextIndex, metricClusterPeerMatchIndex,
+		metricClusterNextIndex, metricClusterMatchIndex,
+		metricClusterPeerInConnInfo, metricClusterPeerOutConnInfo, metricClusterPeerCount,
+	}}
 )
+
+// Register each group as one collector so a scrape sees a single completed poll.
+type metricGroup struct {
+	mu         sync.RWMutex
+	gauges     []*prometheus.GaugeVec
+	validUntil time.Time
+}
+
+func (g *metricGroup) Describe(ch chan<- *prometheus.Desc) {
+	for _, gauge := range g.gauges {
+		gauge.Describe(ch)
+	}
+}
+
+func (g *metricGroup) Collect(ch chan<- prometheus.Metric) {
+	g.collectAt(ch, time.Now())
+}
+
+func (g *metricGroup) collectAt(ch chan<- prometheus.Metric, now time.Time) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if !now.Before(g.validUntil) {
+		return
+	}
+	for _, gauge := range g.gauges {
+		gauge.Collect(ch)
+	}
+}
+
+func (g *metricGroup) replace(validUntil time.Time, populate func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	// Reset detaches the old gauges. Prometheus may still be encoding the
+	// references sent by Collect, so populate fresh gauges even for unchanged labels.
+	for _, gauge := range g.gauges {
+		gauge.Reset()
+	}
+	if populate != nil {
+		populate()
+	}
+	g.validUntil = validUntil
+}
+
+func (g *metricGroup) Reset() {
+	g.replace(time.Time{}, nil)
+}
 
 func registerOvnMetrics() {
 	metrics.Registry.MustRegister(metricOvnHealthyStatus)
@@ -515,7 +577,7 @@ func registerOvnMetrics() {
 	metrics.Registry.MustRegister(metricRequestErrorNums)
 	metrics.Registry.MustRegister(metricLogFileSize)
 	metrics.Registry.MustRegister(metricDBFileSize)
-	metrics.Registry.MustRegister(metricDBStatus)
+	metrics.Registry.MustRegister(dbMetrics)
 
 	metrics.Registry.MustRegister(metricChassisInfo)
 	metrics.Registry.MustRegister(metricLogicalSwitchInfo)
@@ -526,29 +588,5 @@ func registerOvnMetrics() {
 	metrics.Registry.MustRegister(metricLogicalSwitchPortInfo)
 	metrics.Registry.MustRegister(metricLogicalSwitchPortTunnelKey)
 
-	metrics.Registry.MustRegister(metricClusterEnabled)
-	metrics.Registry.MustRegister(metricClusterRole)
-	metrics.Registry.MustRegister(metricClusterStatus)
-	metrics.Registry.MustRegister(metricClusterTerm)
-
-	metrics.Registry.MustRegister(metricClusterLeaderSelf)
-	metrics.Registry.MustRegister(metricClusterVoteSelf)
-	metrics.Registry.MustRegister(metricClusterElectionTimer)
-	metrics.Registry.MustRegister(metricClusterNotCommittedEntryCount)
-	metrics.Registry.MustRegister(metricClusterNotAppliedEntryCount)
-
-	metrics.Registry.MustRegister(metricClusterLogIndexStart)
-	metrics.Registry.MustRegister(metricClusterLogIndexNext)
-	metrics.Registry.MustRegister(metricClusterInConnTotal)
-	metrics.Registry.MustRegister(metricClusterOutConnTotal)
-	metrics.Registry.MustRegister(metricClusterInConnErrTotal)
-	metrics.Registry.MustRegister(metricClusterOutConnErrTotal)
-
-	metrics.Registry.MustRegister(metricClusterPeerNextIndex)
-	metrics.Registry.MustRegister(metricClusterPeerMatchIndex)
-	metrics.Registry.MustRegister(metricClusterNextIndex)
-	metrics.Registry.MustRegister(metricClusterMatchIndex)
-	metrics.Registry.MustRegister(metricClusterPeerInConnInfo)
-	metrics.Registry.MustRegister(metricClusterPeerOutConnInfo)
-	metrics.Registry.MustRegister(metricClusterPeerCount)
+	metrics.Registry.MustRegister(clusterMetrics)
 }

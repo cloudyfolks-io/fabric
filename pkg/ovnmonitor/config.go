@@ -55,7 +55,7 @@ type Configuration struct {
 
 func ParseFlags() (*Configuration, error) {
 	var (
-		argPollTimeout   = pflag.Int("ovs.timeout", 2, "Timeout on JSON-RPC requests to OVN.")
+		argPollTimeout   = pflag.Int("ovs.timeout", 2, "Timeout in seconds for OVN JSON-RPC requests and each monitor command (minimum one second for commands).")
 		argPollInterval  = pflag.Int("ovs.poll-interval", 30, "The minimum interval (in seconds) between collections from OVN server.")
 		argEnableMetrics = pflag.Bool("enable-metrics", true, "Whether to support metrics query")
 		argSecureServing = pflag.Bool("secure-serving", false, "Whether to serve metrics securely")

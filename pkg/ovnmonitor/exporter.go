@@ -2,7 +2,6 @@ package ovnmonitor
 
 import (
 	"os"
-	"os/exec"
 	"sync"
 	"time"
 
@@ -19,8 +18,6 @@ const metricNamespace = "kube_ovn"
 var (
 	appName       = "ovn-monitor"
 	tryConnectCnt = 0
-	checkNbDbCnt  = 0
-	checkSbDbCnt  = 0
 )
 
 type Exporter struct {
@@ -140,17 +137,13 @@ func (e *Exporter) ovnMetricsUpdate() {
 		e.exportOvnLogFileSizeGauge()
 		e.exportOvnDBFileSizeGauge()
 		e.exportOvnRequestErrorGauge()
-		e.exportOvnDBStatusGauge()
+		e.exportOvnDBStatusGauge(e.getDBStatus)
 
 		e.exportOvnChassisGauge()
 		e.exportLogicalSwitchGauge()
 		e.exportLogicalSwitchPortGauge()
 
-		if e.exportOvnClusterEnableGauge() {
-			e.exportOvnClusterInfoGauge()
-		} else {
-			resetOvnClusterMetrics()
-		}
+		e.exportOvnClusterMetrics(e.getClusterEnableState, e.getClusterInfo)
 
 		time.Sleep(time.Duration(e.pollInterval) * time.Second)
 	}
@@ -236,71 +229,62 @@ func (e *Exporter) exportLogicalSwitchPortGauge() {
 	e.setLogicalSwitchPortInfoMetric()
 }
 
-func (e *Exporter) exportOvnClusterEnableGauge() bool {
-	metricClusterEnabled.Reset()
-	isClusterEnabled, err := getClusterEnableState(e.Client.Database.Northbound.File.Data.Path)
+// Age samples from the start of the reads. Allow a missed refresh but expire
+// the snapshot even if an external command stalls elsewhere in the poll loop.
+func (e *Exporter) metricTTL() time.Duration {
+	return 2 * time.Duration(max(1, e.pollInterval)+max(1, e.timeout)) * time.Second
+}
+
+func (e *Exporter) exportOvnClusterMetrics(enabled func(string) (bool, error), info func(string) (*OVNDBClusterStatus, error)) {
+	validUntil := time.Now().Add(e.metricTTL())
+	path := e.Client.Database.Northbound.File.Data.Path
+	isClusterEnabled, err := enabled(path)
 	if err != nil {
 		klog.Errorf("failed to get output of cluster status: %v", err)
+		clusterMetrics.Reset()
+		return
 	}
+	var value float64
+	statuses := make(map[string]*OVNDBClusterStatus, 2)
 	if isClusterEnabled {
-		metricClusterEnabled.WithLabelValues(e.Client.System.Hostname, e.Client.Database.Northbound.File.Data.Path).Set(1)
-	} else {
-		metricClusterEnabled.WithLabelValues(e.Client.System.Hostname, e.Client.Database.Northbound.File.Data.Path).Set(0)
-	}
-	return isClusterEnabled
-}
-
-func (e *Exporter) exportOvnClusterInfoGauge() {
-	resetOvnClusterMetrics()
-	dbList := []string{ovnnb.DatabaseName, ovnsb.DatabaseName}
-	for _, database := range dbList {
-		clusterStatus, err := getClusterInfo(database)
-		if err != nil {
-			klog.Errorf("Failed to get Cluster Info for database %s: %v", database, err)
-			return
+		value = 1
+		for _, database := range []string{ovnnb.DatabaseName, ovnsb.DatabaseName} {
+			status, err := info(database)
+			if err != nil {
+				klog.Errorf("Failed to get Cluster Info for database %s: %v", database, err)
+				continue
+			}
+			statuses[database] = status
 		}
-		e.setOvnClusterInfoMetric(clusterStatus, database)
 	}
+	clusterMetrics.replace(validUntil, func() {
+		metricClusterEnabled.WithLabelValues(e.Client.System.Hostname, path).Set(value)
+		for database, status := range statuses {
+			e.setOvnClusterInfoMetric(status, database)
+		}
+	})
 }
 
-func (e *Exporter) exportOvnDBStatusGauge() {
-	metricDBStatus.Reset()
-	dbList := []string{ovnnb.DatabaseName, ovnsb.DatabaseName}
-	for _, database := range dbList {
-		ok, err := getDBStatus(database)
+// Observing a storage error must never run database recovery. Both
+// databases remain independently observable throughout an incident.
+func (e *Exporter) exportOvnDBStatusGauge(read func(string) (bool, error)) {
+	validUntil := time.Now().Add(e.metricTTL())
+	statuses := make(map[string]float64, 2)
+	for _, database := range []string{ovnnb.DatabaseName, ovnsb.DatabaseName} {
+		ok, err := read(database)
 		if err != nil {
 			klog.Errorf("Failed to get DB status for %s: %v", database, err)
-			return
+			continue
 		}
 		if ok {
-			metricDBStatus.WithLabelValues(e.Client.System.Hostname, database).Set(1)
+			statuses[database] = 1
 		} else {
-			metricDBStatus.WithLabelValues(e.Client.System.Hostname, database).Set(0)
-
-			switch database {
-			case ovnnb.DatabaseName:
-				checkNbDbCnt++
-				if checkNbDbCnt < 6 {
-					klog.Warningf("Failed to get OVN NB DB status for %v times", checkNbDbCnt)
-					return
-				}
-				klog.Warningf("Failed to get OVN NB DB status for %v times, ready to restore OVN DB", checkNbDbCnt)
-				checkNbDbCnt = 0
-			case ovnsb.DatabaseName:
-				checkSbDbCnt++
-				if checkSbDbCnt < 6 {
-					klog.Warningf("Failed to get OVN SB DB status for %v times", checkSbDbCnt)
-					return
-				}
-				klog.Warningf("Failed to get OVN SB DB status for %v times, ready to restore OVN DB", checkSbDbCnt)
-				checkSbDbCnt = 0
-			}
-
-			output, err := exec.Command("/bin/bash", "/fabric/restore-ovn-nb-db.sh").CombinedOutput()
-			if err != nil {
-				klog.Errorf("Failed to restore OVN DB, err %v", err)
-			}
-			klog.Infof("restore OVN DB %v, process output %v", database, string(output))
+			statuses[database] = 0
 		}
 	}
+	dbMetrics.replace(validUntil, func() {
+		for database, status := range statuses {
+			metricDBStatus.WithLabelValues(e.Client.System.Hostname, database).Set(status)
+		}
+	})
 }
