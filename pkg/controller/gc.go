@@ -488,7 +488,8 @@ func (c *Controller) markAndCleanLSP() error {
 				continue
 			}
 			if key := lsp.ExternalIDs["pod"]; key != "" {
-				c.ipam.ReleaseAddressByPod(key, ipCR.Spec.Subnet)
+				// only this NIC: the pod's other attachments in the subnet are still in use
+				c.ipam.ReleaseAddressByNic(key, lsp.Name, ipCR.Spec.Subnet)
 			}
 		} else {
 			klog.Infof("gc skip reserved ip %s", ipCR.Name)

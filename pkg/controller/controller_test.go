@@ -274,6 +274,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	switchLBRuleInformer := fabricInformerFactory.Fabric().V1().SwitchLBRules()
 	loadBalancerPoolInformer := fabricInformerFactory.Fabric().V1().LoadBalancerPools()
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
+	vipInformer := fabricInformerFactory.Fabric().V1().Vips()
 	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
 	ovnDnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnDnatRules()
 	ovnFipInformer := fabricInformerFactory.Fabric().V1().OvnFips()
@@ -323,6 +324,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		dnsZoneKeyMutex:         keymutex.NewHashed(0),
 		addOrUpdateDNSZoneQueue: newTypedRateLimitingQueue[string]("AddOrUpdateDNSZone", nil),
 		delDNSZoneQueue:         newTypedRateLimitingQueue[string]("DeleteDNSZone", nil),
+		virtualIpsLister:        vipInformer.Lister(),
 		ovnEipsLister:           ovnEipInformer.Lister(),
 		ovnEipSynced:            alwaysReady,
 		ovnDnatRulesLister:      ovnDnatRuleInformer.Lister(),

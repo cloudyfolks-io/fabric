@@ -1280,10 +1280,19 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				continue
 			}
 			ipCR, err := c.ipsLister.Get(portName)
-			if err != nil {
+			if k8serrors.IsNotFound(err) {
+				// the cache may lag behind: release the allocation only once the IP CR is known to be gone
+				ipCR, err = c.config.FabricClient.FabricV1().IPs().Get(context.Background(), portName, metav1.GetOptions{})
 				if k8serrors.IsNotFound(err) {
+					for _, name := range c.releaseNicAddresses(podKey, portName) {
+						changed = true
+						released = append(released, fmt.Sprintf("ipam=%s subnet=%s", portName, name))
+						c.updateSubnetStatusQueue.Add(name)
+					}
 					continue
 				}
+			}
+			if err != nil {
 				klog.Errorf("failed to get ip %s, %v", portName, err)
 				return err
 			}
@@ -1341,6 +1350,23 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 	}
 	return nil
+}
+
+// releaseNicAddresses releases what the pod key holds for one NIC, in whichever subnet it was
+// allocated from, and returns those subnets.
+func (c *Controller) releaseNicAddresses(podKey, nicName string) []string {
+	var subnets []string
+	for _, address := range c.ipam.GetPodAddress(podKey) {
+		name := address.Subnet.Name
+		c.ipam.ReleaseMatchingPodAddresses(podKey, name, func(nic string) bool {
+			if nic != nicName {
+				return false
+			}
+			subnets = append(subnets, name)
+			return true
+		})
+	}
+	return subnets
 }
 
 func (c *Controller) handleUpdatePodSecurity(key string) error {
