@@ -93,6 +93,305 @@ with a different `Cluster ID`. To recover:
    the existing cluster.
 4. Kick the member it left behind, if `stale` reports one.
 
+## When ovn-central refuses to start
+
+At start the pod checks both databases. When it cannot repair one without
+risking data, it exits with an `ERROR!` line, changes nothing and restarts in a
+loop. Find the line with:
+
+```bash
+kubectl -n kube-system logs <ovn-central pod> -c ovn-central | grep -E 'ERROR|ovsdb-tool:'
+```
+
+The text below is for the northbound database. For the southbound one, use
+`ovnsb`, `OVN_Southbound`, `sb` and port `6644` in place of `ovnnb`,
+`OVN_Northbound`, `nb` and `6643`.
+
+The shell commands on database files, `ovs-appctl` and `ovsdb-client` were run
+against the Fabric image with OVS 3.5, on a three-member cluster over `tcp:`
+in containers. The `kubectl` commands, the helper pod and TLS were not run.
+
+### Work on the files of one master
+
+The crashing pod runs no database server, so its files are not in use. Open a
+shell on them with a helper pod on that node:
+
+```bash
+image=$(kubectl -n kube-system get deploy ovn-central -o jsonpath='{.spec.template.spec.containers[0].image}')
+kubectl -n kube-system apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ovn-db-helper
+spec:
+  nodeName: <node>
+  restartPolicy: Never
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: helper
+      image: $image
+      command: ["sleep", "3600"]
+      securityContext:
+        runAsUser: 0
+      volumeMounts:
+        - name: ovn
+          mountPath: /etc/ovn
+  volumes:
+    - name: ovn
+      hostPath:
+        path: /etc/origin/ovn
+EOF
+kubectl -n kube-system exec -it ovn-db-helper -- bash
+```
+
+In that shell, **always copy the files first**, and run every later command
+from the same directory:
+
+```bash
+cd /etc/ovn
+d=recovery-$(date +%Y%m%d-%H%M%S); mkdir $d; cp -a ovn?b_db.* $d/
+```
+
+When you are done, give the files back to ovn-central:
+
+```bash
+chown -R 65534:65534 /etc/ovn
+```
+
+Then leave the shell, delete the helper pod, and delete the ovn-central pod of
+that node so that it starts again at once.
+
+### Kick a member before it joins as new
+
+Several cases below remove the files of a member. Remove its old server ID
+first, in the ovn-central pod of the leader (label `ovn-nb-leader=true`):
+
+```bash
+ovs-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound
+ovs-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/kick OVN_Northbound "tcp:[<node IP>]:6643"
+```
+
+With TLS the address starts with `ssl:`. Use it as `cluster/status` prints it.
+
+### Damaged member, healthy quorum, no usable header
+
+```
+ERROR! cannot rebuild OVN_Northbound without a raft header and peers; keeping /etc/ovn/ovnnb_db.db unchanged
+ERROR! raft header /etc/ovn/ovnnb_db.hdr has an invalid cluster or server ID; keeping /etc/ovn/ovnnb_db.db unchanged
+```
+
+The database is damaged, and the header backup that would rebuild it is
+missing or broken. The other members hold all data. Write a new header from the
+damaged file, which keeps the server ID:
+
+```bash
+ovsdb-tool db-raft-header ovnnb_db.db > /tmp/hdr && cp /tmp/hdr ovnnb_db.hdr
+```
+
+The pod then rebuilds the database by itself. If `db-raft-header` fails, kick
+the member (above) and remove its files, so that it joins as a new member:
+
+```bash
+rm ovnnb_db.db ovnnb_db.hdr
+```
+
+### Unreadable database
+
+```
+ERROR! /etc/ovn/ovnnb_db.db is not a readable OVN_Northbound database (found: none); keeping it unchanged
+```
+
+The start of the file is damaged, or another file is in its place. If the other
+members are healthy and `ovnnb_db.hdr` exists, move the file away. The pod
+rejoins from the header:
+
+```bash
+mv ovnnb_db.db $d/ovnnb_db.db.unreadable
+```
+
+Without a header, kick the member first and remove its files as above.
+
+### Damaged member, no quorum
+
+```
+only 1 of 2 required nb peers are reachable
+ERROR! no live nb cluster with quorum is reachable; keeping /etc/ovn/ovnnb_db.db unchanged
+```
+
+The member can only be rebuilt from a working cluster, and too few of the
+others run. Bring them back, then delete this pod. It rebuilds itself. No file
+command is needed.
+
+If the other members are lost for good, recover from the best copy. Stop
+ovn-central (`kubectl -n kube-system scale deploy ovn-central --replicas=0`),
+open a helper on each master that still has files, copy them, and check each:
+
+```bash
+ovsdb-tool check-cluster ovnnb_db.db && echo check-ok
+```
+
+On the master with the newest copy that passes, turn it into a backup file and
+continue with [Restore](#backup-and-restore):
+
+```bash
+ovsdb-tool cluster-to-standalone $d/ovnnb_db.backup ovnnb_db.db
+```
+
+Changes that only the lost members had are gone. If no copy passes, see the
+next two cases for cutting a damaged record off a copy.
+
+### Damaged single-node database
+
+```
+ERROR! cannot rebuild OVN_Northbound without a raft header and peers; keeping /etc/ovn/ovnnb_db.db unchanged
+```
+
+There is no other member to copy from. Restore from a backup if you have one.
+If not, salvage the records before the damaged one. **Every change from the
+damaged record on is lost.** The `ovsdb-tool:` line above the error gives a
+byte offset. On a copy, cut the file in front of that record:
+
+```bash
+cp ovnnb_db.db $d/work.db
+ovsdb-tool check-cluster $d/work.db
+m=$(ovsdb-tool check-cluster $d/work.db 2>&1 | sed -nE 's/.* bytes starting at offset ([0-9]+) .*/\1/p')
+n=$(grep -abo '^OVSDB CLUSTER ' $d/work.db | awk -F: -v m="$m" '$1<m{s=$1} END{print s}')
+echo "cut at $n, records dropped: $(tail -c +$((n+1)) $d/work.db | grep -ac '^OVSDB CLUSTER ')"
+truncate -s "$n" $d/work.db
+ovsdb-tool check-cluster $d/work.db && echo check-ok
+```
+
+If the message is `parse error at offset N in header line` instead, use `n=N`.
+If the check passes, or fails only with `all logs are empty`, make a new
+database from the copy:
+
+```bash
+ovsdb-tool cluster-to-standalone $d/ovnnb_db.backup $d/work.db
+rm ovnnb_db.db ovnnb_db.hdr
+ovsdb-tool create-cluster ovnnb_db.db $d/ovnnb_db.backup "tcp:[<node IP>]:6643"
+```
+
+`all logs are empty` means that the cut removed every change since the last
+compaction. What is left is the state at that compaction.
+
+### Damaged tail on all members after a power cut
+
+```
+ovsdb-tool: syntax error: /etc/ovn/ovnnb_db.db: parse error at offset 20989 in header line "..."
+ERROR! no live nb cluster with quorum is reachable; keeping /etc/ovn/ovnnb_db.db unchanged
+```
+
+or, with a last record that has its full length but wrong content:
+
+```
+ovsdb-tool: syntax error: /etc/ovn/ovnnb_db.db: 20 bytes starting at offset 21896 have SHA-1 hash ... but should have hash ...
+ERROR! no live nb cluster with quorum is reachable; keeping /etc/ovn/ovnnb_db.db unchanged
+```
+
+Every member stopped in the middle of a write, so none can start and serve the
+others. A tail of zeros, or a last record that is only cut short, does not stop
+the start. Repair **every member**, each on its own helper.
+
+For `parse error`:
+
+```bash
+cp ovnnb_db.db $d/work.db
+n=$(ovsdb-tool check-cluster $d/work.db 2>&1 | sed -nE 's/.*parse error at offset ([0-9]+) in header line.*/\1/p')
+echo "records after the damage: $(tail -c +$((n+1)) $d/work.db | grep -ac '^OVSDB CLUSTER ')"
+```
+
+This must print `0`. For `SHA-1 hash`:
+
+```bash
+cp ovnnb_db.db $d/work.db
+m=$(ovsdb-tool check-cluster $d/work.db 2>&1 | sed -nE 's/.* bytes starting at offset ([0-9]+) .*/\1/p')
+n=$(grep -abo '^OVSDB CLUSTER ' $d/work.db | awk -F: -v m="$m" '$1<m{s=$1} END{print s}')
+echo "records from the damage on: $(tail -c +$((n+1)) $d/work.db | grep -ac '^OVSDB CLUSTER ')"
+```
+
+This must print `1`. A higher number means that the damage is not only at the
+end: do not cut, and recover from the best copy (no quorum, above). Otherwise
+cut the copy and install it:
+
+```bash
+truncate -s "$n" $d/work.db
+ovsdb-tool check-cluster $d/work.db && echo check-ok && cp $d/work.db ovnnb_db.db
+```
+
+### Header does not match the file or the cluster
+
+```
+ERROR! raft header /etc/ovn/ovnnb_db.hdr does not belong to /etc/ovn/ovnnb_db.db; keeping both unchanged
+ERROR! raft header cluster ID <old> does not match live cluster ID <live>; keeping /etc/ovn/ovnnb_db.db unchanged
+```
+
+Compare the file, the header and the running cluster:
+
+```bash
+ovsdb-tool db-cid ovnnb_db.db
+ovsdb-tool db-sid ovnnb_db.db
+grep -E 'cluster_id|server_id' ovnnb_db.hdr
+```
+
+and in the pod of the leader:
+
+```bash
+ovs-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/cid OVN_Northbound
+```
+
+If `db-cid` equals the cluster ID of the leader, only the header is stale.
+Replace it, and the pod rebuilds the database:
+
+```bash
+ovsdb-tool db-raft-header ovnnb_db.db > /tmp/hdr && cp /tmp/hdr ovnnb_db.hdr
+```
+
+If `db-cid` differs, the file is from another cluster (see "A master starts a
+new cluster"). Kick this node's address if the leader lists it, then:
+
+```bash
+rm ovnnb_db.db ovnnb_db.hdr
+```
+
+### First master, unusable header, no live cluster
+
+```
+ERROR! /etc/ovn/ovnnb_db.hdr is unusable, no live cluster is reachable and this node would create a new cluster; keeping it, remove it by hand only if no cluster exists
+```
+
+The first master has no database, and its header cannot rebuild one. Without
+another member to join, it would start a second, empty cluster. Start
+ovn-central on the other masters, then delete this pod. It joins them.
+
+It can join under a new server ID, and then the leader lists two members with
+its address. Kick the old one by server ID. The live ID is the one that this
+pod reports:
+
+```bash
+# in the pod of the first master
+ovs-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/sid OVN_Northbound
+# in the pod of the leader
+ovs-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/status OVN_Northbound
+ovs-appctl -t /var/run/ovn/ovnnb_db.ctl cluster/kick OVN_Northbound <old server ID>
+```
+
+If no cluster exists on any master, [restore](#backup-and-restore) from a
+backup. Only if there is none and you accept empty databases: stop ovn-central,
+and on **every master** copy and then remove both databases and both headers.
+Removing only one database leaves the other one without a quorum.
+
+```bash
+rm -f ovn?b_db.db ovn?b_db.hdr
+```
+
+### Other errors
+
+These were not reproduced. `failed to create a clean ... member` and `failed to
+install the rebuilt database` leave the original in place: check free space on
+the node and delete the pod. `cannot determine the storage model` means that
+`ovsdb-tool` cannot read the file: treat it as an unreadable database.
+
 ## Election timer
 
 The Fabric image uses a 5000 ms raft election timer (OVN upstream uses
@@ -124,9 +423,34 @@ ovn-central mounts at `/var/run/tls`; `tcp:` without).
 The output is a standalone database. Check a backup with
 `ovsdb-tool db-name` and `ovsdb-tool show-log`.
 
-To restore after losing every member, stop ovn-central on all masters, create
-a new cluster from the backup on the first master
-(`ovsdb-tool create-cluster /etc/ovn/ovnnb_db.db ovnnb_db.backup <local raft address>`,
-the same for SB), remove `/etc/origin/ovn` on the other masters and start
-them so they join. The SB can also be left empty: ovn-northd rebuilds it from
-the NB, and ovn-controller registers every chassis again.
+### Restore after losing every member
+
+Stop ovn-central on all masters
+(`kubectl -n kube-system scale deploy ovn-central --replicas=0`). Open a helper
+pod (see "Work on the files of one master") on each master.
+
+1. On every master, copy the files, then remove both databases **and both
+   headers**. A header that stays makes the node try to rejoin the old cluster.
+
+   ```bash
+   cd /etc/ovn
+   d=recovery-$(date +%Y%m%d-%H%M%S); mkdir $d; cp -a ovn?b_db.* $d/
+   rm -f ovn?b_db.db ovn?b_db.hdr
+   ```
+
+2. On the first master in `NODE_IPS`, put the backup file in `/etc/ovn` (for
+   example `kubectl cp`), and create the new cluster from it:
+
+   ```bash
+   ovsdb-tool db-name ovnnb_db.backup
+   ovsdb-tool create-cluster ovnnb_db.db ovnnb_db.backup "tcp:[<node IP>]:6643"
+   chown -R 65534:65534 /etc/ovn
+   ```
+
+   For SB, use `ovnsb_db.backup` and port `6644`, or leave it out: the SB then
+   starts empty, ovn-northd rebuilds it from the NB, and ovn-controller
+   registers every chassis again. `check-cluster` reports `all logs are empty` for the new file
+   until the server has started. That is expected.
+
+3. Scale ovn-central up again. The first master starts the new cluster and the
+   others join it.
