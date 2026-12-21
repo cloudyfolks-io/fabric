@@ -264,7 +264,7 @@ func (c *Controller) gcVip() error {
 }
 
 func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
-	if _, ok := c.ipam.Subnets[ip.Spec.Subnet]; !ok {
+	if _, ok := c.ipam.GetSubnet(ip.Spec.Subnet); !ok {
 		return false, nil
 	}
 
