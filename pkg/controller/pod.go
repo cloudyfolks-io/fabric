@@ -2608,11 +2608,21 @@ func appendCheckPodNetToDel(c *Controller, pod *v1.Pod, ownerRefName, ownerRefKi
 
 	case util.KindVirtualMachineInstance:
 		vm, err := c.config.KubevirtClient.VirtualMachine(pod.Namespace).Get(context.Background(), ownerRefName, metav1.GetOptions{})
-		if err != nil {
-			if k8serrors.IsNotFound(err) {
+		if k8serrors.IsNotFound(err) {
+			// a VMI without a VirtualMachine owns its address itself
+			vmi, vmiErr := c.config.KubevirtClient.VirtualMachineInstance(pod.Namespace).Get(context.Background(), ownerRefName, metav1.GetOptions{})
+			if k8serrors.IsNotFound(vmiErr) || vmiErr == nil && !vmi.DeletionTimestamp.IsZero() {
 				klog.Infof("VirtualMachine %s is not found", ownerRefName)
 				return true, nil, nil
 			}
+			if vmiErr != nil {
+				klog.Errorf("failed to get VirtualMachineInstance %s, %v", ownerRefName, vmiErr)
+				return false, nil, vmiErr
+			}
+			ownerRefAnnotations = vmi.Annotations
+			break
+		}
+		if err != nil {
 			klog.Errorf("failed to get VirtualMachine %s, %v", ownerRefName, err)
 			return false, nil, err
 		}
