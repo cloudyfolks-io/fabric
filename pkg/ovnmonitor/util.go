@@ -1,6 +1,7 @@
 package ovnmonitor
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -84,7 +85,10 @@ func getClusterEnableState(dbName string) (bool, error) {
 	cmd := exec.Command("ovsdb-tool", "db-is-clustered", dbName) // #nosec G204
 	_, err := cmd.CombinedOutput()
 	if err != nil {
-		klog.Error(err)
+		// ovsdb-tool uses exit 2 for a non-clustered database and 1 for an error.
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 2 {
+			return false, nil
+		}
 		return false, err
 	}
 	return true, nil
@@ -160,76 +164,92 @@ func getClusterInfo(dbName string) (*OVNDBClusterStatus, error) {
 		return nil, fmt.Errorf("failed to retrieve cluster/status info for database %s: %w", dbName, err)
 	}
 
-	clusterStatus := &OVNDBClusterStatus{}
+	return parseClusterInfo(output)
+}
+
+// Parse a complete cluster/status reply before publishing it. A joining
+// server may have no cluster ID yet, and an empty Connections line is valid.
+func parseClusterInfo(output string) (*OVNDBClusterStatus, error) {
+	c := &OVNDBClusterStatus{}
+	var sawConnections bool
 	for line := range strings.SplitSeq(output, "\n") {
-		idx := strings.Index(line, ":")
-		if idx == -1 {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
 			continue
 		}
-		switch line[:idx] {
-		case "Cluster ID":
-
-			clusterStatus.cid = strings.Trim(strings.Fields(line[idx+2:])[1], "()")
-		case "Server ID":
-			clusterStatus.sid = strings.Trim(strings.Fields(line[idx+2:])[1], "()")
-		case "Status":
-			clusterStatus.status = line[idx+2:]
-		case "Role":
-			clusterStatus.role = line[idx+2:]
-		case "Term":
-			if value, err := strconv.ParseFloat(line[idx+2:], 64); err == nil {
-				clusterStatus.term = value
+		value = strings.TrimSpace(value)
+		switch key {
+		case "Cluster ID", "Server ID":
+			if key == "Cluster ID" && value == "not yet known" {
+				c.cid = value
+				continue
 			}
+			_, id, found := strings.Cut(value, "(")
+			id, closed := strings.CutSuffix(id, ")")
+			if !found || !closed || id == "" {
+				return nil, fmt.Errorf("invalid %s in cluster/status", key)
+			}
+			if key == "Cluster ID" {
+				c.cid = id
+			} else {
+				c.sid = id
+			}
+		case "Status":
+			c.status = value
+		case "Role":
+			c.role = value
 		case "Leader":
-			clusterStatus.leader = line[idx+2:]
+			c.leader = value
 		case "Vote":
-			clusterStatus.vote = line[idx+2:]
-		case "Election timer":
-			if value, err := strconv.ParseFloat(line[idx+2:], 64); err == nil {
-				clusterStatus.electionTimer = value
+			c.vote = value
+		case "Term", "Election timer", "Entries not yet committed", "Entries not yet applied":
+			if key == "Election timer" {
+				// The leader may append "(changing to ...)".
+				value, _, _ = strings.Cut(value, " ")
+			}
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid %s in cluster/status: %w", key, err)
+			}
+			switch key {
+			case "Term":
+				c.term = float64(n)
+			case "Election timer":
+				c.electionTimer = float64(n)
+			case "Entries not yet committed":
+				c.logNotCommitted = float64(n)
+			case "Entries not yet applied":
+				c.logNotApplied = float64(n)
 			}
 		case "Log":
-
-			values := strings.Split(strings.Trim(line[idx+2:], "[]"), ", ")
-			if value, err := strconv.ParseFloat(values[0], 64); err == nil {
-				clusterStatus.logIndexStart = value
+			left, right, found := strings.Cut(value, ",")
+			start, errStart := strconv.ParseUint(strings.TrimPrefix(left, "["), 10, 64)
+			next, errNext := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(right), "]"), 10, 64)
+			if !found || errStart != nil || errNext != nil || !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
+				return nil, errors.New("invalid log range in cluster/status")
 			}
-			if value, err := strconv.ParseFloat(values[1], 64); err == nil {
-				clusterStatus.logIndexNext = value
-			}
-		case "Entries not yet committed":
-			if value, err := strconv.ParseFloat(line[idx+2:], 64); err == nil {
-				clusterStatus.logNotCommitted = value
-			}
-		case "Entries not yet applied":
-			if value, err := strconv.ParseFloat(line[idx+2:], 64); err == nil {
-				clusterStatus.logNotApplied = value
-			}
+			c.logIndexStart = float64(start)
+			c.logIndexNext = float64(next)
 		case "Connections":
-
-			if len(line[idx+1:]) != 0 {
-				var connIn, connOut, connInErr, connOutErr float64
-				for conn := range strings.FieldsSeq(line[idx+2:]) {
-					switch {
-					case strings.HasPrefix(conn, "->"):
-						connOut++
-					case strings.HasPrefix(conn, "<-"):
-						connIn++
-					case strings.HasPrefix(conn, "(->"):
-						connOutErr++
-					case strings.HasPrefix(conn, "(<-"):
-						connInErr++
-					}
+			sawConnections = true
+			for conn := range strings.FieldsSeq(value) {
+				switch {
+				case strings.HasPrefix(conn, "->"):
+					c.connOut++
+				case strings.HasPrefix(conn, "<-"):
+					c.connIn++
+				case strings.HasPrefix(conn, "(->"):
+					c.connOutErr++
+				case strings.HasPrefix(conn, "(<-"):
+					c.connInErr++
 				}
-				clusterStatus.connIn = connIn
-				clusterStatus.connOut = connOut
-				clusterStatus.connInErr = connInErr
-				clusterStatus.connOutErr = connOutErr
 			}
 		}
 	}
-
-	return clusterStatus, nil
+	if c.cid == "" || c.sid == "" || c.status == "" || c.role == "" || !sawConnections {
+		return nil, errors.New("incomplete cluster/status reply")
+	}
+	return c, nil
 }
 
 func (e *Exporter) setOvnClusterInfoMetric(c *OVNDBClusterStatus, dbName string) {
@@ -311,23 +331,4 @@ func resetLogicalSwitchMetrics() {
 func resetLogicalSwitchPortMetrics() {
 	metricLogicalSwitchPortInfo.Reset()
 	metricLogicalSwitchPortTunnelKey.Reset()
-}
-
-func resetOvnClusterMetrics() {
-	metricClusterRole.Reset()
-	metricClusterStatus.Reset()
-	metricClusterTerm.Reset()
-	metricClusterLeaderSelf.Reset()
-	metricClusterVoteSelf.Reset()
-
-	metricClusterElectionTimer.Reset()
-	metricClusterNotCommittedEntryCount.Reset()
-	metricClusterNotAppliedEntryCount.Reset()
-	metricClusterLogIndexStart.Reset()
-	metricClusterLogIndexNext.Reset()
-
-	metricClusterInConnTotal.Reset()
-	metricClusterOutConnTotal.Reset()
-	metricClusterInConnErrTotal.Reset()
-	metricClusterOutConnErrTotal.Reset()
 }
