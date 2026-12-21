@@ -265,6 +265,17 @@ func (c *Controller) handleResetOvnEip(key string) error {
 func (c *Controller) handleDelOvnEip(eip *fabricv1.OvnEip) error {
 	klog.Infof("handle del ovn eip %s (without finalizer)", eip.Name)
 
+	// everything below works by name: it must not hit an eip that was created again
+	_, err := c.config.FabricClient.FabricV1().OvnEips().Get(context.Background(), eip.Name, metav1.GetOptions{})
+	if err == nil {
+		klog.Infof("ovn eip %s has been created again, skip the delete of the old one", eip.Name)
+		return nil
+	}
+	if !k8serrors.IsNotFound(err) {
+		klog.Errorf("failed to get ovn eip %s, %v", eip.Name, err)
+		return err
+	}
+
 	// the object is gone, so only rules that recorded its address count
 	nat, err := c.getOvnEipNat("", eip.Spec.V4Ip, eip.Spec.V6Ip)
 	if err != nil {

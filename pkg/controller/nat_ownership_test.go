@@ -80,6 +80,27 @@ func TestHandleDelOvnEip_KeepsAddressWhileRuleRecordsIt(t *testing.T) {
 	require.ErrorContains(t, fc.fakeController.handleDelOvnEip(eip), "still being used")
 }
 
+func TestHandleDelOvnEip_LeavesARecreatedEipAlone(t *testing.T) {
+	recreated := &fabricv1.OvnEip{
+		ObjectMeta: metav1.ObjectMeta{Name: "eip", UID: "new"},
+		Spec:       fabricv1.OvnEipSpec{ExternalSubnet: "public", V4Ip: "192.0.2.10"},
+	}
+	fc := newNatOwnershipController(t, &FakeControllerOptions{OvnEips: []*fabricv1.OvnEip{recreated}})
+	c := fc.fakeController
+	require.NoError(t, c.ipam.AddOrUpdateSubnet("public", "192.0.2.0/24", "192.0.2.1", nil))
+	_, _, _, err := c.ipam.GetStaticAddress("eip", "eip", "192.0.2.10", nil, "public", true)
+	require.NoError(t, err)
+
+	old := recreated.DeepCopy()
+	old.UID = "old"
+	require.NoError(t, c.handleDelOvnEip(old))
+	require.Len(t, c.ipam.GetPodAddress("eip"), 1)
+
+	require.NoError(t, c.config.FabricClient.FabricV1().OvnEips().Delete(t.Context(), "eip", metav1.DeleteOptions{}))
+	require.NoError(t, c.handleDelOvnEip(recreated))
+	require.Empty(t, c.ipam.GetPodAddress("eip"))
+}
+
 func dualStackEip() *fabricv1.OvnEip {
 	return &fabricv1.OvnEip{
 		ObjectMeta: metav1.ObjectMeta{Name: "eip"},
@@ -150,6 +171,19 @@ func TestOvnDnatRule_PartialFailureIsRecordedAndDeletable(t *testing.T) {
 	deleting := newNatOwnershipController(t, &FakeControllerOptions{OvnDnatRules: []*fabricv1.OvnDnatRule{got}})
 	deleting.mockOvnClient.EXPECT().LoadBalancerExists("dnat").Return(false, nil)
 	require.NoError(t, deleting.fakeController.handleUpdateOvnDnatRule("dnat"))
+}
+
+func TestOvnDnatRule_DeleteRemovesTheVipWhenTheRouterIsGone(t *testing.T) {
+	now := metav1.Now()
+	fc := newNatOwnershipController(t, &FakeControllerOptions{OvnDnatRules: []*fabricv1.OvnDnatRule{{
+		ObjectMeta: metav1.ObjectMeta{Name: "dnat", DeletionTimestamp: &now, Finalizers: []string{util.FabricControllerFinalizer}},
+		Status:     fabricv1.OvnDnatRuleStatus{Vpc: "vpc", V4Eip: "192.0.2.10", ExternalPort: "22"},
+	}}})
+	fc.mockOvnClient.EXPECT().LoadBalancerExists("dnat").Return(true, nil)
+	fc.mockOvnClient.EXPECT().LogicalRouterExists("vpc").Return(false, nil)
+	fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("dnat", "192.0.2.10:22", true).Return(nil)
+
+	require.NoError(t, fc.fakeController.handleUpdateOvnDnatRule("dnat"))
 }
 
 func TestHandleAddOvnFip_BackfillsV6Status(t *testing.T) {

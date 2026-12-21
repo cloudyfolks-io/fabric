@@ -614,14 +614,19 @@ func (c *Controller) delOvnDnatVips(dnat *fabricv1.OvnDnatRule) error {
 		return err
 	}
 	lrExists, err := c.OVNNbClient.LogicalRouterExists(dnat.Status.Vpc)
-	if err != nil || !lrExists {
+	if err != nil {
 		return err
 	}
 	for _, eip := range []string{dnat.Status.V4Eip, dnat.Status.V6Eip} {
 		if eip == "" || dnat.Status.ExternalPort == "" {
 			continue
 		}
-		if err = c.DelDnatRule(dnat.Status.Vpc, dnat.Name, eip, dnat.Status.ExternalPort); err != nil {
+		if lrExists {
+			err = c.DelDnatRule(dnat.Status.Vpc, dnat.Name, eip, dnat.Status.ExternalPort)
+		} else {
+			err = c.OVNNbClient.LoadBalancerDeleteVip(dnat.Name, net.JoinHostPort(eip, dnat.Status.ExternalPort), true)
+		}
+		if err != nil {
 			return err
 		}
 	}
