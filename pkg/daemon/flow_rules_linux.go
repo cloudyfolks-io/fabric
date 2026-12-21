@@ -14,21 +14,35 @@ import (
 
 const flowKindUnderlayService = "usvc"
 
-func (c *Controller) AddOrUpdateUnderlaySubnetSvcLocalFlowCache(serviceIP string, port uint16, protocol, dstMac, underlayNic, bridgeName, subnetName string) error {
-	inPort, err := c.getPortID(underlayNic)
-	if err != nil {
+func (c *Controller) AddOrUpdateUnderlaySubnetSvcLocalFlowCache(rule LbServiceRules) error {
+	if _, err := rule.flow(c.getPortID); err != nil {
 		return err
 	}
 
-	patchPortName := fmt.Sprintf("patch-localnet.%s-to-br-int", subnetName)
-	outPort, err := c.getPortID(patchPortName)
+	key := buildFlowKey(flowKindUnderlayService, rule.IP, rule.Port, rule.Protocol, "")
+	c.setFlowCache(c.flowCache, rule.BridgeName, key, rule)
+
+	klog.V(5).Infof("updated underlay flow cache for service %s", key)
+	c.requestFlowSync()
+	return nil
+}
+
+// flow resolves the ofports on every call: they change when a port is created again.
+func (rule LbServiceRules) flow(getPortID func(string) (int, error)) (string, error) {
+	inPort, err := getPortID(rule.UnderlayNic)
 	if err != nil {
-		return fmt.Errorf("patch-localnet port %s not ready on bridge %s for underlay service flow %s:%d: %w", patchPortName, bridgeName, serviceIP, port, err)
+		return "", err
 	}
 
-	isIPv6 := util.CheckProtocol(serviceIP) == fabricv1.ProtocolIPv6
+	patchPortName := fmt.Sprintf("patch-localnet.%s-to-br-int", rule.SubnetName)
+	outPort, err := getPortID(patchPortName)
+	if err != nil {
+		return "", fmt.Errorf("patch-localnet port %s not ready on bridge %s for underlay service flow %s:%d: %w", patchPortName, rule.BridgeName, rule.IP, rule.Port, err)
+	}
+
+	isIPv6 := util.CheckProtocol(rule.IP) == fabricv1.ProtocolIPv6
 	protoStr := ""
-	switch strings.ToUpper(protocol) {
+	switch strings.ToUpper(rule.Protocol) {
 	case "TCP":
 		protoStr = "tcp"
 		if isIPv6 {
@@ -40,7 +54,7 @@ func (c *Controller) AddOrUpdateUnderlaySubnetSvcLocalFlowCache(serviceIP string
 			protoStr = "udp6"
 		}
 	default:
-		return fmt.Errorf("unsupported protocol %s", protocol)
+		return "", fmt.Errorf("unsupported protocol %s", rule.Protocol)
 	}
 
 	cookie := fmt.Sprintf("0x%x", util.UnderlaySvcLocalOpenFlowCookieV4)
@@ -50,16 +64,9 @@ func (c *Controller) AddOrUpdateUnderlaySubnetSvcLocalFlowCache(serviceIP string
 		nwDst = "ipv6_dst"
 	}
 
-	flow := fmt.Sprintf("cookie=%s,priority=%d,in_port=%d,%s,%s=%s,tp_dst=%d "+
+	return fmt.Sprintf("cookie=%s,priority=%d,in_port=%d,%s,%s=%s,tp_dst=%d "+
 		"actions=mod_dl_dst:%s,output:%d",
-		cookie, util.UnderlaySvcLocalOpenFlowPriority, inPort, protoStr, nwDst, serviceIP, port, dstMac, outPort)
-
-	key := buildFlowKey(flowKindUnderlayService, serviceIP, port, protocol, "")
-	c.setFlowCache(c.flowCache, bridgeName, key, []string{flow})
-
-	klog.V(5).Infof("updated underlay flow cache for service %s", key)
-	c.requestFlowSync()
-	return nil
+		cookie, util.UnderlaySvcLocalOpenFlowPriority, inPort, protoStr, nwDst, rule.IP, rule.Port, rule.DstMac, outPort), nil
 }
 
 func (c *Controller) deleteUnderlaySubnetSvcLocalFlowCache(bridgeName, serviceIP string, port uint16, protocol string) {
@@ -87,6 +94,9 @@ func (c *Controller) getPortID(portName string) (int, error) {
 	portID, err := strconv.Atoi(strings.TrimSpace(ofportStr))
 	if err != nil {
 		return 0, fmt.Errorf("failed to parse ofport %q: %w", ofportStr, err)
+	}
+	if portID <= 0 {
+		return 0, fmt.Errorf("ofport %d of interface %s is not ready", portID, portName)
 	}
 
 	return portID, nil

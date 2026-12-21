@@ -68,6 +68,24 @@ do
 	fi
 done < "$CONFIG_FILE"
 
+function restore_provider_bridge_flows() {
+  local br flows i
+  for br in $(ovs-vsctl --data=bare --no-heading --columns=name find bridge external-ids:vendor=fabric) "$@"; do
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      if flows=$(ovs-ofctl dump-flows "$br" table=0); then
+        # leave the loop only once the flow is seen, the agent flow sync may replace the table meanwhile
+        if grep -qE 'priority=0,? actions=NORMAL$' <<<"$flows"; then
+          continue 2
+        fi
+        echo "restoring default flow on provider bridge $br"
+        ovs-ofctl add-flow "$br" priority=0,actions=NORMAL || true
+      fi
+      sleep 1
+    done
+    echo "failed to restore default flow on provider bridge $br"
+  done
+}
+
 # Start vswitchd
 ovs-ctl restart --no-ovsdb-server --system-id=random
 ovs-ctl --protocol=udp --dport=6081 enable-protocol
@@ -116,6 +134,9 @@ esac
 ovs-vsctl set port ${DPDK_TUNNEL_IFACE} tag=${VLAN_TAG}
 
 fi
+
+# an ovs-vswitchd restart that could not save the flows leaves standalone bridges empty
+restore_provider_bridge_flows "${DPDK_TUNNEL_IFACE}"
 
 ip link set ${DPDK_TUNNEL_IFACE} up
 

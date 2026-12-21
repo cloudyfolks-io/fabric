@@ -116,11 +116,32 @@ function handle_underlay_bridges() {
   done
 }
 
+function restore_provider_bridge_flows() {
+  local br flows i
+  for br in $(ovs-vsctl --data=bare --no-heading --columns=name find bridge external-ids:vendor=fabric) "$@"; do
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      if flows=$(ovs-ofctl dump-flows "$br" table=0); then
+        # leave the loop only once the flow is seen, the agent flow sync may replace the table meanwhile
+        if grep -qE 'priority=0,? actions=NORMAL$' <<<"$flows"; then
+          continue 2
+        fi
+        echo "restoring default flow on provider bridge $br"
+        ovs-ofctl add-flow "$br" priority=0,actions=NORMAL || true
+      fi
+      sleep 1
+    done
+    echo "failed to restore default flow on provider bridge $br"
+  done
+}
+
 handle_underlay_bridges
 
 # Start vswitchd. restart will automatically set/unset flow-restore-wait which is not what we want
 /usr/share/openvswitch/scripts/ovs-ctl restart --no-ovsdb-server --system-id=random --no-mlockall --ovs-vswitchd-wrapper="$DEBUG_WRAPPER"
 /usr/share/openvswitch/scripts/ovs-ctl --protocol=udp --dport=6081 enable-protocol
+
+# an ovs-vswitchd restart that could not save the flows leaves standalone bridges empty
+restore_provider_bridge_flows
 
 function gen_conn_str {
   if [[ -z "${OVN_DB_IPS}" ]]; then
