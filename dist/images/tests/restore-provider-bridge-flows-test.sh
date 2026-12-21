@@ -19,6 +19,10 @@ STUB
 cat >"$tmp/bin/ovs-ofctl" <<'STUB'
 #!/bin/sh
 case "$1" in
+--timeout=*) shift ;;
+*) echo "ovs-ofctl without a time limit" >&2; exit 1 ;;
+esac
+case "$1" in
 dump-flows)
   cat "$STATE/$2.flows"
   # a stale flow sync removes the flow that was just added
