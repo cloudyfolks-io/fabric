@@ -389,9 +389,11 @@ function rejoin_db_from_raft_header() {
     return 0
 }
 
-# A crash can leave zeros after the last complete record. ovsdb-server
-# overwrites them, so only the records before them have to pass check-cluster.
-function check_zero_filled_tail {
+# A crash can leave the last write unfinished: zeros, a part of a header line,
+# or a record whose body is short or ends in zeros. That record was never
+# synced, so no member has counted on it, and ovsdb-server overwrites it. Only
+# the records before it have to pass check-cluster.
+function check_interrupted_tail {
     local prefix
     local status=0
     prefix=$(mktemp) || return 1
@@ -402,22 +404,18 @@ with open(sys.argv[1], "rb") as source, open(sys.argv[2], "wb") as prefix:
     records = 0
     while True:
         header = source.readline(128)
-        if header.startswith(b"\0"):
-            break
         match = re.fullmatch(rb"OVSDB CLUSTER ([1-9][0-9]*) ([0-9a-f]{40})\n", header)
-        if not match:
-            sys.exit(1)
-        body = source.read(int(match[1]))
-        if len(body) != int(match[1]) or hashlib.sha1(body).hexdigest().encode() != match[2]:
-            sys.exit(1)
+        body = source.read(int(match[1])) if match else b""
+        if not match or len(body) != int(match[1]) or hashlib.sha1(body).hexdigest().encode() != match[2]:
+            break
         prefix.write(header + body)
         records += 1
-    tail = header
-    while tail:
-        if tail.strip(b"\0"):
-            sys.exit(1)
-        tail = source.read(65536)
-    sys.exit(0 if records else 1)
+    if match:
+        unfinished = len((body + source.read()).rstrip(b"\0")) < int(match[1])
+    else:
+        tail = (header + source.read()).rstrip(b"\0")
+        unfinished = b"OVSDB CLUSTER ".startswith(tail) or re.fullmatch(rb"OVSDB CLUSTER [1-9][0-9]*( [0-9a-f]{0,40})?", tail)
+    sys.exit(0 if records and unfinished else 1)
 PY
     if [[ $status -eq 0 ]]; then
         ovsdb-tool check-cluster "$prefix" >&2 || status=$?
@@ -543,8 +541,8 @@ function recover_clustered_database {
             echo "$db_file is new and was never started" >&2
             return 0
         fi
-        if check_zero_filled_tail "$db_file"; then
-            echo "$db_file has a zero-filled tail, ovsdb-server recovers it" >&2
+        if check_interrupted_tail "$db_file"; then
+            echo "the last write to $db_file was cut off, ovsdb-server recovers it" >&2
             return 0
         fi
         rebuild_clustered_database_from_raft_header "$db_file" "$hdr_file" "$db_name" "$db_type" "$local_addr" "${remote_addr[@]}" || return 1
@@ -646,6 +644,15 @@ function ovn_db_pre_start() {
             recover_clustered_database "$db_file" "$hdr_file" "$db" "$1" "$local_addr" "${remote_addr[@]}" || return 1
         elif ! ovsdb-tool db-is-standalone "$db_file"; then
             echo "ERROR! cannot determine the storage model of $db_file; keeping it unchanged" >&2
+            return 1
+        fi
+    elif [[ "$(get_leader_addr)" == "$DB_CLUSTER_ADDR" ]]; then
+        # This node creates a cluster when it finds no leader to join. The other
+        # members can be up and between two leaders.
+        local live_status=0
+        get_live_cluster_id "$1" >/dev/null || live_status=$?
+        if [[ $live_status -ne 1 ]] && ! has_live_leader "$1"; then
+            echo "ERROR! other masters run a $1 cluster that has no leader now; not creating a second one" >&2
             return 1
         fi
     fi

@@ -29,10 +29,22 @@ case "$1" in
             echo "ovsdb-tool: all logs are empty"
             exit 1
         fi
-        if grep -q damaged "$2" || [[ $(tr -d '\000' < "$2" | wc -c) -ne $(wc -c < "$2") ]]; then
+        if grep -q damaged "$2"; then
             echo "record 3 advances commit index to 7 but last log index is 6"
             exit 1
-        fi ;;
+        fi
+        head -c 6 "$2" | grep -q OVSDB || exit 0
+        python3 -I - "$2" <<'PY' ;;
+import hashlib, re, sys
+data = open(sys.argv[1], "rb").read()
+while data:
+    match = re.match(rb"OVSDB CLUSTER ([0-9]+) ([0-9a-f]{40})\n", data)
+    if not match:
+        sys.exit("parse error in header line")
+    body, data = data[match.end():][:int(match[1])], data[match.end() + int(match[1]):]
+    if hashlib.sha1(body).hexdigest().encode() != match[2]:
+        sys.exit("SHA-1 hash or End of file")
+PY
     fix-cluster) echo shortened > "$2" ;;
     db-cid) [[ -n "${TEST_FILE_CID:-}" ]] && echo "$TEST_FILE_CID" ;;
     db-sid) [[ -n "${TEST_FILE_SID:-}" ]] && echo "$TEST_FILE_SID" ;;
@@ -146,6 +158,8 @@ func ovsdbRecord(body string) string {
 func TestStartDBRecovery(t *testing.T) {
 	header := raftHeaderJSON(validClusterID, validServerID)
 	zeroTail := ovsdbRecord("{}\n") + strings.Repeat("\x00", 80)
+	complete := ovsdbRecord("{}\n")
+	last := ovsdbRecord(`{"value":"0123456789"}` + "\n")
 	unstarted := ovsdbRecord(`{"prev_index":1,"prev_term":1}` + "\n")
 	compacted := ovsdbRecord(`{"prev_index":9,"prev_term":2}` + "\n")
 	tests := []struct {
@@ -173,11 +187,24 @@ func TestStartDBRecovery(t *testing.T) {
 		{name: "snapshot without its log", tc: recoveryCase{db: compacted, header: header}},
 		{name: "never started with a partial record", tc: recoveryCase{db: unstarted + "OVSDB CLUS", header: header}},
 		{name: "zero-filled tail", tc: recoveryCase{db: zeroTail, header: header}, started: true},
+		{name: "last body cut short", tc: recoveryCase{db: complete + last[:len(last)-5], header: header}, started: true},
+		{name: "last body cut short, single node", tc: recoveryCase{db: complete + last[:len(last)-5], header: header, nodes: "10.0.0.1"}, started: true},
+		{name: "last body ends in zeros", tc: recoveryCase{db: complete + last[:len(last)-5] + "\x00\x00\x00\x00\x00", header: header}, started: true},
+		{name: "last header cut short", tc: recoveryCase{db: complete + last[:30], header: header}, started: true},
+		{name: "last magic cut short", tc: recoveryCase{db: complete + last[:4], header: header}, started: true},
+		{name: "last record with wrong content", tc: recoveryCase{db: complete + strings.Replace(last, "value", "vAlue", 1), header: header}},
+		{name: "cut record before a complete one", tc: recoveryCase{db: complete + last[:len(last)-5] + complete, header: header}},
+		{name: "damaged before a cut record", tc: recoveryCase{db: ovsdbRecord("damaged\n") + last[:len(last)-5], header: header}},
+		{name: "only a cut record", tc: recoveryCase{db: last[:len(last)-5], header: header}},
 		{name: "damaged before a zero-filled tail", tc: recoveryCase{db: ovsdbRecord("damaged\n") + strings.Repeat("\x00", 8), header: header}},
 		{name: "garbage after the last record", tc: recoveryCase{db: zeroTail + "x", header: header}},
 		{name: "unreadable database", tc: recoveryCase{db: "garbage", header: header, env: liveQuorum}},
 		{name: "database of another name", tc: recoveryCase{db: "healthy", header: header, env: []string{"TEST_DB_NAME=OVN_Southbound"}}},
 		{name: "standalone database", tc: recoveryCase{db: "healthy", env: []string{"TEST_MODEL=standalone"}}, started: true},
+		{name: "first install", tc: recoveryCase{}, started: true},
+		{name: "wiped first master, live leader", tc: recoveryCase{env: liveQuorum}, started: true},
+		{name: "wiped first master, peers without a leader", tc: recoveryCase{env: []string{"PEER2_CID=" + validClusterID, "PEER3_CID=" + validClusterID}}},
+		{name: "wiped second master, peers without a leader", tc: recoveryCase{address: "10.0.0.2", env: []string{"PEER1_CID=" + validClusterID, "PEER3_CID=" + validClusterID}}, started: true},
 		{name: "unknown storage model", tc: recoveryCase{db: "healthy", env: []string{"TEST_MODEL=unknown"}}},
 	}
 	for _, tt := range tests {

@@ -83,7 +83,9 @@ ovn-central pod.
 ## A master starts a new cluster
 
 The first master in `NODE_IPS` creates a new cluster when it has no database
-and cannot reach any other member at start. Wiping `/etc/origin/ovn` on that
+and cannot reach any other member at start. While other members answer but have
+no leader, it waits and logs `other masters run a nb cluster that has no leader
+now`. Wiping `/etc/origin/ovn` on that
 master while the others are unreachable therefore produces a second cluster
 with a different `Cluster ID`. To recover:
 
@@ -107,6 +109,10 @@ The text below is for the northbound database. For the southbound one, use
 `ovnsb`, `OVN_Southbound`, `sb` and port `6644` in place of `ovnnb`,
 `OVN_Northbound`, `nb` and `6643`.
 
+**With TLS (`ENABLE_SSL=true` on ovn-central), write `ssl:` in place of `tcp:` in
+every raft address**, also in `create-cluster`. A member with a `tcp:` address
+cannot form a cluster with members that use `ssl:`.
+
 The shell commands on database files, `ovs-appctl` and `ovsdb-client` were run
 against the Fabric image with OVS 3.5, on a three-member cluster over `tcp:`
 in containers. The `kubectl` commands, the helper pod and TLS were not run.
@@ -114,7 +120,8 @@ in containers. The `kubectl` commands, the helper pod and TLS were not run.
 ### Work on the files of one master
 
 The crashing pod runs no database server, so its files are not in use. Open a
-shell on them with a helper pod on that node:
+shell on them with a helper pod on that node. It uses the host network, because
+Fabric cannot connect a new pod while ovn-central is down:
 
 ```bash
 image=$(kubectl -n kube-system get deploy ovn-central -o jsonpath='{.spec.template.spec.containers[0].image}')
@@ -125,6 +132,7 @@ metadata:
   name: ovn-db-helper
 spec:
   nodeName: <node>
+  hostNetwork: true
   restartPolicy: Never
   tolerations:
     - operator: Exists
@@ -290,8 +298,8 @@ ERROR! no live nb cluster with quorum is reachable; keeping /etc/ovn/ovnnb_db.db
 ```
 
 Every member stopped in the middle of a write, so none can start and serve the
-others. A tail of zeros, or a last record that is only cut short, does not stop
-the start. Repair **every member**, each on its own helper.
+others. A last write that was only cut off (zeros, a part of a header line, or a
+record whose body is short or ends in zeros) does not stop the start. Repair **every member**, each on its own helper.
 
 For `parse error`:
 
@@ -348,7 +356,11 @@ ovsdb-tool db-raft-header ovnnb_db.db > /tmp/hdr && cp /tmp/hdr ovnnb_db.hdr
 ```
 
 If `db-cid` differs, the file is from another cluster (see "A master starts a
-new cluster"). Kick this node's address if the leader lists it, then:
+new cluster"). First make sure that the running cluster is the one with your
+data, for example with `kubectl ko nbctl ls-list`. If it is empty or new, this
+file can be the only good copy: do not remove it, stop ovn-central on every master
+and recover from the best copy ("Damaged member, no quorum"). If the running
+cluster is the right one, kick this node's address if the leader lists it, then:
 
 ```bash
 rm ovnnb_db.db ovnnb_db.hdr

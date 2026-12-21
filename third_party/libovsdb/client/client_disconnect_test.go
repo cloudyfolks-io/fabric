@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -29,7 +30,13 @@ func TestTrafficSignalAfterDisconnectDoesNotPanic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket := t.TempDir() + "/s"
+	// t.TempDir is too long for the path of a unix socket on macOS
+	dir, err := os.MkdirTemp("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := dir + "/s"
 	go func() { _ = s.Serve("unix", socket) }()
 	defer s.Close()
 	for !s.Ready() {
