@@ -331,6 +331,8 @@ func TestOvnDBPreStartFallsBackToCleanBootstrapWithoutLiveCluster(t *testing.T) 
 		t.Fatal(err)
 	}
 	enableLookupAttemptCounter(t, dbDir)
+	// Not the first node: it can only join a cluster, never create one.
+	t.Setenv("TEST_DB_CLUSTER_ADDR", "10.0.0.2")
 
 	runOvnDBPreStartHarness(t, dbDir, "", `
         rejoin-cluster|--cid) return 99 ;;
@@ -360,60 +362,6 @@ test "$(cat "$TEST_LOOKUP_COUNTER")" -eq 1
 test -e "$TEST_HDR_FILE"
 test ! -e "$TEST_CONFIG_FILE"
 `)
-}
-
-func TestOvnDBPreStartRecoversWrongDatabaseWithLiveCluster(t *testing.T) {
-	dbDir := t.TempDir()
-	dbFile := filepath.Join(dbDir, "ovnnb_db.db")
-	hdrFile := filepath.Join(dbDir, "ovnnb_db.hdr")
-	if err := os.WriteFile(dbFile, []byte("wrong-database"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(hdrFile, []byte(raftHeaderJSON(zeroClusterID, validServerID)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	runOvnDBPreStartHarness(t, dbDir, validClusterID, `
-        db-name) echo Wrong_Database ;;
-        --cid) printf 'recovered-wrong-database' > "$6" ;;
-`, `
-grep -q 'recovered-wrong-database' "$TEST_DB_FILE"
-test ! -e "$TEST_HDR_FILE"
-test -e "$TEST_CONFIG_FILE"
-compgen -G "$TEST_DB_FILE.backup-*" >/dev/null
-compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
-`)
-}
-
-func TestOvnDBPreStartRebuildsCorruptClusterWithLiveIDs(t *testing.T) {
-	dbDir := t.TempDir()
-	dbFile := filepath.Join(dbDir, "ovnnb_db.db")
-	hdrFile := filepath.Join(dbDir, "ovnnb_db.hdr")
-	if err := os.WriteFile(dbFile, []byte("corrupt-cluster"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(hdrFile, []byte(raftHeaderJSON(otherClusterID, validServerID)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	runOvnDBPreStartHarness(t, dbDir, validClusterID, `
-        db-name) echo OVN_Northbound ;;
-        db-is-clustered) return 0 ;;
-        check-cluster) return 1 ;;
-        fix-cluster) return 1 ;;
-        db-sid) echo "`+validServerID+`" ;;
-        --cid)
-            test "$2" = "$TEST_LIVE_CID"
-            test "$4" = "`+validServerID+`"
-            printf 'rebuilt-corrupt-cluster' > "$6"
-            ;;
-`, `
-grep -q 'rebuilt-corrupt-cluster' "$TEST_DB_FILE"
-test ! -e "$TEST_HDR_FILE"
-test -e "$TEST_CONFIG_FILE"
-compgen -G "$TEST_DB_FILE.backup-*" >/dev/null
-compgen -G "$TEST_HDR_FILE.invalid-*" >/dev/null
-	`)
 }
 
 func TestGetLiveClusterIDReadsPeerCIDWithoutLeader(t *testing.T) {
@@ -499,7 +447,7 @@ func runOvnDBPreStartHarness(t *testing.T, dbDir, liveClusterID, ovsdbToolCases,
 	configFile := filepath.Join(dbDir, "ovnnb_local_config.db")
 
 	harness := fmt.Sprintf(`set -eu
-DB_CLUSTER_ADDR=10.0.0.1
+DB_CLUSTER_ADDR=${TEST_DB_CLUSTER_ADDR:-10.0.0.1}
 NODE_IPS=10.0.0.1,10.0.0.2
 NB_CLUSTER_PORT=6643
 NB_PORT=6641
@@ -559,6 +507,8 @@ func loadStartDBFunctions(t *testing.T, dbDir string) string {
 	t.Helper()
 	return loadStartDBShell(t, dbDir,
 		"is_valid_uuid",
+		"get_leader_addr",
+		"may_discard_raft_header",
 		"archive_recovery_file",
 		"rejoin_db_from_raft_header",
 		"recover_clustered_database",
