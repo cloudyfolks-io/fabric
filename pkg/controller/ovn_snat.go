@@ -80,6 +80,9 @@ func (c *Controller) handleAddOvnSnatRule(key string) error {
 		klog.Error(err)
 		return err
 	}
+	if !cachedSnat.DeletionTimestamp.IsZero() {
+		return nil
+	}
 	if cachedSnat.Status.Ready {
 		return c.convergeOvnSnatGatewayPort(cachedSnat)
 	}
@@ -154,6 +157,16 @@ func (c *Controller) handleAddOvnSnatRule(key string) error {
 		return err
 	}
 
+	// record what is about to be created first, so a delete after a partial failure removes it
+	if err := c.handleAddOvnSnatFinalizer(cachedSnat); err != nil {
+		klog.Errorf("failed to add finalizer for ovn snat %s, %v", cachedSnat.Name, err)
+		return err
+	}
+	if err = c.patchOvnSnatStatus(key, vpcName, v4Eip, v6Eip, v4IpCidr, v6IpCidr, false); err != nil {
+		klog.Errorf("failed to record nat status for snat %s, %v", key, err)
+		return err
+	}
+
 	if v4IpCidr != "" && v4Eip != "" {
 		if err = c.OVNNbClient.AddNat(vpcName, ovnnb.NATTypeSNAT, v4Eip, v4IpCidr, "", "", gatewayPort, nil); err != nil {
 			klog.Errorf("failed to create v4 snat, %v", err)
@@ -165,10 +178,6 @@ func (c *Controller) handleAddOvnSnatRule(key string) error {
 			klog.Errorf("failed to create v6 snat, %v", err)
 			return err
 		}
-	}
-	if err := c.handleAddOvnSnatFinalizer(cachedSnat); err != nil {
-		klog.Errorf("failed to add finalizer for ovn snat %s, %v", cachedSnat.Name, err)
-		return err
 	}
 	if err = c.natLabelAndAnnoOvnEip(eipName, cachedSnat.Name, vpcName); err != nil {
 		klog.Errorf("failed to label snat '%s' in eip %s, %v", cachedSnat.Name, eipName, err)
@@ -210,13 +219,13 @@ func (c *Controller) handleUpdateOvnSnatRule(key string) error {
 		}
 
 		if cachedSnat.Status.V4Eip != "" && cachedSnat.Status.V4IpCidr != "" {
-			if err = c.OVNNbClient.DeleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT, cachedSnat.Status.V4Eip, cachedSnat.Status.V4IpCidr); err != nil {
+			if err = c.deleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT, cachedSnat.Status.V4Eip, cachedSnat.Status.V4IpCidr); err != nil {
 				klog.Errorf("failed to delete v4 snat %s, %v", key, err)
 				return err
 			}
 		}
 		if cachedSnat.Status.V6Eip != "" && cachedSnat.Status.V6IpCidr != "" {
-			if err = c.OVNNbClient.DeleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT, cachedSnat.Status.V6Eip, cachedSnat.Status.V6IpCidr); err != nil {
+			if err = c.deleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT, cachedSnat.Status.V6Eip, cachedSnat.Status.V6IpCidr); err != nil {
 				klog.Errorf("failed to delete v6 snat %s, %v", key, err)
 				return err
 			}
@@ -388,14 +397,14 @@ func (c *Controller) handleDelOvnSnatRule(key string) error {
 	}
 
 	if cachedSnat.Status.Vpc != "" && cachedSnat.Status.V4Eip != "" && cachedSnat.Status.V4IpCidr != "" {
-		if err = c.OVNNbClient.DeleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT,
+		if err = c.deleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT,
 			cachedSnat.Status.V4Eip, cachedSnat.Status.V4IpCidr); err != nil {
 			klog.Errorf("failed to delete v4 snat %s, %v", key, err)
 			return err
 		}
 	}
 	if cachedSnat.Status.Vpc != "" && cachedSnat.Status.V6Eip != "" && cachedSnat.Status.V6IpCidr != "" {
-		if err = c.OVNNbClient.DeleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT, cachedSnat.Status.V6Eip, cachedSnat.Status.V6IpCidr); err != nil {
+		if err = c.deleteNat(cachedSnat.Status.Vpc, ovnnb.NATTypeSNAT, cachedSnat.Status.V6Eip, cachedSnat.Status.V6IpCidr); err != nil {
 			klog.Errorf("failed to delete v6 snat, %v", err)
 			return err
 		}

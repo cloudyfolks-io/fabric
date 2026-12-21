@@ -99,8 +99,16 @@ func (c *Controller) handleAddOvnFip(key string) error {
 		klog.Error(err)
 		return err
 	}
-	if cachedFip.Status.Ready && cachedFip.Status.V4Ip != "" {
-		return c.convergeOvnFipGatewayPort(cachedFip)
+	if !cachedFip.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if cachedFip.Status.Ready && (cachedFip.Status.V4Ip != "" || cachedFip.Status.V6Ip != "") {
+		fip, err := c.backfillOvnFipV6Status(cachedFip)
+		if err != nil {
+			klog.Errorf("failed to record v6 status for fip %s, %v", key, err)
+			return err
+		}
+		return c.convergeOvnFipGatewayPort(fip)
 	}
 	klog.Infof("handle add fip %s", key)
 
@@ -200,16 +208,21 @@ func (c *Controller) handleAddOvnFip(key string) error {
 		natMac, natPort = "", ""
 	}
 
+	// record what is about to be created first, so a delete after a partial failure removes it
+	if err = c.handleAddOvnFipFinalizer(cachedFip); err != nil {
+		klog.Errorf("failed to add finalizer for ovn fip, %v", err)
+		return err
+	}
+	if err = c.patchOvnFipStatus(key, vpcName, v4Eip, v6Eip, v4IP, v6IP, false); err != nil {
+		klog.Errorf("failed to record nat status for fip %s, %v", key, err)
+		return err
+	}
+
 	for _, nat := range ovnFipNats(v4Eip, v6Eip, v4IP, v6IP) {
 		if err = c.OVNNbClient.AddNat(vpcName, ovnnb.NATTypeDNATAndSNAT, nat.externalIP, nat.logicalIP, natMac, natPort, gatewayPort, options); err != nil {
 			klog.Errorf("failed to create fip %s -> %s, %v", nat.externalIP, nat.logicalIP, err)
 			return err
 		}
-	}
-
-	if err = c.handleAddOvnFipFinalizer(cachedFip); err != nil {
-		klog.Errorf("failed to add finalizer for ovn fip, %v", err)
-		return err
 	}
 
 	if err = c.natLabelAndAnnoOvnEip(eipName, cachedFip.Name, vpcName); err != nil {
@@ -220,7 +233,7 @@ func (c *Controller) handleAddOvnFip(key string) error {
 		klog.Errorf("failed to update label for fip %s, %v", key, err)
 		return err
 	}
-	if err = c.patchOvnFipStatus(key, vpcName, v4Eip, v4IP, true); err != nil {
+	if err = c.patchOvnFipStatus(key, vpcName, v4Eip, v6Eip, v4IP, v6IP, true); err != nil {
 		klog.Errorf("failed to patch status for fip %s, %v", key, err)
 		return err
 	}
@@ -251,17 +264,9 @@ func (c *Controller) handleUpdateOvnFip(key string) error {
 			return nil
 		}
 
-		if cachedFip.Status.V4Eip != "" && cachedFip.Status.V4Ip != "" {
-			if err = c.OVNNbClient.DeleteNat(cachedFip.Status.Vpc, ovnnb.NATTypeDNATAndSNAT, cachedFip.Status.V4Eip, cachedFip.Status.V4Ip); err != nil {
-				klog.Errorf("failed to delete v4 fip %s, %v", key, err)
-				return err
-			}
-		}
-		if cachedFip.Status.V6Eip != "" && cachedFip.Status.V6Ip != "" {
-			if err = c.OVNNbClient.DeleteNat(cachedFip.Status.Vpc, ovnnb.NATTypeDNATAndSNAT, cachedFip.Status.V6Eip, cachedFip.Status.V6Ip); err != nil {
-				klog.Errorf("failed to delete v6 fip %s, %v", key, err)
-				return err
-			}
+		if err = c.deleteOvnFipNats(cachedFip); err != nil {
+			klog.Errorf("failed to delete fip %s, %v", key, err)
+			return err
 		}
 
 		if err = c.handleDelOvnFipFinalizer(cachedFip); err != nil {
@@ -423,17 +428,9 @@ func (c *Controller) handleDelOvnFip(key string) error {
 		return nil
 	}
 
-	if cachedFip.Status.V4Eip != "" && cachedFip.Status.V4Ip != "" {
-		if err = c.OVNNbClient.DeleteNat(cachedFip.Status.Vpc, ovnnb.NATTypeDNATAndSNAT, cachedFip.Status.V4Eip, cachedFip.Status.V4Ip); err != nil {
-			klog.Errorf("failed to delete v4 fip %s, %v", key, err)
-			return err
-		}
-	}
-	if cachedFip.Status.V6Eip != "" && cachedFip.Status.V6Ip != "" {
-		if err = c.OVNNbClient.DeleteNat(cachedFip.Status.Vpc, ovnnb.NATTypeDNATAndSNAT, cachedFip.Status.V6Eip, cachedFip.Status.V6Ip); err != nil {
-			klog.Errorf("failed to delete v6 fip %s, %v", key, err)
-			return err
-		}
+	if err = c.deleteOvnFipNats(cachedFip); err != nil {
+		klog.Errorf("failed to delete fip %s, %v", key, err)
+		return err
 	}
 	if err = c.handleDelOvnFipFinalizer(cachedFip); err != nil {
 		klog.Errorf("failed to remove finalizer for ovn fip %s, %v", cachedFip.Name, err)
@@ -444,6 +441,73 @@ func (c *Controller) handleDelOvnFip(key string) error {
 		c.resetOvnEipQueue.Add(cachedFip.Spec.OvnEip)
 	}
 	return nil
+}
+
+func (c *Controller) deleteOvnFipNats(fip *fabricv1.OvnFip) error {
+	for _, nat := range ovnFipNats(fip.Status.V4Eip, fip.Status.V6Eip, fip.Status.V4Ip, fip.Status.V6Ip) {
+		if err := c.deleteNat(fip.Status.Vpc, ovnnb.NATTypeDNATAndSNAT, nat.externalIP, nat.logicalIP); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteNat accepts a rule or a router that is already gone: the status is recorded before the rule
+// is created.
+func (c *Controller) deleteNat(lrName, natType, externalIP, logicalIP string) error {
+	exists, err := c.OVNNbClient.LogicalRouterExists(lrName)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	return c.OVNNbClient.DeleteNat(lrName, natType, externalIP, logicalIP)
+}
+
+// backfillOvnFipV6Status records the IPv6 pair of a ready FIP created by a version that did not.
+func (c *Controller) backfillOvnFipV6Status(cachedFip *fabricv1.OvnFip) (*fabricv1.OvnFip, error) {
+	if cachedFip.Status.V6Eip != "" || cachedFip.Status.V6Ip != "" || cachedFip.Spec.OvnEip == "" {
+		return cachedFip, nil
+	}
+	eip, err := c.GetOvnEip(cachedFip.Spec.OvnEip)
+	if err != nil {
+		return nil, err
+	}
+	if eip.Status.V6Ip == "" {
+		return cachedFip, nil
+	}
+	v6IP := cachedFip.Spec.V6Ip
+	switch {
+	case cachedFip.Spec.IPName == "":
+	case cachedFip.Spec.IPType == util.Vip:
+		vip, err := c.virtualIpsLister.Get(cachedFip.Spec.IPName)
+		if err != nil {
+			return cachedFip, client.IgnoreNotFound(err)
+		}
+		v6IP = vip.Status.V6ip
+	default:
+		ip, err := c.ipsLister.Get(cachedFip.Spec.IPName)
+		if err != nil {
+			return cachedFip, client.IgnoreNotFound(err)
+		}
+		v6IP = ip.Spec.V6IPAddress
+	}
+	if v6IP == "" {
+		return cachedFip, nil
+	}
+	fip := cachedFip.DeepCopy()
+	fip.Status.V6Eip, fip.Status.V6Ip = eip.Status.V6Ip, v6IP
+	bytes, err := fip.Status.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = c.config.FabricClient.FabricV1().OvnFips().Patch(context.Background(), fip.Name,
+		types.MergePatchType, bytes, metav1.PatchOptions{}, "status"); err != nil {
+		return nil, fmt.Errorf("failed to patch fip %s: %w", fip.Name, err)
+	}
+	return fip, nil
 }
 
 func (c *Controller) patchOvnFipAnnotations(key, eipName string) error {
@@ -483,7 +547,7 @@ func (c *Controller) patchOvnFipAnnotations(key, eipName string) error {
 	return nil
 }
 
-func (c *Controller) patchOvnFipStatus(key, vpcName, v4Eip, podIP string, ready bool) error {
+func (c *Controller) patchOvnFipStatus(key, vpcName, v4Eip, v6Eip, v4IP, v6IP string, ready bool) error {
 	oriFip, err := c.ovnFipsLister.Get(key)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
@@ -529,8 +593,16 @@ func (c *Controller) patchOvnFipStatus(key, vpcName, v4Eip, podIP string, ready 
 		fip.Status.V4Eip = v4Eip
 		changed = true
 	}
-	if podIP != "" && fip.Status.V4Ip != podIP {
-		fip.Status.V4Ip = podIP
+	if v6Eip != "" && fip.Status.V6Eip != v6Eip {
+		fip.Status.V6Eip = v6Eip
+		changed = true
+	}
+	if v4IP != "" && fip.Status.V4Ip != v4IP {
+		fip.Status.V4Ip = v4IP
+		changed = true
+	}
+	if v6IP != "" && fip.Status.V6Ip != v6IP {
+		fip.Status.V6Ip = v6IP
 		changed = true
 	}
 	if changed {
