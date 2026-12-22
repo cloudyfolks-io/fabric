@@ -275,6 +275,22 @@ func (suite *OvnClientTestSuite) testCreateLocalnetLogicalSwitchPort() {
 		require.Equal(t, 200, *lsp.Tag)
 	})
 
+	t.Run("a changed vlan id replaces the tag of the port", func(t *testing.T) {
+		for _, vlanID := range []int{300, 0} {
+			require.NoError(t, nbClient.CreateLocalnetLogicalSwitchPort(lsName, lspName, provider, "192.168.0.0/24,fd00::/120", vlanID))
+
+			lsp, err := nbClient.GetLogicalSwitchPort(lspName, false)
+			require.NoError(t, err)
+			if vlanID == 0 {
+				require.Nil(t, lsp.Tag)
+				require.Nil(t, lsp.TagRequest)
+				continue
+			}
+			require.Equal(t, &vlanID, lsp.Tag)
+			require.Equal(t, &vlanID, lsp.TagRequest)
+		}
+	})
+
 	t.Run("create localnet logical switch port without vlan id", func(t *testing.T) {
 		lspName := "test-create-localnet-port-lsp-no-vlan-id"
 		err = nbClient.CreateLocalnetLogicalSwitchPort(lsName, lspName, provider, "192.168.1.0/24,fd01::/120", 0)
