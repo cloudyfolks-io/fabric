@@ -54,12 +54,24 @@ Running workloads:
 
 - ovs-vswitchd restarts once on each node. The flows are saved and restored,
   and new datapath flows are not set up during the restart. The restart also
-  resets BFD on the tunnels of the node, so a gateway can move.
+  resets BFD on the tunnels of the node.
 - Fabric sets `ovn-match-northd-version`. While the versions of ovn-controller
-  and northd differ, ovn-controller changes nothing on its node: new pods, VM
-  starts and migrations to the node wait. A controller which restarted in that
-  time also serves no DHCP, DNS or load balancer health checks and learns no
-  MAC addresses. Do not reboot a node then, it comes up without flows.
+  and northd differ on a node, ovn-controller applies no change there. The node
+  keeps its old view of the whole network. New pods, VM starts and migrations
+  to the node wait. Its workloads cannot reach pods and VMs which start on or
+  migrate to other nodes, and changes to Services and network policies do not
+  apply to it. Do not drain nodes or migrate VMs until the versions match on all
+  nodes.
+- A gateway moves only to a node whose ovn-controller matches northd. If the
+  active gateway node restarts while no standby matches, north-south traffic of
+  the VPC stops until that node is back or a standby matches. The chart does not
+  upgrade the gateway nodes in a chosen order.
+- A mismatched ovn-controller which restarted also serves no DNS or load
+  balancer health checks and learns no MAC addresses.
+- While the versions differ on a node, do not reboot it, do not delete its
+  ovs-ovn pod and do not let the container of that pod restart. ovs-vswitchd
+  then starts without flows, ovn-controller installs none, and the workloads of
+  the node lose the network until the versions match.
 - A new load balancer health check starts as offline, so a new backend gets
   traffic after its first successful probe.
 - `ovs-vsctl` fails when ovs-vswitchd cannot apply a new port or bridge.
