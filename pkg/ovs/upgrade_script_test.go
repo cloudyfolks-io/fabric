@@ -88,51 +88,87 @@ func TestStartOvsNorthdMatchHold(t *testing.T) {
 }
 
 func TestPreUpgradeHoldsNorthdMatch(t *testing.T) {
-	dir, log := fakeUpgradeEnv(t, map[string]string{
+	stubs := map[string]string{
+		// $PODS lists "name,node,running since"; an exec into a pod which does not run fails
 		"kubectl": `case "$*" in
-*"get pod -l app=ovs -o"*) echo old; echo new ;;
-*"get pod -l app=ovs-dpdk -o"*) ;;
+*"get deploy ovn-central"*) echo "$PAUSED" ;;
+*"get pod -l app=ovs --sort-by=.metadata.creationTimestamp -o"*) tr ' ' '\n' <<<"$PODS" ;;
+*"get pod -l app=ovs-dpdk "*) ;;
 *" exec "*)
     pod=$4
+    [ -f "$FAKE/$pod.sh" ] || exit 1
     while [ "$1" != -- ]; do shift; done
     shift
     args=("$@")
-    args[-1]=$FAKE/$pod.sh
+    args[${#args[@]}-1]=$FAKE/$pod.sh
     echo "in $pod" >>"$CALLS"
     "${args[@]}" ;;
 esac`,
 		"ovs-vsctl":  "",
 		"ovn-appctl": "",
-	})
-	for pod, script := range map[string]string{"old": "match=true", "new": "external-ids:fabric-hold-northd-match"} {
-		if err := os.WriteFile(filepath.Join(dir, pod+".sh"), []byte(script+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 	}
-	output, calls, err := runUpgradeScript(t, dir, log, nil, distImage(t, "pre-upgrade-ovs.sh"))
-	if err != nil {
-		t.Fatalf("%v\n%s", err, output)
+	run := func(t *testing.T, paused, pods string) (string, []string, error) {
+		dir, log := fakeUpgradeEnv(t, stubs)
+		for pod, script := range map[string]string{"old": "match=true", "new": "external-ids:fabric-hold-northd-match"} {
+			if err := os.WriteFile(filepath.Join(dir, pod+".sh"), []byte(script+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return runUpgradeScript(t, dir, log, []string{"PAUSED=" + paused, "PODS=" + pods}, distImage(t, "pre-upgrade-ovs.sh"))
 	}
 
-	// the kubectl lines carry the whole remote script, so the calls of a pod start after them
-	newStart := indexOfCall(calls, " exec new ")
-	oldStart := indexOfCall(calls, " exec old ")
-	if oldStart < 0 || newStart < oldStart {
-		t.Fatalf("unexpected calls: %v", calls)
-	}
-	oldCalls, newCalls := calls[oldStart+1:newStart], calls[newStart+1:]
-	for _, pod := range [][]string{oldCalls, newCalls} {
-		if indexOfCall(pod, "fabric-hold-northd-match=true") < 0 {
-			t.Errorf("hold not set: %v", pod)
+	t.Run("by image", func(t *testing.T) {
+		output, calls, err := run(t, "", "old,n1,t new,n2,t pending,,")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, output)
 		}
-	}
-	// an old ovn-controller must never read the flows of a new northd
-	if indexOfCall(oldCalls, "ovn-match-northd-version=false") >= 0 {
-		t.Errorf("match turned off in a pod of an old image: %v", oldCalls)
-	}
-	if indexOfCall(newCalls, "ovn-match-northd-version=false") < 0 || indexOfCall(newCalls, "recompute") < 0 {
-		t.Errorf("match not turned off in a pod of a new image: %v", newCalls)
-	}
+		// the kubectl lines carry the whole remote script, so the calls of a pod start after them
+		newStart := indexOfCall(calls, " exec new ")
+		oldStart := indexOfCall(calls, " exec old ")
+		if oldStart < 0 || newStart < oldStart {
+			t.Fatalf("unexpected calls: %v", calls)
+		}
+		oldCalls, newCalls := calls[oldStart+1:newStart], calls[newStart+1:]
+		for _, pod := range [][]string{oldCalls, newCalls} {
+			if indexOfCall(pod, "fabric-hold-northd-match=true") < 0 {
+				t.Errorf("hold not set: %v", pod)
+			}
+		}
+		// an old ovn-controller must never read the flows of a new northd
+		if indexOfCall(oldCalls, "ovn-match-northd-version=false") >= 0 {
+			t.Errorf("match turned off in a pod of an old image: %v", oldCalls)
+		}
+		if indexOfCall(newCalls, "ovn-match-northd-version=false") < 0 || indexOfCall(newCalls, "recompute") < 0 {
+			t.Errorf("match not turned off in a pod of a new image: %v", newCalls)
+		}
+	})
+
+	t.Run("a pod which does not run beside a running one", func(t *testing.T) {
+		output, calls, err := run(t, "", "old,n1,t broken,n1,")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, output)
+		}
+		if indexOfCall(calls, " exec broken ") >= 0 || indexOfCall(calls, " exec old ") < 0 {
+			t.Fatalf("unexpected calls: %v", calls)
+		}
+	})
+
+	t.Run("a node without a running pod stops a first upgrade", func(t *testing.T) {
+		output, _, err := run(t, "", "old,n1,t broken,n2,")
+		if err == nil || !strings.Contains(output, "node n2 has no running openvswitch container") {
+			t.Fatalf("want a failure which names n2: %v\n%s", err, output)
+		}
+	})
+
+	t.Run("a node without a running pod does not stop a retry", func(t *testing.T) {
+		output, calls, err := run(t, "true", "broken,n2, new,n1,t")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, output)
+		}
+		if indexOfCall(calls, " exec new ") < 0 {
+			t.Fatalf("unexpected calls: %v", calls)
+		}
+	})
 }
 
 func TestUpgradeOvsOrder(t *testing.T) {
