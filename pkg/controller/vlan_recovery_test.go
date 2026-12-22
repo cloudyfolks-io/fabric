@@ -129,3 +129,20 @@ func TestDeletingSubnetWithAQuerierIsRecheckedWhenItsUsageDrops(t *testing.T) {
 
 	require.Equal(t, 1, c.addOrUpdateSubnetQueue.Len())
 }
+
+func TestAConflictingVlanStillEnqueuesItsSubnets(t *testing.T) {
+	vlan := func(name string) *fabricv1.Vlan {
+		return &fabricv1.Vlan{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: fabricv1.VlanSpec{ID: 10, Provider: "net"}}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vlans:   []*fabricv1.Vlan{vlan("a"), vlan("b")},
+		Subnets: []*fabricv1.Subnet{{ObjectMeta: metav1.ObjectMeta{Name: "s"}, Spec: fabricv1.SubnetSpec{Vlan: "a"}}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.addOrUpdateSubnetQueue = newTypedRateLimitingQueue[string]("AddSubnet", nil)
+	t.Cleanup(c.addOrUpdateSubnetQueue.ShutDown)
+
+	require.ErrorContains(t, c.handleUpdateVlan("a"), "conflict")
+	require.Equal(t, 1, c.addOrUpdateSubnetQueue.Len())
+}
