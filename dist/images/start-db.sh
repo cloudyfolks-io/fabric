@@ -633,6 +633,14 @@ function ovn_db_pre_start() {
 
     local db_file="/etc/ovn/ovn${1}_db.db"
     local hdr_file="/etc/ovn/ovn${1}_db.hdr"
+    # A power loss can leave an empty file. It holds nothing, so the member
+    # rejoins as with a missing file. Without a header it is not clear that
+    # another member has the data.
+    if [[ -e "$db_file" && ! -s "$db_file" && -s "$hdr_file" ]]; then
+        echo "db file $db_file is empty, removing it"
+        rm -f "$db_file" || return 1
+    fi
+
     if [[ -e "$db_file" ]]; then
         local actual_db_name=""
         if ! actual_db_name=$(ovsdb-tool db-name "$db_file") || [[ "$actual_db_name" != "$db" ]]; then

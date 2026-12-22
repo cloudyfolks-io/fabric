@@ -208,7 +208,8 @@ rm ovnnb_db.db ovnnb_db.hdr
 ERROR! /etc/ovn/ovnnb_db.db is not a readable OVN_Northbound database (found: none); keeping it unchanged
 ```
 
-The start of the file is damaged, or another file is in its place. If the other
+The start of the file is damaged, another file is in its place, or the file is
+empty and `ovnnb_db.hdr` is missing. If the other
 members are healthy and `ovnnb_db.hdr` exists, move the file away. The pod
 rejoins from the header:
 

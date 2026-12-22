@@ -16,7 +16,7 @@ import (
 const recoveryOvsdbTool = `#!/usr/bin/env bash
 echo "$*" >> "$TEST_TRACE"
 case "$1" in
-    db-name) head -c 7 "$2" | grep -q garbage && exit 1; echo "${TEST_DB_NAME:-OVN_Northbound}" ;;
+    db-name) [[ -s "$2" ]] || { echo "ovsdb error: $2: cannot identify file type" >&2; exit 1; }; head -c 7 "$2" | grep -q garbage && exit 1; echo "${TEST_DB_NAME:-OVN_Northbound}" ;;
     db-is-clustered) [[ "${TEST_MODEL:-clustered}" == clustered ]] && exit 0; [[ "$TEST_MODEL" == unknown ]] && exit 1; exit 2 ;;
     db-is-standalone) [[ "$TEST_MODEL" == standalone ]] && exit 0; exit 2 ;;
     check-cluster)
@@ -71,6 +71,7 @@ fi
 
 type recoveryCase struct {
 	db      string
+	emptyDB bool
 	header  string
 	address string
 	nodes   string
@@ -93,6 +94,11 @@ func runRecovery(t *testing.T, tc recoveryCase) (bool, string, string) {
 			continue
 		}
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tc.emptyDB {
+		if err := os.WriteFile(filepath.Join(dir, "ovnnb_db.db"), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -293,6 +299,34 @@ func TestStartDBKeepsTheRaftHeaderWhenItWouldCreateASecondCluster(t *testing.T) 
 			}
 			if got := readRecoveryFile(t, filepath.Join(dir, "ovnnb_db.hdr")); got != tc.header {
 				t.Fatalf("raft header was not kept: %q\n%s", got, output)
+			}
+		})
+	}
+}
+
+func TestStartDBRejoinsWithAnEmptyDatabaseOnlyFromItsRaftHeader(t *testing.T) {
+	header := raftHeaderJSON(validClusterID, validServerID)
+	for name, tt := range map[string]struct {
+		tc      recoveryCase
+		started bool
+	}{
+		"header and live quorum":    {tc: recoveryCase{emptyDB: true, header: header, env: liveQuorum}, started: true},
+		"header, no peer reachable": {tc: recoveryCase{emptyDB: true, header: header}, started: true},
+		"header, single node":       {tc: recoveryCase{emptyDB: true, header: header, nodes: "10.0.0.1"}},
+		"no header, live quorum":    {tc: recoveryCase{emptyDB: true, env: liveQuorum}},
+		"no header, no peer":        {tc: recoveryCase{emptyDB: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			started, dir, output := runRecovery(t, tt.tc)
+			if started != tt.started {
+				t.Fatalf("started = %t, want %t:\n%s", started, tt.started, output)
+			}
+			want := ""
+			if tt.started {
+				want = "rebuilt\n"
+			}
+			if got := readRecoveryFile(t, filepath.Join(dir, "ovnnb_db.db")); got != want {
+				t.Fatalf("database = %q, want %q:\n%s", got, want, output)
 			}
 		})
 	}
