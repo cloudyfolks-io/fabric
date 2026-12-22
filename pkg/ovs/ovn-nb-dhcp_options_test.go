@@ -745,3 +745,26 @@ func (suite *OvnClientTestSuite) testUpdateDHCPOptionsForPort() {
 		require.NotNil(t, opt)
 	})
 }
+
+func (suite *OvnClientTestSuite) testUpdateDHCPOptionsKeepsPortOptions() {
+	t := suite.T()
+	nbClient := suite.ovnNBClient
+	lsName := "test-keep-port-dhcp-opt-ls"
+	portName := "test-keep-port-dhcp-opt-lsp"
+
+	uuids, err := nbClient.UpdateDHCPOptionsForPort(lsName, portName, "10.0.0.0/24,fd00::/64", "10.0.0.1,fd00::1", "lease_time=60", "dns_server=fd00::53", 1500)
+	require.NoError(t, err)
+
+	_, err = nbClient.UpdateDHCPOptions(mockSubnet(lsName, false), 1500)
+	require.NoError(t, err)
+
+	opts, err := nbClient.ListDHCPOptions(true, map[string]string{PortKey: portName})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{uuids.DHCPv4OptionsUUID, uuids.DHCPv6OptionsUUID}, []string{opts[0].UUID, opts[1].UUID})
+
+	// Removing the switch still removes them.
+	require.NoError(t, nbClient.DeleteDHCPOptions(lsName, fabricv1.ProtocolDual))
+	opts, err = nbClient.ListDHCPOptions(true, map[string]string{PortKey: portName})
+	require.NoError(t, err)
+	require.Empty(t, opts)
+}

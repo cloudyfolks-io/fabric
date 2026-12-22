@@ -33,7 +33,7 @@ func (c *OVNNbClient) UpdateDHCPOptions(subnet *fabricv1.Subnet, mtu int) (*DHCP
 	enableDHCP := subnet.Spec.EnableDHCP
 
 	if !enableDHCP {
-		if err := c.DeleteDHCPOptions(lsName, subnet.Spec.Protocol); err != nil {
+		if err := c.deleteDHCPOptions(lsName, subnet.Spec.Protocol, true); err != nil {
 			klog.Error(err)
 			return nil, fmt.Errorf("delete dhcp options for logical switch %s: %w", lsName, err)
 		}
@@ -245,6 +245,10 @@ func (c *OVNNbClient) DeleteDHCPOptionsByUUIDs(uuidList ...string) error {
 }
 
 func (c *OVNNbClient) DeleteDHCPOptions(lsName, protocol string) error {
+	return c.deleteDHCPOptions(lsName, protocol, false)
+}
+
+func (c *OVNNbClient) deleteDHCPOptions(lsName, protocol string, keepPerPort bool) error {
 	if protocol == fabricv1.ProtocolDual {
 		protocol = ""
 	}
@@ -253,7 +257,10 @@ func (c *OVNNbClient) DeleteDHCPOptions(lsName, protocol string) error {
 		"protocol":       protocol,
 	}
 
-	op, err := c.WhereCache(dhcpOptionsFilter(true, externalIDs)).Delete()
+	filter := dhcpOptionsFilter(true, externalIDs)
+	op, err := c.WhereCache(func(opt *ovnnb.DHCPOptions) bool {
+		return filter(opt) && (!keepPerPort || opt.ExternalIDs[PortKey] == "")
+	}).Delete()
 	if err != nil {
 		klog.Error(err)
 		return fmt.Errorf("generate operation for deleting dhcp options: %w", err)

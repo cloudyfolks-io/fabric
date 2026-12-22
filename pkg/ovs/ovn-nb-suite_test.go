@@ -1027,6 +1027,10 @@ func (suite *OvnClientTestSuite) Test_UpdateDHCPOptions() {
 	suite.testUpdateDHCPOptions()
 }
 
+func (suite *OvnClientTestSuite) Test_UpdateDHCPOptionsKeepsPortOptions() {
+	suite.testUpdateDHCPOptionsKeepsPortOptions()
+}
+
 func (suite *OvnClientTestSuite) Test_updateDHCPv4Options() {
 	suite.testUpdateDHCPv4Options()
 }
