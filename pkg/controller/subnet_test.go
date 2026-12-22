@@ -635,8 +635,6 @@ func Test_reconcileVips(t *testing.T) {
 	ctrl := fakeController.fakeController
 	mockOvnClient := fakeController.mockOvnClient
 
-	lspNamePrefix := "reconcile-vip-lsp"
-
 	subnet := &fabricv1.Subnet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "ovn-test",
@@ -659,15 +657,15 @@ func Test_reconcileVips(t *testing.T) {
 	}
 
 	lsps := []ovnnb.LogicalSwitchPort{
-		mockLsp("", lspNamePrefix+"-0", "192.168.123.8"),
-		mockLsp("", lspNamePrefix+"-1", "192.168.123.9"),
-		mockLsp("", lspNamePrefix+"-2", "192.168.123.10"),
+		mockLsp("", "ovn-test-vip-192.168.123.8", "192.168.123.8"),
+		mockLsp("", "ovn-test-vip-192.168.123.9", "192.168.123.9"),
+		mockLsp("", "ovn-test-vip-192.168.123.10", "192.168.123.10"),
 	}
 
 	t.Run("existent vips and new vips has intersection", func(t *testing.T) {
 		mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, gomock.Any(), gomock.Any()).Return(lsps, nil)
-		mockOvnClient.EXPECT().DeleteLogicalSwitchPort(lspNamePrefix + "-0").Return(nil)
-		mockOvnClient.EXPECT().DeleteLogicalSwitchPort(lspNamePrefix + "-1").Return(nil)
+		mockOvnClient.EXPECT().DeleteLogicalSwitchPort("ovn-test-vip-192.168.123.8").Return(nil)
+		mockOvnClient.EXPECT().DeleteLogicalSwitchPort("ovn-test-vip-192.168.123.9").Return(nil)
 		mockOvnClient.EXPECT().CreateVirtualLogicalSwitchPorts(subnet.Name, "192.168.123.11", "192.168.123.12", "192.168.123.13").Return(nil)
 
 		err := ctrl.reconcileVips(subnet)
@@ -690,13 +688,24 @@ func Test_reconcileVips(t *testing.T) {
 		}
 
 		mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, gomock.Any(), gomock.Any()).Return(lsps, nil)
-		mockOvnClient.EXPECT().DeleteLogicalSwitchPort(lspNamePrefix + "-0").Return(nil)
-		mockOvnClient.EXPECT().DeleteLogicalSwitchPort(lspNamePrefix + "-1").Return(nil)
-		mockOvnClient.EXPECT().DeleteLogicalSwitchPort(lspNamePrefix + "-2").Return(nil)
+		mockOvnClient.EXPECT().DeleteLogicalSwitchPort("ovn-test-vip-192.168.123.8").Return(nil)
+		mockOvnClient.EXPECT().DeleteLogicalSwitchPort("ovn-test-vip-192.168.123.9").Return(nil)
+		mockOvnClient.EXPECT().DeleteLogicalSwitchPort("ovn-test-vip-192.168.123.10").Return(nil)
 		mockOvnClient.EXPECT().CreateVirtualLogicalSwitchPorts(subnet.Name).Return(nil)
 
 		err := ctrl.reconcileVips(subnet)
 		require.NoError(t, err)
+	})
+
+	t.Run("ports of Vip objects are left alone", func(t *testing.T) {
+		vipPorts := []ovnnb.LogicalSwitchPort{
+			mockLsp("", "vip-web", "192.168.123.200"),
+			mockLsp("", "vip-listed", "192.168.123.10"),
+		}
+		mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, gomock.Any(), gomock.Any()).Return(vipPorts, nil)
+		mockOvnClient.EXPECT().CreateVirtualLogicalSwitchPorts(subnet.Name, "192.168.123.11", "192.168.123.12", "192.168.123.13").Return(nil)
+
+		require.NoError(t, ctrl.reconcileVips(subnet))
 	})
 }
 

@@ -520,6 +520,11 @@ func (c *Controller) handleAddOrUpdatePod(key string) (err error) {
 		return nil
 	}
 	needAllocatePodNets := needAllocateSubnets(pod, podNets)
+	if len(needAllocatePodNets) != 0 && c.isSettledMigrationPod(pod) {
+		needAllocatePodNets = slices.DeleteFunc(needAllocatePodNets, func(n *fabricNet) bool {
+			return pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, n.ProviderName)] == "true"
+		})
+	}
 	if len(needAllocatePodNets) != 0 {
 		if pod, err = c.reconcileAllocateSubnets(pod, needAllocatePodNets); err != nil {
 			klog.Error(err)
@@ -1279,10 +1284,19 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				continue
 			}
 			ipCR, err := c.ipsLister.Get(portName)
-			if err != nil {
+			if k8serrors.IsNotFound(err) {
+				// the cache may lag behind: release the allocation only once the IP CR is known to be gone
+				ipCR, err = c.config.FabricClient.FabricV1().IPs().Get(context.Background(), portName, metav1.GetOptions{})
 				if k8serrors.IsNotFound(err) {
+					for _, name := range c.releaseNicAddresses(podKey, portName) {
+						changed = true
+						released = append(released, fmt.Sprintf("ipam=%s subnet=%s", portName, name))
+						c.updateSubnetStatusQueue.Add(name)
+					}
 					continue
 				}
+			}
+			if err != nil {
 				klog.Errorf("failed to get ip %s, %v", portName, err)
 				return err
 			}
@@ -1336,6 +1350,23 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 	}
 	return nil
+}
+
+// releaseNicAddresses releases what the pod key holds for one NIC, in whichever subnet it was
+// allocated from, and returns those subnets.
+func (c *Controller) releaseNicAddresses(podKey, nicName string) []string {
+	var subnets []string
+	for _, address := range c.ipam.GetPodAddress(podKey) {
+		name := address.Subnet.Name
+		c.ipam.ReleaseMatchingPodAddresses(podKey, name, func(nic string) bool {
+			if nic != nicName {
+				return false
+			}
+			subnets = append(subnets, name)
+			return true
+		})
+	}
+	return subnets
 }
 
 func (c *Controller) handleUpdatePodSecurity(key string) error {
@@ -1680,6 +1711,26 @@ func getNextHopByTunnelIP(gw []net.IP) string {
 		nextHop = gw[0].String() + "," + gw[1].String()
 	}
 	return nextHop
+}
+
+// isSettledMigrationPod reports whether a pod that was the target of a migration is no longer one:
+// the VMI runs on its node, or it is the source of the migration the VMI records. It keeps the
+// migration annotation for life, and allocating it again would rewrite its ports.
+func (c *Controller) isSettledMigrationPod(pod *v1.Pod) bool {
+	isVM, vmName := isVMPod(pod)
+	if !isVM || pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] == "" || c.config.KubevirtClient == nil {
+		return false
+	}
+	vmi, err := c.config.KubevirtClient.VirtualMachineInstance(pod.Namespace).Get(context.Background(), vmName, metav1.GetOptions{})
+	if err != nil {
+		klog.V(3).Infof("failed to get VMI %s/%s of migration pod %s: %v", pod.Namespace, vmName, pod.Name, err)
+		return false
+	}
+	if pod.Spec.NodeName != "" && vmi.Status.NodeName == pod.Spec.NodeName {
+		return true
+	}
+	state := vmi.Status.MigrationState
+	return state != nil && state.SourcePod == pod.Name && state.TargetPod != pod.Name
 }
 
 func needAllocateSubnets(pod *v1.Pod, nets []*fabricNet) []*fabricNet {
@@ -2548,11 +2599,21 @@ func appendCheckPodNetToDel(c *Controller, pod *v1.Pod, ownerRefName, ownerRefKi
 
 	case util.KindVirtualMachineInstance:
 		vm, err := c.config.KubevirtClient.VirtualMachine(pod.Namespace).Get(context.Background(), ownerRefName, metav1.GetOptions{})
-		if err != nil {
-			if k8serrors.IsNotFound(err) {
+		if k8serrors.IsNotFound(err) {
+			// a VMI without a VirtualMachine owns its address itself
+			vmi, vmiErr := c.config.KubevirtClient.VirtualMachineInstance(pod.Namespace).Get(context.Background(), ownerRefName, metav1.GetOptions{})
+			if k8serrors.IsNotFound(vmiErr) || vmiErr == nil && !vmi.DeletionTimestamp.IsZero() {
 				klog.Infof("VirtualMachine %s is not found", ownerRefName)
 				return true, nil, nil
 			}
+			if vmiErr != nil {
+				klog.Errorf("failed to get VirtualMachineInstance %s, %v", ownerRefName, vmiErr)
+				return false, nil, vmiErr
+			}
+			ownerRefAnnotations = vmi.Annotations
+			break
+		}
+		if err != nil {
 			klog.Errorf("failed to get VirtualMachine %s, %v", ownerRefName, err)
 			return false, nil, err
 		}

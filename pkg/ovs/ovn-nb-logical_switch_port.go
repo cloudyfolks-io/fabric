@@ -1245,8 +1245,20 @@ func (c *OVNNbClient) ResetLogicalSwitchPortMigrateOptions(lspName, srcNodeName,
 		klog.Infof("logical switch port %s has no options", lspName)
 		return nil
 	}
-	if _, ok := lsp.Options["requested-chassis"]; !ok {
+	requestedChassis, ok := lsp.Options["requested-chassis"]
+	if !ok {
 		klog.Infof("logical switch port %s has no migrator options", lspName)
+		return nil
+	}
+	// A pair naming other nodes was set by another migration; an empty node name is unknown.
+	// After a failed migration the VM still runs on the source node, so a pair that starts at
+	// another node is left over from an earlier migration and is reset.
+	src, target, isPair := strings.Cut(requestedChassis, ",")
+	otherSource := isPair && srcNodeName != "" && src != srcNodeName
+	otherTarget := isPair && targetNodeName != "" && target != targetNodeName
+	if otherSource && !migratedFail || otherTarget && !otherSource {
+		klog.Infof("skip resetting migrator port %s: requested-chassis %q is not of the migration from %q to %q",
+			lspName, requestedChassis, srcNodeName, targetNodeName)
 		return nil
 	}
 	if migratedFail {

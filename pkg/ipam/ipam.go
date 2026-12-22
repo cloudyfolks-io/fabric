@@ -462,6 +462,14 @@ func (ipam *IPAM) GetPodAddress(podName string) []*SubnetAddress {
 	return addresses
 }
 
+// GetSubnet looks a subnet up under the lock that guards the map; the subnet has its own lock.
+func (ipam *IPAM) GetSubnet(name string) (*Subnet, bool) {
+	ipam.mutex.RLock()
+	defer ipam.mutex.RUnlock()
+	subnet, ok := ipam.Subnets[name]
+	return subnet, ok
+}
+
 func (ipam *IPAM) ContainAddress(address string) bool {
 	ipam.mutex.RLock()
 	defer ipam.mutex.RUnlock()

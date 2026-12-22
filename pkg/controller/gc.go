@@ -264,7 +264,7 @@ func (c *Controller) gcVip() error {
 }
 
 func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
-	if _, ok := c.ipam.Subnets[ip.Spec.Subnet]; !ok {
+	if _, ok := c.ipam.GetSubnet(ip.Spec.Subnet); !ok {
 		return false, nil
 	}
 
@@ -278,8 +278,8 @@ func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
 
 	if ip.Spec.PodType == util.KindVirtualMachine {
 		_, err := c.config.KubevirtClient.VirtualMachine(ip.Spec.Namespace).Get(context.Background(), ip.Spec.PodName, metav1.GetOptions{})
-		if err != nil && k8serrors.IsNotFound(err) {
-			return false, nil
+		if k8serrors.IsNotFound(err) {
+			return c.standaloneVMIExists(ip.Spec.Namespace, ip.Spec.PodName)
 		}
 		return true, err
 	}
@@ -330,6 +330,23 @@ func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// standaloneVMIExists reports whether a VMI without a VirtualMachine, or one of its launcher pods,
+// still uses the address of the VMI.
+func (c *Controller) standaloneVMIExists(namespace, name string) (bool, error) {
+	vmi, err := c.config.KubevirtClient.VirtualMachineInstance(namespace).Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return false, err
+	}
+	if err == nil && vmi.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	pods, err := c.podsLister.Pods(namespace).List(labels.Everything())
+	if err != nil {
+		return false, err
+	}
+	return hasAliveSiblingVMPod(pods, name, ""), nil
 }
 
 func (c *Controller) gcIP() error {
@@ -488,7 +505,8 @@ func (c *Controller) markAndCleanLSP() error {
 				continue
 			}
 			if key := lsp.ExternalIDs["pod"]; key != "" {
-				c.ipam.ReleaseAddressByPod(key, ipCR.Spec.Subnet)
+				// only this NIC: the pod's other attachments in the subnet are still in use
+				c.ipam.ReleaseAddressByNic(key, lsp.Name, ipCR.Spec.Subnet)
 			}
 		} else {
 			klog.Infof("gc skip reserved ip %s", ipCR.Name)
