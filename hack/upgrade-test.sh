@@ -8,7 +8,7 @@
 #     --to-ref REF         chart of the upgrade (default: from-ref)
 #     --to-image IMAGE     image of the upgrade (default: from-image)
 #     --upgrade FILE       file which defines upgrade(), or a name in hack/upgrade-test/
-#                          (helm, nodes-first, restart, rollback; default: helm)
+#                          (helm, nodes-first, restart, retry, rollback; default: helm)
 #     --out DIR            logs and report.md (default: ./upgrade-test-out)
 #     --keep               leave the cluster and the containers
 #
@@ -650,7 +650,8 @@ check_end() {
         done
     done
     printf '%s\n' '```' "## Restarts" '```' >&3
-    loops=$(kube_system_restarts)
+    # without those of the setup
+    loops=$(kube_system_restarts | grep -vxFf "$OUT/restarts-before.txt" || true)
     echo "${loops:-none}" >&3
     [ -z "$loops" ] || fail "containers restarted: $(echo "$loops" | tr '\n' ' ')"
     echo '```' >&3
@@ -698,6 +699,7 @@ write_probe_conf
 start_probes
 check_probes_work
 
+kube_system_restarts >"$OUT/restarts-before.txt"
 step baseline
 python3 "$LIB/watch.py" >"$OUT/rollout.log" &
 WATCHER=$!
