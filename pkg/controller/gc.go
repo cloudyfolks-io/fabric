@@ -527,6 +527,16 @@ func (c *Controller) markAndCleanLSP() error {
 	}
 	lastNoPodLSP = noPodLSP
 
+	// The add handler creates the port of an allocated node again; nothing else does before a restart.
+	for _, node := range nodes {
+		portName := util.NodeLspName(node.Name)
+		if node.Annotations[util.AllocatedAnnotation] == "true" && !lspMap.Has(portName) {
+			klog.Warningf("logical switch port %s of node %s is missing, enqueue the node", portName, node.Name)
+			c.addNodeQueue.Add(node.Name)
+			ipMap.Remove(portName)
+		}
+	}
+
 	ipMap.Each(func(ipName string) bool {
 		if !lspMap.Has(ipName) {
 			klog.Errorf("lsp lost for pod %s, please delete the pod and retry", ipName)
