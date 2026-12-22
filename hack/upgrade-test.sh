@@ -553,10 +553,14 @@ delete_pod() {
     fi
 }
 
+# false also after the script was killed: a loop which lived on would change the
+# cluster of the next run in the same output directory
+running() { [ ! -f "$OUT/stop" ] && kill -0 $$ 2>/dev/null; }
+
 pod_changes() {
     local i=0 old
     declare -A watcher
-    while [ ! -f "$OUT/stop" ]; do
+    while running; do
         watch_new_pod "new-$i" $((i % 3)) &
         watcher[$i]=$!
         old=$((i - 6))
@@ -573,7 +577,7 @@ pod_changes() {
 service_changes() {
     local ip color=green
     ip=$(k get svc flip -o jsonpath='{.spec.clusterIP}')
-    while [ ! -f "$OUT/stop" ]; do
+    while running; do
         local t0
         t0=$(now)
         k patch svc flip -p "{\"spec\":{\"selector\":{\"color\":\"$color\"}}}" >/dev/null
@@ -586,7 +590,7 @@ service_changes() {
 policy_changes() {
     local ip state=deny t0
     ip=$(ip_of toggle)
-    while [ ! -f "$OUT/stop" ]; do
+    while running; do
         t0=$(now)
         toggle_policy $state | kubectl apply -f - >/dev/null
         if [ $state = deny ]; then
