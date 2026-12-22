@@ -8,8 +8,12 @@ import sys
 
 out = sys.argv[1]
 INTERVAL = float(os.environ.get("PROBE_INTERVAL", "0.2"))
+TIMEOUT = 2.0  # of probe.py
 # a gap below this is jitter of the probe and not an outage
 NOISE = max(1.0, 3 * INTERVAL)
+# A longer outage, or a change which a node sees later, fails the test.
+MAX_GAP = float(os.environ.get("MAX_GAP", "3"))
+MAX_CHANGE = float(os.environ.get("MAX_CHANGE", "15"))
 
 
 def rows(name, sep=None):
@@ -77,7 +81,12 @@ for name in sorted(probes):
                 first = t
         if first is not None:
             outages.append((data[-1][0] - first + INTERVAL, first))
+        # a probe which stops running, as in a pod of a rebooted node, logs no failure
+        points = [begin] + [t for t, _ in data] + [end]
+        outages += [(b - a, a) for a, b in zip(points, points[1:]) if b - a > NOISE + TIMEOUT]
     longest, at = max(outages, default=(0, None))
+    if longest > MAX_GAP:
+        failures.append("%s: gap of %.1f s at %.0f s" % (name, longest, at - begin))
     table.append((name, len(data), bad, breaks, sum(g for g, _ in outages), longest, at))
     last = [result for t, result in data if t > end - 10]
     if not last or any(result != "ok" for result in last):
@@ -129,6 +138,8 @@ order = [name.split()[0] for _, name in steps]
 for (step, kind, node), values in sorted(events.items(), key=lambda e: (order.index(e[0][0]) if e[0][0] in order else -1, e[0][1:])):
     done = [v for v in values if v[0] is not None]
     worst = max(done, default=None)
+    if worst and kind != "pod-delete" and worst[0] > MAX_CHANGE:
+        failures.append("%s on %s: seen after %.1f s, changed at %.0f s" % (kind, node, worst[0], worst[1] - begin))
     lines.append("| %s | %s | %s | %d | %s | %s | %s | %d |" % (
         step, kind, node, len(values),
         "%.1f" % statistics.median(v for v, _ in done) if done else "",

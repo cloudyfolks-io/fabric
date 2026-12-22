@@ -12,6 +12,9 @@
 #     --out DIR            logs and report.md (default: ./upgrade-test-out)
 #     --keep               leave the cluster and the containers
 #
+# HELM_ARGS="..." is added to the install and to every upgrade, MASTERS=1 labels
+# only the first node as a master. The report fails on an outage above MAX_GAP
+# (3 s) and on a change which a node sees after more than MAX_CHANGE (15 s).
 # NODE_PAUSE=SECONDS holds the ovs-ovn rollout that long after each node, to
 # stand for a region with many nodes.
 #
@@ -37,6 +40,8 @@ NODE_IMAGE=${NODE_IMAGE:-kindest/node:v1.36.1}
 BASELINE=${BASELINE:-60}
 SETTLE=${SETTLE:-60}
 CHANGE_TIMEOUT=${CHANGE_TIMEOUT:-600}
+MASTERS=${MASTERS:-3}
+read -ra HELM_EXTRA <<<"${HELM_ARGS:-}"
 export PROBE_INTERVAL=${PROBE_INTERVAL:-0.2}
 
 while [ $# -gt 0 ]; do
@@ -82,7 +87,7 @@ export KUBECONFIG=$OUT/kubeconfig
 cat >"$OUT/args.txt" <<EOF
 from $FROM_REF $FROM_IMAGE
 to $TO_REF $TO_IMAGE
-upgrade $(basename "$UPGRADE")${NODE_PAUSE:+, node pause $NODE_PAUSE s}
+upgrade $(basename "$UPGRADE")${NODE_PAUSE:+, node pause $NODE_PAUSE s}, $MASTERS masters${HELM_ARGS:+, $HELM_ARGS}
 EOF
 
 now() { date +%s.%3N; }
@@ -150,7 +155,7 @@ helm_chart() {
     helm "$verb" fabric "$(chart_dir "$ref")" --wait --timeout 15m \
         --set "global.registry.address=$REGISTRY" \
         --set "global.images.fabric.repository=$REPOSITORY" \
-        --set "global.images.fabric.tag=$TAG" "$@"
+        --set "global.images.fabric.tag=$TAG" "${HELM_EXTRA[@]}" "$@"
 }
 
 helm_upgrade() {
@@ -178,8 +183,10 @@ networking:
   serviceSubnet: 10.96.0.0/12
 nodes:
 EOF
+    local i=0
     for node in control-plane worker worker; do
-        printf '  - role: %s\n    image: %s\n    labels:\n      fabric/role: master\n' "$node" "$NODE_IMAGE" >>"$OUT/kind.yaml"
+        printf '  - role: %s\n    image: %s\n' "$node" "$NODE_IMAGE" >>"$OUT/kind.yaml"
+        [ $((i++)) -ge "$MASTERS" ] || printf '    labels:\n      fabric/role: master\n' >>"$OUT/kind.yaml"
     done
     kind create cluster --name "$CLUSTER" --config "$OUT/kind.yaml"
     for node in "${NODES[@]}"; do
