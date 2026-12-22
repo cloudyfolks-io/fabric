@@ -15,5 +15,6 @@ The fabric-specific documentation is in this directory:
   single-replica `ovn-central` on a PersistentVolume
 - [proposals/](proposals/): feature proposals
 - [release.md](release.md): the release process
+- [upstream.md](upstream.md): which Kube-OVN fixes are reviewed and ported
 
 Design rules are in [DESIGN.md](../DESIGN.md).
