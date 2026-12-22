@@ -69,3 +69,11 @@ func TestNamespaceLabelChangeRefreshesAStillMatchingNetworkPolicy(t *testing.T) 
 
 	require.Equal(t, 1, c.updateNpQueue.Len())
 }
+
+func TestNamespaceMatchLeavesTheNamespaceUnchanged(t *testing.T) {
+	c := newNetworkPolicyEnqueueController(t)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "unlabelled"}}
+
+	require.Empty(t, c.namespaceMatchNetworkPolicies(ns))
+	require.Nil(t, ns.Labels, "the namespace comes from the informer cache")
+}
