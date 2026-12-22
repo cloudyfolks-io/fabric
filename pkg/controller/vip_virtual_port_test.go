@@ -88,3 +88,47 @@ func newVipLister(t *testing.T, vips ...*fabricv1.Vip) fabriclister.VipLister {
 	}
 	return fabriclister.NewVipLister(indexer)
 }
+
+func TestADeletingVipGetsNoVirtualPorts(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	now := metav1.Now()
+	fc.fakeController.virtualIpsLister = newVipLister(t, &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{Name: "ha", DeletionTimestamp: &now},
+		Spec:       fabricv1.VipSpec{Namespace: "default", Subnet: util.DefaultSubnet},
+		Status:     fabricv1.VipStatus{V4ip: "10.16.0.9", Mac: "02:00:00:00:00:09"},
+	})
+
+	require.NoError(t, fc.fakeController.handleUpdateVirtualParents("ha"))
+}
+
+func TestAFinishedPodIsNoVirtualParent(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods: []*corev1.Pod{{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "done", Namespace: "default", Labels: map[string]string{"app": "x"},
+				Annotations: map[string]string{util.AAPsAnnotation: "ha", util.LogicalSwitchAnnotation: util.DefaultSubnet},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-a", RestartPolicy: corev1.RestartPolicyNever},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		}},
+		Subnets: []*fabricv1.Subnet{{
+			ObjectMeta: metav1.ObjectMeta{Name: util.DefaultSubnet},
+			Spec:       fabricv1.SubnetSpec{Provider: util.OvnProvider, Vpc: util.DefaultVpc},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.virtualIpsLister = newVipLister(t, &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{Name: "ha"},
+		Spec:       fabricv1.VipSpec{Namespace: "default", Subnet: util.DefaultSubnet, Selector: []string{"app: x"}},
+		Status:     fabricv1.VipStatus{V4ip: "10.16.0.9"},
+	})
+	c.updatePodSecurityQueue = newTypedRateLimitingQueue[string]("UpdatePodSecurity", nil)
+	t.Cleanup(c.updatePodSecurityQueue.ShutDown)
+	mock := fc.mockOvnClient.EXPECT()
+	mock.CreateVirtualLogicalSwitchPort("ha", util.DefaultSubnet, "10.16.0.9").Return(nil)
+	mock.SetVirtualLogicalSwitchPortVirtualParents("ha", "").Return(nil)
+
+	require.NoError(t, c.handleUpdateVirtualParents("ha"))
+}
