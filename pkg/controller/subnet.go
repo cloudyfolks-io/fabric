@@ -57,6 +57,36 @@ func (c *Controller) enqueueDeleteSubnet(obj any) {
 	c.deleteSubnetQueue.Add(subnet)
 }
 
+// withoutSuccessorCIDRs returns a copy of the deleted subnet without the CIDRs that a live subnet
+// of the same VPC routes now. A static route also has its gateway and route table as identity.
+func withoutSuccessorCIDRs(deleted *fabricv1.Subnet, subnets []*fabricv1.Subnet, staticRoute bool) *fabricv1.Subnet {
+	v4Gw, v6Gw := util.SplitStringIP(deleted.Spec.Gateway)
+	var kept []string
+	for cidr := range strings.SplitSeq(deleted.Spec.CIDRBlock, ",") {
+		taken := slices.ContainsFunc(subnets, func(s *fabricv1.Subnet) bool {
+			if s.Name == deleted.Name || !s.DeletionTimestamp.IsZero() || s.Spec.Vpc != deleted.Spec.Vpc ||
+				(s.Spec.Vlan != "" && !s.Spec.LogicalGateway && !s.Spec.U2OInterconnection) ||
+				!slices.Contains(strings.Split(s.Spec.CIDRBlock, ","), cidr) {
+				return false
+			}
+			if !staticRoute {
+				return true
+			}
+			gateway := v4Gw
+			if util.CheckProtocol(cidr) == fabricv1.ProtocolIPv6 {
+				gateway = v6Gw
+			}
+			return s.Spec.RouteTable == deleted.Spec.RouteTable && slices.Contains(strings.Split(s.Spec.Gateway, ","), gateway)
+		})
+		if !taken {
+			kept = append(kept, cidr)
+		}
+	}
+	subnet := deleted.DeepCopy()
+	subnet.Spec.CIDRBlock = strings.Join(kept, ",")
+	return subnet
+}
+
 func readyToRemoveFinalizer(subnet *fabricv1.Subnet) bool {
 	if subnet.DeletionTimestamp.IsZero() {
 		return false
@@ -920,8 +950,14 @@ func (c *Controller) handleDeleteSubnet(subnet *fabricv1.Subnet) error {
 		klog.Errorf("failed to delete policy route for underlay to overlay subnet interconnection %s, %v", subnet.Name, err)
 		return err
 	}
+	// A subnet with the same CIDR may have been created and programmed by now: keep its routes.
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list subnets: %v", err)
+		return err
+	}
 	if subnet.Spec.Vpc != c.config.ClusterRouter {
-		if err := c.deleteStaticRouteForU2OInterconn(subnet); err != nil {
+		if err := c.deleteStaticRouteForU2OInterconn(withoutSuccessorCIDRs(subnet, subnets, true)); err != nil {
 			klog.Errorf("failed to delete static route for underlay to overlay subnet interconnection %s, %v", subnet.Name, err)
 			return err
 		}
@@ -936,7 +972,10 @@ func (c *Controller) handleDeleteSubnet(subnet *fabricv1.Subnet) error {
 	}
 
 	if subnet.Spec.Vpc != c.config.ClusterRouter {
-		if err := c.deleteCustomVPCPolicyRoutesForSubnet(subnet); err != nil {
+		remaining := withoutSuccessorCIDRs(subnet, subnets, false)
+		if remaining.Spec.CIDRBlock == "" {
+			klog.Infof("policy routes of subnet %s belong to its successor, keep them", subnet.Name)
+		} else if err := c.deleteCustomVPCPolicyRoutesForSubnet(remaining); err != nil {
 			klog.Errorf("failed to delete custom vpc routes subnet %s, %v", subnet.Name, err)
 			return err
 		}
@@ -955,7 +994,7 @@ func (c *Controller) handleDeleteSubnet(subnet *fabricv1.Subnet) error {
 		return err
 	}
 
-	err := c.handleDeleteLogicalSwitch(subnet.Name)
+	err = c.handleDeleteLogicalSwitch(subnet.Name)
 	if err != nil {
 		klog.Errorf("failed to delete logical switch %s %v", subnet.Name, err)
 		return err
