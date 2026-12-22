@@ -30,15 +30,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Helm
-        uses: azure/setup-helm@v5.0.1
+        uses: azure/setup-helm@v5.1.0
 
-      - uses: actions/setup-python@v7.0.0
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.x'
           check-latest: true
 
       - name: Set up chart-testing
-        uses: helm/chart-testing-action@v2.8.0
+        uses: helm/chart-testing-action@v2.9.0
 
       - name: Run chart-testing (lint)
         run: ct lint --config charts/fabric/ct.yaml
@@ -60,36 +60,45 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Helm
-        uses: azure/setup-helm@v5.0.1
+        uses: azure/setup-helm@v5.1.0
 
-      - uses: actions/setup-python@v7.0.0
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.x'
           check-latest: true
 
       - name: Set up chart-testing
-        uses: helm/chart-testing-action@v2.8.0
+        uses: helm/chart-testing-action@v2.9.0
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
 
       - name: Set up Go
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           check-latest: false
+          cache: false
 
       # A release publishes the base image, so a new BASE_VERSION has none until then.
+      # base-image.yaml publishes one for CI when the change is merged.
       - name: Build the base image if it is not published
         env:
           GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
         run: |
           image="$(make -s print-base-image):$(cat BASE_VERSION)"
-          if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+          source_image="$(make -s print-base-image):$(hack/base-image-tag.sh base)"
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            exit
+          fi
+          if docker manifest inspect "$source_image" >/dev/null 2>&1; then
+            docker pull "$source_image"
+            docker tag "$source_image" "$image"
+          else
             docker buildx build --platform linux/amd64 --build-arg ARCH=amd64 --build-arg GO_VERSION \
               -t "$image" -o type=docker -f dist/images/Dockerfile.base dist/images/
           fi

@@ -426,6 +426,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-base: ${{ steps.check.outputs.build-base }}
+      base-tag: ${{ steps.check.outputs.base-tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -435,13 +436,25 @@ jobs:
 
       - id: check
         run: |
-          base_tag=$(cat BASE_VERSION)
-          for tag in "$base_tag" "$base_tag-debug" "$base_tag-amd64-legacy"; do
-            if ! docker manifest inspect "$(make -s print-base-image):$tag" >/dev/null 2>&1; then
+          image=$(make -s print-base-image)
+          published() {
+            local tag
+            for tag in "$1" "$1-debug" "$1-amd64-legacy"; do
+              docker manifest inspect "$image:$tag" >/dev/null 2>&1 || return 1
+            done
+            echo "base-tag=$1" >> "$GITHUB_OUTPUT"
+          }
+          # base-image.yaml publishes this one from the target branches. Older candidates have no script.
+          source_tag=$(bash hack/base-image-tag.sh base || true)
+          use_source_tag_or_build() {
+            if [ -z "$source_tag" ] || ! published "$source_tag"; then
               echo build-base=1 >> "$GITHUB_OUTPUT"
-              exit
             fi
-          done
+          }
+          if ! published "$(cat BASE_VERSION)"; then
+            use_source_tag_or_build
+            exit
+          fi
           if [ ${{ github.event_name }} != 'pull_request' ]; then
             exit
           fi
@@ -455,13 +468,13 @@ jobs:
           dist/images/go-deps/rebuild-go-deps.sh
           EOF
           if git diff --name-only HEAD^ HEAD | grep -Ff "$tmp_dir/on_changes.txt"; then
-            echo build-base=1 >> "$GITHUB_OUTPUT"
+            use_source_tag_or_build
           fi
           rm -frv "$tmp_dir"
 
       - name: Free disk space
         if: steps.check.outputs.build-base == 1
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: docker/setup-buildx-action@v4
         if: steps.check.outputs.build-base == 1
@@ -509,6 +522,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       build-dpdk-base: ${{ steps.check.outputs.build-dpdk-base }}
+      base-tag: ${{ steps.check.outputs.base-tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -518,8 +532,20 @@ jobs:
 
       - id: check
         run: |
-          if ! docker manifest inspect "$(make -s print-base-image):$(cat BASE_VERSION)-dpdk" >/dev/null 2>&1; then
-            echo build-dpdk-base=1 >> "$GITHUB_OUTPUT"
+          image=$(make -s print-base-image)
+          published() {
+            docker manifest inspect "$image:$1-dpdk" >/dev/null 2>&1 || return 1
+            echo "base-tag=$1" >> "$GITHUB_OUTPUT"
+          }
+          # base-image.yaml publishes this one from the target branches. Older candidates have no script.
+          source_tag=$(bash hack/base-image-tag.sh dpdk || true)
+          use_source_tag_or_build() {
+            if [ -z "$source_tag" ] || ! published "$source_tag"; then
+              echo build-dpdk-base=1 >> "$GITHUB_OUTPUT"
+            fi
+          }
+          if ! published "$(cat BASE_VERSION)"; then
+            use_source_tag_or_build
             exit
           fi
           if [ ${{ github.event_name }} != 'pull_request' ]; then
@@ -532,13 +558,13 @@ jobs:
           dist/images/tests/ovsdb-raft-rejoin.py
           EOF
           if git diff --name-only HEAD^ HEAD | grep -Ff "$tmp_dir/on_changes.txt"; then
-            echo build-dpdk-base=1 >> "$GITHUB_OUTPUT"
+            use_source_tag_or_build
           fi
           rm -frv "$tmp_dir"
 
       - name: Free disk space
         if: steps.check.outputs.build-dpdk-base == 1
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: docker/setup-buildx-action@v4
         if: steps.check.outputs.build-dpdk-base == 1
@@ -600,6 +626,17 @@ jobs:
             ${{ runner.os }}-lint-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
 
+      - name: Restore the Go cache of the target branch
+        if: github.event_name != 'push'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-lint-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.base_ref || github.ref_name }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-lint-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.base_ref || github.ref_name }}-
+
       - name: Unit test
         run: make ut
 
@@ -628,7 +665,7 @@ jobs:
       - build-fabric-dpdk-base
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -662,14 +699,14 @@ jobs:
 
       - name: Pull dpdk base image
         if: needs.build-fabric-dpdk-base.outputs.build-dpdk-base != 1
-        run: make pull-base-dpdk
+        run: make pull-base-dpdk BASE_VERSION_TAG="${{ needs.build-fabric-dpdk-base.outputs.base-tag }}"
 
       - name: Build dpdk
         run: |
           if [ ${{ needs.build-fabric-dpdk-base.outputs.build-dpdk-base || 0 }} = 1 ]; then
             make build-fabric-dpdk
           else
-            make image-fabric-dpdk
+            make image-fabric-dpdk BASE_VERSION_TAG="${{ needs.build-fabric-dpdk-base.outputs.base-tag }}"
           fi
           make tar-fabric-dpdk
 
@@ -688,7 +725,7 @@ jobs:
       - build-fabric-base
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -719,6 +756,17 @@ jobs:
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
             ${{ runner.os }}-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
+      - name: Restore the Go cache of the target branch
+        if: github.event_name != 'push'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.base_ref || github.ref_name }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.base_ref || github.ref_name }}-
+
       - name: Download base images
         if: needs.build-fabric-base.outputs.build-base == 1
         uses: actions/download-artifact@v8
@@ -735,7 +783,7 @@ jobs:
 
       - name: Pull base images
         if: needs.build-fabric-base.outputs.build-base != 1
-        run: make pull-base
+        run: make pull-base BASE_VERSION_TAG="${{ needs.build-fabric-base.outputs.base-tag }}"
 
       - name: Resolve base image
         id: base-image
@@ -820,7 +868,7 @@ jobs:
           if [ ${{ needs.build-fabric-base.outputs.build-base || 0 }} = 1 ]; then
             make build-fabric
           else
-            make image-fabric
+            make image-fabric BASE_VERSION_TAG="${{ needs.build-fabric-base.outputs.base-tag }}"
           fi
           make tar-fabric
 
@@ -893,7 +941,7 @@ jobs:
 
       - name: Free disk space
         if: steps.lookup-go-cache.outputs.cache-hit != 'true'
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - name: Go cache
         if: steps.lookup-go-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
@@ -922,7 +970,7 @@ jobs:
           find test/e2e -name '*.test' -type f -print | sort > binary-paths
           test -s binary-paths
           xargs sha256sum < binary-paths > .e2e-binaries.sha256
-          tar -cf "$RUNNER_TEMP/binaries.tar" -T binary-paths .e2e-prebuilt .e2e-binaries.sha256
+          ZSTD_NBTHREADS=0 tar --zstd -cf "$RUNNER_TEMP/binaries.tar" -T binary-paths .e2e-prebuilt .e2e-binaries.sha256
 
       - uses: actions/upload-artifact@v7
         with:
@@ -953,7 +1001,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           sha256sum test/e2e/kamaji/kamaji.test > .e2e-binaries.sha256
           mkdir -p "$RUNNER_TEMP/hosted-binaries"
-          tar -cf "$RUNNER_TEMP/hosted-binaries/binaries.tar" .e2e-prebuilt .e2e-binaries.sha256 test/e2e/kamaji/kamaji.test
+          ZSTD_NBTHREADS=0 tar --zstd -cf "$RUNNER_TEMP/hosted-binaries/binaries.tar" .e2e-prebuilt .e2e-binaries.sha256 test/e2e/kamaji/kamaji.test
 
       - uses: actions/upload-artifact@v7
         with:
@@ -1017,7 +1065,7 @@ jobs:
       matrix: ${{ fromJSON(needs.e2e-selection.outputs.k8sConformanceMatrix) }}
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -1067,7 +1115,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1210,7 +1258,7 @@ jobs:
           - lax
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -1250,7 +1298,7 @@ jobs:
       - name: Install kind
         env:
           NP_ENFORCEMENT: "${{ matrix.np-enforcement }}"
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1390,7 +1438,7 @@ jobs:
           - lax
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -1402,7 +1450,7 @@ jobs:
         with: *approved-e2e-source
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1535,7 +1583,7 @@ jobs:
       matrix: ${{ fromJSON(needs.e2e-selection.outputs.fabricConformanceMatrix) }}
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -1568,7 +1616,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1712,7 +1760,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -1745,7 +1793,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1852,7 +1900,7 @@ jobs:
           - dual
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -1885,7 +1933,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1980,7 +2028,7 @@ jobs:
           - ipv4
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2016,7 +2064,7 @@ jobs:
           restore-keys: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2128,7 +2176,7 @@ jobs:
             tenant-control-plane-replicas: 3
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2168,7 +2216,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2272,7 +2320,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2280,7 +2328,7 @@ jobs:
           persist-credentials: false
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2335,7 +2383,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2343,7 +2391,7 @@ jobs:
           persist-credentials: false
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2396,7 +2444,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2404,7 +2452,7 @@ jobs:
           persist-credentials: false
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2459,7 +2507,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2467,7 +2515,7 @@ jobs:
           persist-credentials: false
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2523,7 +2571,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2556,7 +2604,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2621,7 +2669,7 @@ jobs:
           - v1.29.14
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2629,7 +2677,7 @@ jobs:
           persist-credentials: false
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2692,7 +2740,7 @@ jobs:
           - overlay
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2723,7 +2771,7 @@ jobs:
           restore-keys: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2812,7 +2860,7 @@ jobs:
           - overlay
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -2843,7 +2891,7 @@ jobs:
           restore-keys: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -2935,13 +2983,13 @@ jobs:
           - underlay
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.headSHA || github.sha }}
           persist-credentials: false
-      - uses: azure/setup-helm@v5.0.1
+      - uses: azure/setup-helm@v5.1.0
         with:
           version: '${{ env.HELM_VERSION }}'
 
@@ -2980,7 +3028,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3085,7 +3133,7 @@ jobs:
           - dual
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3118,7 +3166,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3190,7 +3238,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3202,7 +3250,7 @@ jobs:
         with: *approved-e2e-source
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3271,7 +3319,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3304,7 +3352,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3391,7 +3439,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3424,7 +3472,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3518,7 +3566,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3551,7 +3599,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3639,7 +3687,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3672,7 +3720,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3764,7 +3812,7 @@ jobs:
           - underlay
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3797,7 +3845,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3859,7 +3907,7 @@ jobs:
           - dual
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -3892,7 +3940,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -3979,7 +4027,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -4012,7 +4060,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -4097,7 +4145,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
       - uses: actions/checkout@v7
         with:
@@ -4130,7 +4178,7 @@ jobs:
             ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
