@@ -145,9 +145,9 @@ With the nodes first:
 A new ovs-ovn pod which crash loops stops the traffic of its node, and the
 rollout can reach every node. With a memory limit of 25Mi, traffic of all three
 nodes stopped for 263 s, until `helm upgrade` ran again with a correct limit.
-That retry finished the upgrade. A second test stopped one node: the pre-upgrade
-hook failed and changed nothing, and after the deletion of its Node object the
-upgrade finished.
+That retry finished the upgrade. A second test stopped one node before another
+`helm upgrade`: the pre-upgrade hook failed and changed nothing, and after the
+deletion of its Node object the upgrade finished.
 
 `hack/upgrade-test.sh --upgrade retry` runs the failed upgrade and the retry.
 
@@ -210,7 +210,7 @@ is applied later without the hooks would keep the version match off:
     ovs-vsctl remove open . external-ids fabric-hold-northd-match
 
 `hack/upgrade-test.sh --upgrade rollback` runs this way back. The restart of the
-gateway node cuts inbound DNAT and outbound SNAT connections, see below. While
+gateway node cuts inbound DNAT and outbound SNAT connections, see above. While
 v1.2.9 ovs-ovn pods restart, a connection which a network policy denies can
 succeed.
 
