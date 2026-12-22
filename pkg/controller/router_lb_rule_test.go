@@ -626,7 +626,7 @@ func Test_checkEipPortConflictBetweenPendingOvnDnatRules(t *testing.T) {
 	rule := func(name string) *fabricv1.OvnDnatRule {
 		return &fabricv1.OvnDnatRule{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "80", Protocol: "tcp"},
+			Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "80", InternalPort: "80", Protocol: "tcp", Vpc: "vpc", V4Ip: "10.0.0.2"},
 		}
 	}
 	first, second := rule("dnat-a"), rule("dnat-b")
@@ -1124,4 +1124,42 @@ func Test_enqueueUpdateRouterLBRule_isRecreate(t *testing.T) {
 			assert.Equal(t, tt.wantIsRecreate, info.IsRecreate)
 		})
 	}
+}
+
+func Test_ovnDnatHoldsPort(t *testing.T) {
+	rule := func(name string, age int, mutate ...func(*fabricv1.OvnDnatRule)) *fabricv1.OvnDnatRule {
+		r := &fabricv1.OvnDnatRule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.Unix(int64(100-age), 0)},
+			Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "80", InternalPort: "80", Protocol: "tcp", Vpc: "vpc", V4Ip: "10.0.0.2"},
+		}
+		for _, m := range mutate {
+			m(r)
+		}
+		return r
+	}
+	started := func(r *fabricv1.OvnDnatRule) { r.Status.V4Eip = "192.0.2.1" }
+	ready := func(r *fabricv1.OvnDnatRule) { started(r); r.Status.Ready = true }
+
+	// exactly one of two half programmed rules gets the port
+	old, young := rule("old", 2, started), rule("young", 1, started)
+	require.True(t, ovnDnatHoldsPort(old, young))
+	require.False(t, ovnDnatHoldsPort(young, old))
+
+	// a ready rule wins over an older half programmed one
+	old, young = rule("old", 2, started), rule("young", 1, ready)
+	require.True(t, ovnDnatHoldsPort(young, old))
+	require.False(t, ovnDnatHoldsPort(old, young))
+
+	// an older rule which its spec can never program does not block
+	for _, broken := range []func(*fabricv1.OvnDnatRule){
+		func(r *fabricv1.OvnDnatRule) { r.Spec.Protocol = "" },
+		func(r *fabricv1.OvnDnatRule) { r.Spec.InternalPort = "" },
+		func(r *fabricv1.OvnDnatRule) { r.Spec.V4Ip = "" },
+		func(r *fabricv1.OvnDnatRule) { r.Spec.Vpc = "" },
+	} {
+		require.False(t, ovnDnatHoldsPort(rule("old", 2, broken), rule("young", 1)))
+	}
+	// one that takes its address from an IP can be programmed later
+	byIPName := rule("old", 2, func(r *fabricv1.OvnDnatRule) { r.Spec.V4Ip, r.Spec.Vpc, r.Spec.IPName = "", "", "web.default" })
+	require.True(t, ovnDnatHoldsPort(byIPName, rule("young", 1)))
 }

@@ -396,6 +396,11 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 		return nil
 	}
 
+	// the delete handler removes the ports: they must not come back
+	if !cachedVip.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
 	if (cachedVip.Status.V4ip == "" && cachedVip.Status.V6ip == "") || cachedVip.Spec.Namespace == "" {
 		return nil
 	}
@@ -434,7 +439,7 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 	var virtualParents []string
 	parentNodes := make(map[string]bool)
 	for _, pod := range pods {
-		if pod.Annotations == nil {
+		if pod.Annotations == nil || !isPodAlive(pod) {
 			continue
 		}
 		if aaps := strings.Split(pod.Annotations[util.AAPsAnnotation], ","); !slices.Contains(aaps, cachedVip.Name) {

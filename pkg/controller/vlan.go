@@ -222,6 +222,18 @@ func (c *Controller) handleUpdateVlan(key string) error {
 			return err
 		}
 	}
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list subnets: %v", err)
+		return err
+	}
+	// also while in conflict, so that the subnets follow as soon as that changes
+	for _, subnet := range subnets {
+		if subnet.Spec.Vlan == vlan.Name {
+			c.addOrUpdateSubnetQueue.Add(subnet.Name)
+		}
+	}
+
 	newVlan := vlan.DeepCopy()
 	if err = c.checkVlanConflict(newVlan); err != nil {
 		klog.Errorf("failed to check vlan %s: %v", vlan.Name, err)
@@ -240,12 +252,6 @@ func (c *Controller) handleUpdateVlan(key string) error {
 			klog.Errorf("failed to update status of provider network %s: %v", pn.Name, err)
 			return err
 		}
-	}
-
-	subnets, err := c.subnetsLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list subnets: %v", err)
-		return err
 	}
 
 	for _, subnet := range subnets {

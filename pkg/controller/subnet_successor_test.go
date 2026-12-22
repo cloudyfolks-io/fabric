@@ -9,6 +9,7 @@ import (
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 func TestDeleteSubnetKeepsTheRoutesOfASameCIDRSuccessor(t *testing.T) {
@@ -57,4 +58,50 @@ func TestHandleDeleteSubnetKeepsSuccessorRoutes(t *testing.T) {
 	mock.RemoveLogicalPatchPort("old-tenant", "tenant-old").Return(nil)
 
 	require.NoError(t, fc.fakeController.handleDeleteSubnet(deleted))
+}
+
+func TestDeletePolicyRouteByGatewayTypeKeepsTheRoutesOfASuccessor(t *testing.T) {
+	subnet := func(name, cidr, gatewayType string) *fabricv1.Subnet {
+		return &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       fabricv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: cidr, GatewayType: gatewayType},
+		}
+	}
+	deleted := subnet("old", "10.0.0.0/24,fd00::/64", fabricv1.GWCentralizedType)
+
+	for _, tc := range []struct {
+		name      string
+		successor *fabricv1.Subnet
+		matches   []string
+	}{
+		{
+			name:      "centralized successor of one family",
+			successor: subnet("new", "10.0.0.0/24", fabricv1.GWCentralizedType),
+			matches:   []string{"ip6.dst == fd00::/64", "ip6.src == fd00::/64"},
+		},
+		{
+			name:      "centralized successor of both families",
+			successor: subnet("new", "10.0.0.0/24,fd00::/64", fabricv1.GWCentralizedType),
+		},
+		{
+			// it has no src policy of its own, and the old one would reroute its traffic
+			name:      "distributed successor",
+			successor: subnet("new", "10.0.0.0/24,fd00::/64", fabricv1.GWDistributedType),
+			matches:   []string{"ip4.src == 10.0.0.0/24", "ip6.src == fd00::/64"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{tc.successor}})
+			require.NoError(t, err)
+			var deletedMatches []string
+			fc.mockOvnClient.EXPECT().DeleteLogicalRouterPolicy(util.DefaultVpc, gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ string, _ int, match string) error {
+					deletedMatches = append(deletedMatches, match)
+					return nil
+				}).AnyTimes()
+
+			require.NoError(t, fc.fakeController.deletePolicyRouteByGatewayType(deleted, fabricv1.GWCentralizedType, true))
+			require.ElementsMatch(t, tc.matches, deletedMatches)
+		})
+	}
 }

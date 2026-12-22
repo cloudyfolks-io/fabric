@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/ipam"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
@@ -109,6 +110,48 @@ func u2oOverlayOnlyRoutingEnabled(subnet *fabricv1.Subnet) bool {
 	return subnet != nil && subnet.Spec.U2OFeatures.OverlayOnlyRouting
 }
 
+// releaseDeletingSubnetAddresses releases the addresses the controller itself holds in a subnet
+// being deleted, once nothing else would do so and they would keep the finalizer for ever.
+func (c *Controller) releaseDeletingSubnetAddresses(subnet *fabricv1.Subnet) error {
+	users, err := c.subnetUsersBesidesGatewayPorts(subnet)
+	if err != nil {
+		return err
+	}
+	if users.EqualInt64(1) {
+		if err = c.releaseUnmarkedProbeVIP(subnet.Name); err != nil {
+			return err
+		}
+	}
+	// workloads that still hold the subnet need multicast until they are gone
+	if subnet.Status.McastQuerierIP == "" || (subnet.Spec.EnableMulticastSnoop && !users.EqualInt64(0)) {
+		return nil
+	}
+	disabled := subnet.DeepCopy()
+	disabled.Spec.EnableMulticastSnoop = false
+	if err = c.handleMcastQuerierChange(disabled); err != nil {
+		return err
+	}
+	_, err = c.releaseMcastQuerierIP(disabled)
+	return err
+}
+
+// subnetUsersBesidesGatewayPorts counts what uses the subnet, as its status does, without the
+// U2O interconnection and multicast querier addresses of the subnet itself.
+func (c *Controller) subnetUsersBesidesGatewayPorts(subnet *fabricv1.Subnet) (internal.BigInt, error) {
+	objs, err := c.ipIndexer.ByIndex(IndexIPBySubnet, subnet.Name)
+	if err != nil {
+		return internal.BigInt{}, err
+	}
+	var ips []*fabricv1.IP
+	for _, obj := range objs {
+		ip := obj.(*fabricv1.IP)
+		if !strings.HasPrefix(ip.Name, util.U2OInterconnName[0:20]) && !strings.HasPrefix(ip.Name, util.McastQuerierName[0:14]) {
+			ips = append(ips, ip)
+		}
+	}
+	return c.calculateUsingIPs(subnet, ips, filterNonGatewayExcludeIPs(subnet))
+}
+
 func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 	oldSubnet := oldObj.(*fabricv1.Subnet)
 	newSubnet := newObj.(*fabricv1.Subnet)
@@ -122,6 +165,14 @@ func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 
 	if oldSubnet.DeletionTimestamp.IsZero() && !newSubnet.DeletionTimestamp.IsZero() {
 		klog.Infof("enqueue update subnet %s triggered by deletion start", key)
+		c.addOrUpdateSubnetQueue.Add(key)
+		return
+	}
+
+	// a deleting subnet releases its own addresses when the last other user is gone
+	if !newSubnet.DeletionTimestamp.IsZero() && (!oldSubnet.Status.V4UsingIPs.Equal(newSubnet.Status.V4UsingIPs) ||
+		!oldSubnet.Status.V6UsingIPs.Equal(newSubnet.Status.V6UsingIPs)) {
+		klog.V(3).Infof("enqueue update subnet %s triggered by usage change during deletion", key)
 		c.addOrUpdateSubnetQueue.Add(key)
 		return
 	}
@@ -623,14 +674,8 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 
 	if !cachedSubnet.DeletionTimestamp.IsZero() {
 		deleting := cachedSubnet.DeepCopy()
-		// nothing else releases a querier that is disabled while the subnet is being deleted
-		if !deleting.Spec.EnableMulticastSnoop && deleting.Status.McastQuerierIP != "" {
-			if err = c.handleMcastQuerierChange(deleting); err != nil {
-				return err
-			}
-			if _, err = c.releaseMcastQuerierIP(deleting); err != nil {
-				return err
-			}
+		if err = c.releaseDeletingSubnetAddresses(deleting); err != nil {
+			return err
 		}
 		_, _, err = c.handleSubnetFinalizer(deleting)
 		return err
@@ -2438,7 +2483,21 @@ func (c *Controller) deletePolicyRouteByGatewayType(subnet *fabricv1.Subnet, gat
 		return nil
 	}
 
-	for cidr := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
+	// On deletion a successor with the same CIDR may be programmed already: keep its routes.
+	dstRouted, srcRouted := subnet, subnet
+	if isDelete {
+		subnets, err := c.subnetsLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to list subnets: %v", err)
+			return err
+		}
+		dstRouted = withoutSuccessorCIDRs(subnet, subnets, false)
+		// only a centralized successor has a src policy of its own
+		centralized := slices.DeleteFunc(subnets, func(s *fabricv1.Subnet) bool { return s.Spec.GatewayType != fabricv1.GWCentralizedType })
+		srcRouted = withoutSuccessorCIDRs(subnet, centralized, false)
+	}
+
+	for cidr := range strings.SplitSeq(dstRouted.Spec.CIDRBlock, ",") {
 		if cidr == "" || !isDelete {
 			continue
 		}
@@ -2475,9 +2534,9 @@ func (c *Controller) deletePolicyRouteByGatewayType(subnet *fabricv1.Subnet, gat
 		}
 	}
 
-	if gatewayType == fabricv1.GWCentralizedType {
+	if gatewayType == fabricv1.GWCentralizedType && srcRouted.Spec.CIDRBlock != "" {
 		klog.Infof("delete policy route for centralized subnet %s", subnet.Name)
-		if err := c.deletePolicyRouteForCentralizedSubnet(subnet); err != nil {
+		if err := c.deletePolicyRouteForCentralizedSubnet(srcRouted); err != nil {
 			klog.Errorf("delete policy route for subnet %s: %v", subnet.Name, err)
 			return err
 		}

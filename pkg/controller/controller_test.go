@@ -340,6 +340,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		ipam:                      ovnipam.NewIPAM(),
 		recorder:                  record.NewFakeRecorder(100),
 		nodeKeyMutex:              keymutex.NewHashed(0),
+		vlanKeyMutex:              keymutex.NewHashed(0),
 		podKeyMutex:               keymutex.NewHashed(0),
 		svcKeyMutex:               keymutex.NewHashed(0),
 		subnetKeyMutex:            keymutex.NewHashed(0),
