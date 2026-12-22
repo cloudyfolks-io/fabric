@@ -2435,6 +2435,20 @@ func (mr *MockACLMockRecorder) MigrateACLTier() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateACLTier", reflect.TypeOf((*MockACL)(nil).MigrateACLTier))
 }
 
+// MigrateSgBaseACLPriority mocks base method.
+func (m *MockACL) MigrateSgBaseACLPriority() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MigrateSgBaseACLPriority")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MigrateSgBaseACLPriority indicates an expected call of MigrateSgBaseACLPriority.
+func (mr *MockACLMockRecorder) MigrateSgBaseACLPriority() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateSgBaseACLPriority", reflect.TypeOf((*MockACL)(nil).MigrateSgBaseACLPriority))
+}
+
 // SGLostACL mocks base method.
 func (m *MockACL) SGLostACL(sg *v1.SecurityGroup) (bool, error) {
 	m.ctrl.T.Helper()
@@ -5592,6 +5606,20 @@ func (m *MockNbClient) MigrateACLTier() error {
 func (mr *MockNbClientMockRecorder) MigrateACLTier() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateACLTier", reflect.TypeOf((*MockNbClient)(nil).MigrateACLTier))
+}
+
+// MigrateSgBaseACLPriority mocks base method.
+func (m *MockNbClient) MigrateSgBaseACLPriority() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MigrateSgBaseACLPriority")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MigrateSgBaseACLPriority indicates an expected call of MigrateSgBaseACLPriority.
+func (mr *MockNbClientMockRecorder) MigrateSgBaseACLPriority() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateSgBaseACLPriority", reflect.TypeOf((*MockNbClient)(nil).MigrateSgBaseACLPriority))
 }
 
 // MigrateVendorExternalIDs mocks base method.

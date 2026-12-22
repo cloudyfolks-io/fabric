@@ -1827,6 +1827,44 @@ func (c *OVNNbClient) MigrateACLTier() error {
 	return nil
 }
 
+// MigrateSgBaseACLPriority raises the base allow ACLs of security groups above
+// the user rules. It updates them in place, in one transaction, so that a port
+// never misses an ACL, also in a group that is not reconciled afterwards.
+func (c *OVNNbClient) MigrateSgBaseACLPriority() error {
+	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
+	defer cancel()
+
+	legacyPriority, _ := strconv.Atoi(util.SecurityGroupLegacyBasePriority)
+	basePriority, _ := strconv.Atoi(util.SecurityGroupBasePriority)
+	sgPgPrefix := "ovn.sg."
+
+	var aclList []ovnnb.ACL
+	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool {
+		return acl.Priority == legacyPriority && acl.Action == ovnnb.ACLActionAllowRelated &&
+			acl.ExternalIDs["vendor"] == util.VendorTag && strings.HasPrefix(acl.ExternalIDs[aclParentKey], sgPgPrefix)
+	}).List(ctx, &aclList); err != nil {
+		return fmt.Errorf("list security group base acls with priority %d: %w", legacyPriority, err)
+	}
+
+	ops := make([]ovsdb.Operation, 0, len(aclList))
+	for _, acl := range aclList {
+		acl.Priority = basePriority
+		op, err := c.Where(&acl).Update(&acl, &acl.Priority)
+		if err != nil {
+			return fmt.Errorf("generate operations for updating acl %s priority: %w", acl.UUID, err)
+		}
+		ops = append(ops, op...)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+
+	if err := c.Transact("acl-migrate-sg-base-priority", ops); err != nil {
+		return fmt.Errorf("migrate security group base acl priority: %w", err)
+	}
+	return nil
+}
+
 func (c *OVNNbClient) CleanNoParentKeyAcls() error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()

@@ -40,6 +40,11 @@ func (c *Controller) InitOVN() error {
 		return err
 	}
 
+	if err = c.OVNNbClient.MigrateSgBaseACLPriority(); err != nil {
+		klog.Errorf("failed to migrate security group base ACL priority: %v", err)
+		return err
+	}
+
 	if err = c.OVNNbClient.CleanNoParentKeyAcls(); err != nil {
 		klog.Errorf("failed to clean all no parent key acls: %v", err)
 		return err

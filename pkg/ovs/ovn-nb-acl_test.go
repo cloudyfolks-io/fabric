@@ -3072,3 +3072,67 @@ func (suite *OvnClientTestSuite) testUpdateACL() {
 		require.NoError(t, err)
 	})
 }
+
+func (suite *OvnClientTestSuite) testSgBaseACLPriority() {
+	t := suite.T()
+	nbClient := suite.ovnNBClient
+
+	sgName := "test_sg_base_acl_priority"
+	pgName := GetSgPortGroupName(sgName)
+	lsName := "test_sg_base_acl_priority_ls"
+	tier := util.ConvertSGTierToOvnTier(util.SecurityGroupAPITierMinimum)
+	require.NoError(t, nbClient.CreatePortGroup(pgName, nil))
+	require.NoError(t, nbClient.CreateBareLogicalSwitch(lsName))
+
+	sg := &fabricv1.SecurityGroup{Spec: fabricv1.SecurityGroupSpec{
+		EgressRules: []fabricv1.SecurityGroupRule{{
+			IPVersion:     "ipv4",
+			Priority:      util.SecurityGroupPriorityMin,
+			RemoteType:    fabricv1.SgRemoteTypeAddress,
+			RemoteAddress: "0.0.0.0/0",
+			Protocol:      fabricv1.SgProtocolALL,
+			Policy:        fabricv1.SgPolicyDrop,
+		}},
+	}}
+	sg.Name = sgName
+	require.NoError(t, nbClient.UpdateSgACL(sg, ovnnb.ACLDirectionFromLport))
+
+	// ACLs as an earlier release left them, and a subnet ACL of the same priority.
+	arpMatch := "inport == @" + pgName + " && arp"
+	legacy, err := nbClient.newACL(pgName, ovnnb.ACLDirectionFromLport, util.SecurityGroupLegacyBasePriority, arpMatch, ovnnb.ACLActionAllowRelated, tier)
+	require.NoError(t, err)
+	require.NoError(t, nbClient.CreateAcls(pgName, portGroupKey, legacy))
+	subnetACL, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, util.SecurityGroupLegacyBasePriority, "ip4", ovnnb.ACLActionAllowRelated, util.NetpolACLTier)
+	require.NoError(t, err)
+	require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, subnetACL))
+
+	before, err := nbClient.GetPortGroup(pgName, false)
+	require.NoError(t, err)
+
+	require.NoError(t, nbClient.MigrateSgBaseACLPriority())
+	require.NoError(t, nbClient.MigrateSgBaseACLPriority())
+
+	after, err := nbClient.GetPortGroup(pgName, false)
+	require.NoError(t, err)
+	require.ElementsMatch(t, before.ACLs, after.ACLs, "the migration must not replace an ACL")
+
+	acls, err := nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: pgName})
+	require.NoError(t, err)
+	require.Len(t, acls, 2)
+	priorities := map[string]int{}
+	for _, acl := range acls {
+		priorities[acl.Action] = acl.Priority
+	}
+	require.Greater(t, priorities[ovnnb.ACLActionAllowRelated], priorities[ovnnb.ACLActionDrop], "the base allow must win over the highest user drop")
+
+	lsACLs, err := nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: lsName})
+	require.NoError(t, err)
+	require.Len(t, lsACLs, 1)
+	require.Equal(t, 2005, lsACLs[0].Priority, "only security group base ACLs move")
+
+	// A later reconcile keeps one generation of base ACLs.
+	require.NoError(t, nbClient.CreateSgBaseACL(sgName, ovnnb.ACLDirectionFromLport))
+	acls, err = nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: pgName})
+	require.NoError(t, err)
+	require.Len(t, acls, 5*2+1)
+}

@@ -189,9 +189,13 @@ const (
 	GeneveNic = "genev_sys_6081"
 
 	SecurityGroupHighestPriority = "18484"
-	SecurityGroupBasePriority    = "2005"
-	SecurityGroupAllowPriority   = "2004"
-	SecurityGroupDropPriority    = "2003"
+	// A user rule gets SecurityGroupHighestPriority minus its priority (1 to
+	// 16384), so the base allows sit above every rule.
+	SecurityGroupBasePriority = SecurityGroupHighestPriority
+	// SecurityGroupLegacyBasePriority is where earlier releases put the base allows.
+	SecurityGroupLegacyBasePriority = "2005"
+	SecurityGroupAllowPriority      = "2004"
+	SecurityGroupDropPriority       = "2003"
 
 	SecurityGroupPriorityMax = 16384
 	SecurityGroupPriorityMin = 1

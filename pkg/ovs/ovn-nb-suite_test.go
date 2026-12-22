@@ -743,6 +743,10 @@ func (suite *OvnClientTestSuite) Test_CreateSgBaseACL() {
 	suite.testCreateSgBaseACL()
 }
 
+func (suite *OvnClientTestSuite) Test_SgBaseACLPriority() {
+	suite.testSgBaseACLPriority()
+}
+
 func (suite *OvnClientTestSuite) Test_UpdateSgAcl() {
 	suite.testUpdateSgACL()
 }
