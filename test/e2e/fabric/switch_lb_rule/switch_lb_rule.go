@@ -3,6 +3,7 @@ package switch_lb_rule
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -468,7 +469,10 @@ var _ = framework.Describe("[group:slr]", func() {
 		framework.ExpectIPInCIDR(secondIP, overlaySubnetCidr)
 		framework.ExpectNotEqual(pods.Items[0].Status.PodIP, secondaryIP)
 
-		vips := strings.Split(framework.RandomIPs(overlaySubnetCidr, ";", 2), ";")
+		// the pods have two addresses of this subnet already
+		vips := slices.DeleteFunc(strings.Split(framework.RandomIPs(overlaySubnetCidr, ";", 4), ";"), func(ip string) bool {
+			return ip == secondaryIP || ip == secondIP
+		})
 		vip, secondVIP := vips[0], vips[1]
 		v4, v6 := vip, ""
 		secondV4, secondV6 := secondVIP, ""

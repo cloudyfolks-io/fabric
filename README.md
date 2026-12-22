@@ -7,7 +7,8 @@ BGP path to the physical network.
 fabric started as a fork of
 [Kube-OVN](https://github.com/kubeovn/kube-ovn) v1.17.0 and is now a
 standalone project. The OVN substrate and the CNI come from that
-import. fabric develops independently and does not track upstream.
+import. fabric develops independently. It does not merge from upstream, but
+its bug fixes are reviewed: see [docs/upstream.md](docs/upstream.md).
 
 ## Direction
 
