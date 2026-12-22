@@ -345,7 +345,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	}
 
 	for _, port := range svc.Spec.Ports {
-		if err = c.checkEipPortConflict(eip.Name, strconv.Itoa(int(port.Port)), "", ""); err != nil {
+		if err = c.checkEipPortConflict(eip.Name, strconv.Itoa(int(port.Port)), string(port.Protocol), "", nil); err != nil {
 			c.recorder.Event(svc, corev1.EventTypeWarning, reasonOvnLbSvcPortConflict, err.Error())
 			c.setOvnLbSvcCondition(svc, metav1.ConditionFalse, reasonOvnLbSvcPortConflict, err.Error())
 			return err
