@@ -935,24 +935,6 @@ func (c *Controller) fetchPodsOnNode(nodeName string) ([]string, error) {
 			continue
 		}
 
-		if pod.Annotations[util.LogicalRouterAnnotation] != c.config.ClusterRouter {
-			subnetName := pod.Annotations[util.LogicalSwitchAnnotation]
-			if subnetName == "" {
-				klog.V(4).Infof("Pod %s/%s is not on cluster router and has no logical switch annotation, skipping for VLAN check.", pod.Namespace, pod.Name)
-				continue
-			}
-
-			subnet, err := c.subnetsLister.Get(subnetName)
-			if err != nil {
-				klog.Errorf("failed to get subnet %s: %v", subnetName, err)
-				return nil, err
-			}
-
-			if subnet.Spec.Vlan == "" {
-				continue
-			}
-		}
-
 		podName := c.getNameByPod(pod)
 
 		podNets, err := c.getPodFabricNets(pod)
@@ -966,10 +948,15 @@ func (c *Controller) fetchPodsOnNode(nodeName string) ([]string, error) {
 				continue
 			}
 
-			if !podNet.IsDefault {
-				if router := pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, podNet.ProviderName)]; router != "" && router != c.config.ClusterRouter {
+			// Decide per NIC: a primary NIC in a custom VPC can sit next to a secondary one in
+			// the default VPC. VLAN primaries stay in for the node ACLs.
+			router := pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, podNet.ProviderName)]
+			if podNet.IsDefault {
+				if router != c.config.ClusterRouter && podNet.Subnet.Spec.Vlan == "" {
 					continue
 				}
+			} else if router != "" && router != c.config.ClusterRouter {
+				continue
 			}
 
 			if pod.Annotations != nil && pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, podNet.ProviderName)] == "true" {
