@@ -630,14 +630,20 @@ func routeDiff(nodeNicRoutes, allRoutes []netlink.Route, cidrs, joinCIDR []strin
 			src, gw = srcIPv6, gwV6
 		}
 
+		isJoin := slices.Contains(joinCIDR, c)
+		if !isJoin && gw == nil {
+			klog.V(3).Infof("[routeDiff] no gateway for %s, not adding a route", c)
+			continue
+		}
+
 		found := false
 		for _, ar := range allRoutes {
 			if ar.Dst != nil && ar.Dst.String() == c {
-				if slices.Contains(joinCIDR, c) {
+				if isJoin {
 					found = true
 					klog.V(3).Infof("[routeDiff] joinCIDR route already exists in allRoutes: %v", ar)
 					break
-				} else if (ar.Src == nil && src == nil) || (ar.Src != nil && src != nil && ar.Src.Equal(src)) {
+				} else if ar.Gw.Equal(gw) && ((ar.Src == nil && src == nil) || (ar.Src != nil && src != nil && ar.Src.Equal(src))) {
 					found = true
 					klog.V(3).Infof("[routeDiff] route already exists in allRoutes: %v", ar)
 					break
@@ -654,38 +660,27 @@ func routeDiff(nodeNicRoutes, allRoutes []netlink.Route, cidrs, joinCIDR []strin
 			klog.V(3).Infof("[routeDiff] the host routes %s through another interface, not adding a route", c)
 			continue
 		}
-		for _, r := range nodeNicRoutes {
-			if r.Dst == nil || r.Dst.String() != c {
-				continue
+		var priority int
+		scope := netlink.SCOPE_UNIVERSE
+		proto := netlink.RouteProtocol(syscall.RTPROT_STATIC)
+		if isJoin {
+			if util.CheckProtocol(c) == fabricv1.ProtocolIPv4 {
+				src = net.ParseIP(joinIPv4)
+			} else {
+				src, priority = nil, 256
 			}
-			if (src == nil && r.Src == nil) || (src != nil && r.Src != nil && src.Equal(r.Src)) {
-				found = true
-				break
-			}
+			gw, scope = nil, netlink.SCOPE_LINK
+			proto = netlink.RouteProtocol(unix.RTPROT_KERNEL)
 		}
-		if !found {
-			var priority int
-			scope := netlink.SCOPE_UNIVERSE
-			proto := netlink.RouteProtocol(syscall.RTPROT_STATIC)
-			if slices.Contains(joinCIDR, c) {
-				if util.CheckProtocol(c) == fabricv1.ProtocolIPv4 {
-					src = net.ParseIP(joinIPv4)
-				} else {
-					src, priority = nil, 256
-				}
-				gw, scope = nil, netlink.SCOPE_LINK
-				proto = netlink.RouteProtocol(unix.RTPROT_KERNEL)
-			}
-			_, cidr, _ := net.ParseCIDR(c)
-			toAdd = append(toAdd, netlink.Route{
-				Dst:      cidr,
-				Src:      src,
-				Gw:       gw,
-				Protocol: proto,
-				Scope:    scope,
-				Priority: priority,
-			})
-		}
+		_, cidr, _ := net.ParseCIDR(c)
+		toAdd = append(toAdd, netlink.Route{
+			Dst:      cidr,
+			Src:      src,
+			Gw:       gw,
+			Protocol: proto,
+			Scope:    scope,
+			Priority: priority,
+		})
 	}
 	if len(toAdd) > 0 {
 		klog.Infof("routes to add: %v", toAdd)
