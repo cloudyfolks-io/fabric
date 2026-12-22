@@ -27,7 +27,11 @@ const probeVIPUsersAnnotation = "fabric.cloudyfolks.io/probe-vip-users"
 
 func isManagedProbeVIP(vip *fabricv1.Vip) bool {
 	_, managed := vip.Annotations[probeVIPUsersAnnotation]
-	return managed && vip.Name == vip.Spec.Subnet && vip.Spec.Namespace == "" && vip.Spec.Type == "" &&
+	return managed && isProbeVIPShaped(vip)
+}
+
+func isProbeVIPShaped(vip *fabricv1.Vip) bool {
+	return vip.Name == vip.Spec.Subnet && vip.Spec.Namespace == "" && vip.Spec.Type == "" &&
 		len(vip.Spec.Selector) == 0 && len(vip.Spec.AttachSubnets) == 0
 }
 
@@ -192,24 +196,11 @@ func (c *Controller) gcProbeVIP(subnet string) error {
 		}
 	}
 	if len(users) == 0 {
-		checks, err := c.OVNNbClient.ListLoadBalancerHealthChecks(func(check *ovnnb.LoadBalancerHealthCheck) bool {
-			return check.ExternalIDs[util.SwitchLBRuleSubnet] == subnet
-		})
-		if err != nil || len(checks) != 0 {
+		inUse, err := c.subnetHasHealthChecks(subnet)
+		if err != nil || inUse {
 			return err
 		}
-		// Earlier managed VIPs may have reserved IPAM before publishing a MAC.
-		vip, err = c.ensureProbeVIPFinalizer(vip)
-		if err != nil {
-			return err
-		}
-		err = vips.Delete(ctx, subnet, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
-			UID: &vip.UID, ResourceVersion: &vip.ResourceVersion,
-		}})
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		return err
+		return c.deleteProbeVIP(vip)
 	}
 	if len(users) == previousCount {
 		return nil
@@ -221,4 +212,54 @@ func (c *Controller) gcProbeVIP(subnet string) error {
 	vip.Annotations[probeVIPUsersAnnotation] = string(remaining)
 	_, err = vips.Update(ctx, vip, metav1.UpdateOptions{})
 	return err
+}
+
+func (c *Controller) subnetHasHealthChecks(subnet string) (bool, error) {
+	checks, err := c.OVNNbClient.ListLoadBalancerHealthChecks(func(check *ovnnb.LoadBalancerHealthCheck) bool {
+		return check.ExternalIDs[util.SwitchLBRuleSubnet] == subnet
+	})
+	return len(checks) != 0, err
+}
+
+// deleteProbeVIP deletes exactly the VIP that was read, leaving the release to its delete handler.
+func (c *Controller) deleteProbeVIP(vip *fabricv1.Vip) error {
+	// Earlier VIPs may have reserved IPAM without holding the finalizer.
+	vip, err := c.ensureProbeVIPFinalizer(vip)
+	if err != nil {
+		return err
+	}
+	err = c.config.FabricClient.FabricV1().Vips().Delete(context.Background(), vip.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &vip.UID, ResourceVersion: &vip.ResourceVersion},
+	})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// releaseUnmarkedProbeVIP deletes the probe VIP of a deleting subnet that has no user annotation,
+// as earlier releases created it. gcProbeVIPs never removes it, so it would hold the subnet for ever.
+func (c *Controller) releaseUnmarkedProbeVIP(subnet string) error {
+	vip, err := c.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if isManagedProbeVIP(vip) || !isProbeVIPShaped(vip) || vip.Labels[util.IPReservedLabel] != "" ||
+		!vip.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	inUse, err := c.subnetHasHealthChecks(subnet)
+	if err != nil {
+		return err
+	}
+	if inUse {
+		// no subnet event follows the removal of a health check
+		c.addOrUpdateSubnetQueue.AddAfter(subnet, time.Minute)
+		return nil
+	}
+	klog.Infof("delete probe vip %s, the last user of the deleting subnet", vip.Name)
+	return c.deleteProbeVIP(vip)
 }

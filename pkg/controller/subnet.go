@@ -113,15 +113,17 @@ func u2oOverlayOnlyRoutingEnabled(subnet *fabricv1.Subnet) bool {
 // releaseDeletingSubnetAddresses releases the addresses the controller itself holds in a subnet
 // being deleted, once nothing else would do so and they would keep the finalizer for ever.
 func (c *Controller) releaseDeletingSubnetAddresses(subnet *fabricv1.Subnet) error {
-	if subnet.Status.McastQuerierIP == "" {
-		return nil
-	}
 	users, err := c.subnetUsersBesidesGatewayPorts(subnet)
 	if err != nil {
 		return err
 	}
+	if users.EqualInt64(1) {
+		if err = c.releaseUnmarkedProbeVIP(subnet.Name); err != nil {
+			return err
+		}
+	}
 	// workloads that still hold the subnet need multicast until they are gone
-	if subnet.Spec.EnableMulticastSnoop && !users.EqualInt64(0) {
+	if subnet.Status.McastQuerierIP == "" || (subnet.Spec.EnableMulticastSnoop && !users.EqualInt64(0)) {
 		return nil
 	}
 	disabled := subnet.DeepCopy()
