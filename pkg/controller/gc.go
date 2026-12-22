@@ -720,6 +720,13 @@ func (c *Controller) gcAddressSet() error {
 
 	asList := make([]string, 0)
 	for _, as := range addressSets {
+		if vpc := as.ExternalIDs[u2oOverlayCIDRsVpcKey]; vpc != "" && as.ExternalIDs[u2oOverlayCIDRsKey] == "true" {
+			if err := c.deleteOrphanedU2OOverlayCIDRsAddressSets(vpc); err != nil {
+				return err
+			}
+			continue
+		}
+
 		sg := as.ExternalIDs[sgKey]
 		if sg == "" {
 			continue

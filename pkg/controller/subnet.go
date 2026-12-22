@@ -2681,9 +2681,22 @@ func u2oOverlayCIDRsAddressSetNames(vpcName string) (string, string) {
 
 func u2oOverlayCIDRsAddressSetExternalIDs(vpcName string) map[string]string {
 	return map[string]string{
-		"isU2OOverlayCIDRs": "true",
-		"vpc":               vpcName,
+		u2oOverlayCIDRsKey:    "true",
+		u2oOverlayCIDRsVpcKey: vpcName,
 	}
+}
+
+// deleteOrphanedU2OOverlayCIDRsAddressSets deletes the address sets of a VPC which is gone.
+func (c *Controller) deleteOrphanedU2OOverlayCIDRsAddressSets(vpcName string) error {
+	if _, err := c.vpcsLister.Get(vpcName); !k8serrors.IsNotFound(err) {
+		return err
+	}
+	v4Name, v6Name := u2oOverlayCIDRsAddressSetNames(vpcName)
+	if err := c.OVNNbClient.DeleteAddressSet(v4Name, v6Name); err != nil {
+		klog.Errorf("delete u2o overlay cidrs address sets for vpc %s: %v", vpcName, err)
+		return err
+	}
+	return nil
 }
 
 func (c *Controller) syncU2OOverlayCIDRsAddressSet(vpcName, excludeSubnet string) (v4CIDRs, v6CIDRs []string, err error) {

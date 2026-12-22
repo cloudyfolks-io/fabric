@@ -61,6 +61,8 @@ const (
 	baselineAdminNetworkPolicyKey = "banp"
 	ippoolKey                     = "ippool"
 	clusterNetworkPolicyKey       = "cnp"
+	u2oOverlayCIDRsKey            = "isU2OOverlayCIDRs"
+	u2oOverlayCIDRsVpcKey         = "vpc"
 )
 
 type Controller struct {
