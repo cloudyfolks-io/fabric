@@ -170,9 +170,7 @@ func TestHealthCheckNeverHoldsBackForwarding(t *testing.T) {
 				fixture.mockOvnClient.EXPECT().GetLogicalSwitchPort("app-0.tenant", true).
 					Return(&ovnnb.LogicalSwitchPort{Name: "app-0.tenant"}, nil).AnyTimes()
 			}
-			if tc.wantErr != "" {
-				fixture.mockOvnClient.EXPECT().GetLoadBalancer("vpc1-tcp", true).Return(nil, nil)
-			}
+			fixture.mockOvnClient.EXPECT().GetLoadBalancer("vpc1-tcp", true).Return(nil, nil)
 			var claim ovs.LoadBalancerVipClaim
 			fixture.mockOvnClient.EXPECT().LoadBalancerClaimVip("vpc1-tcp", "192.0.2.15:80", gomock.Any()).
 				DoAndReturn(func(_, _ string, c ovs.LoadBalancerVipClaim) error { claim = c; return nil })
@@ -1379,7 +1377,8 @@ func TestStaticSwitchLoadBalancerKeepsItsDeclaredVPC(t *testing.T) {
 }
 
 // checkedFrontend runs one reconcile of a Service whose frontend already has a health check.
-func checkedFrontend(t *testing.T, probeReady bool, pods []*corev1.Pod, addresses map[string]string, lb *ovnnb.LoadBalancer) (ovs.LoadBalancerVipClaim, error) {
+// A static one lists plain addresses, as the endpoints of a load balancer rule.
+func checkedFrontend(t *testing.T, static, probeReady bool, pods []*corev1.Pod, addresses map[string]string, lb *ovnnb.LoadBalancer) (ovs.LoadBalancerVipClaim, error) {
 	t.Helper()
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1396,6 +1395,9 @@ func checkedFrontend(t *testing.T, probeReady bool, pods []*corev1.Pod, addresse
 			Ports: []corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
 		},
 	}
+	if static {
+		service.Spec.Selector = nil
+	}
 	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Services: []*corev1.Service{service}, Pods: pods,
 		Vpcs:    []*fabricv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "vpc1-tcp"}}},
@@ -1406,10 +1408,11 @@ func checkedFrontend(t *testing.T, probeReady bool, pods []*corev1.Pod, addresse
 	slice := sharedParentSlice(service, map[string]int32{"http": 8080})
 	slice.Endpoints = nil
 	for name, address := range addresses {
-		slice.Endpoints = append(slice.Endpoints, discoveryv1.Endpoint{
-			Addresses: []string{address},
-			TargetRef: &corev1.ObjectReference{Kind: util.KindPod, Namespace: "tenant", Name: name},
-		})
+		target := &corev1.ObjectReference{Kind: util.KindPod, Namespace: "tenant", Name: name}
+		if static {
+			target = &corev1.ObjectReference{Namespace: "tenant"}
+		}
+		slice.Endpoints = append(slice.Endpoints, discoveryv1.Endpoint{Addresses: []string{address}, TargetRef: target})
 	}
 	useSharedParentSlices(t, controller, slice)
 	status := fabricv1.VipStatus{}
@@ -1450,7 +1453,7 @@ func TestAnUnreadyProbeVIPKeepsAnExistingHealthCheck(t *testing.T) {
 	}
 	pods := []*corev1.Pod{healthCheckBackendPod("tenant", "app-0", "10.0.0.2"), healthCheckBackendPod("tenant", "app-1", "10.0.0.3")}
 
-	claim, err := checkedFrontend(t, false, pods, map[string]string{"app-0": "10.0.0.2", "app-1": "10.0.0.3"}, lb)
+	claim, err := checkedFrontend(t, false, false, pods, map[string]string{"app-0": "10.0.0.2", "app-1": "10.0.0.3"}, lb)
 
 	require.ErrorContains(t, err, "is not ready")
 	require.True(t, claim.HealthCheck)
@@ -1465,14 +1468,42 @@ func TestATerminatingBackendKeepsTheHealthCheckOfTheOthers(t *testing.T) {
 	terminating.Finalizers = []string{"test"}
 	pods := []*corev1.Pod{healthCheckBackendPod("tenant", "app-0", "10.0.0.2"), terminating}
 
-	claim, err := checkedFrontend(t, true, pods, map[string]string{"app-0": "10.0.0.2", "app-1": "10.0.0.3"}, nil)
+	claim, err := checkedFrontend(t, false, true, pods, map[string]string{"app-0": "10.0.0.2", "app-1": "10.0.0.3"}, nil)
 
 	require.NoError(t, err)
 	require.True(t, claim.HealthCheck)
 	require.Equal(t, map[string]string{"10.0.0.2": "app-0.tenant:10.0.0.10"}, claim.IPPortMappings)
 
 	// with nothing else to serve, a check would drop all the traffic
-	claim, err = checkedFrontend(t, true, pods[1:], map[string]string{"app-1": "10.0.0.3"}, nil)
+	claim, err = checkedFrontend(t, false, true, pods[1:], map[string]string{"app-1": "10.0.0.3"}, nil)
+	require.NoError(t, err)
+	require.False(t, claim.HealthCheck)
+}
+
+func TestAStoppedStaticBackendKeepsTheHealthCheck(t *testing.T) {
+	// app-1 is a stopped VM: no pod has its address, but it was probed before
+	lb := &ovnnb.LoadBalancer{
+		Name: "vpc1-tcp", HealthCheck: []string{"check"},
+		Vips:           map[string]string{"192.0.2.15:80": "10.0.0.2:8080,10.0.0.3:8080"},
+		IPPortMappings: map[string]string{"10.0.0.2": "app-0.tenant:10.0.0.10", "10.0.0.3": "app-1.tenant:10.0.0.10"},
+	}
+	pods := []*corev1.Pod{healthCheckBackendPod("tenant", "app-0", "10.0.0.2")}
+	addresses := map[string]string{"app-0": "10.0.0.2", "app-1": "10.0.0.3"}
+
+	claim, err := checkedFrontend(t, true, true, pods, addresses, lb)
+	require.NoError(t, err)
+	require.True(t, claim.HealthCheck)
+	require.Equal(t, lb.IPPortMappings, claim.IPPortMappings)
+
+	// all stopped: without the mappings the check would go when the first one starts
+	claim, err = checkedFrontend(t, true, true, nil, addresses, lb)
+	require.NoError(t, err)
+	require.True(t, claim.HealthCheck)
+	require.Equal(t, lb.IPPortMappings, claim.IPPortMappings)
+
+	// OVN never had a port for this address, so it cannot probe it
+	delete(lb.IPPortMappings, "10.0.0.3")
+	claim, err = checkedFrontend(t, true, true, pods, addresses, lb)
 	require.NoError(t, err)
 	require.False(t, claim.HealthCheck)
 }
