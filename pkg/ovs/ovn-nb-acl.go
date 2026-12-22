@@ -400,6 +400,8 @@ func (c *OVNNbClient) CreateSgDenyAllACL(sgName string) error {
 	return nil
 }
 
+var sgVRRPMatch = NewACLMatch("ip.proto", "==", "112", "")
+
 func (c *OVNNbClient) CreateSgBaseACL(sgName, direction string) error {
 	pgName := GetSgPortGroupName(sgName)
 
@@ -445,11 +447,17 @@ func (c *OVNNbClient) CreateSgBaseACL(sgName, direction string) error {
 
 	vrrpMatch := NewAndACLMatch(
 		NewACLMatch(portDirection, "==", "@"+pgName, ""),
-		NewACLMatch("ip.proto", "==", "112", ""),
+		sgVRRPMatch,
 	)
-	for _, match := range []string{allArpMatch.String(), icmpv6Match.String(), dhcpv4Match.String(), dhcpv6Match.String(), vrrpMatch.String()} {
+	for _, base := range []struct{ match, priority string }{
+		{allArpMatch.String(), util.SecurityGroupBasePriority},
+		{icmpv6Match.String(), util.SecurityGroupBasePriority},
+		{dhcpv4Match.String(), util.SecurityGroupBasePriority},
+		{dhcpv6Match.String(), util.SecurityGroupBasePriority},
+		{vrrpMatch.String(), util.SecurityGroupLowBasePriority},
+	} {
 		for tier := util.SecurityGroupAPITierMinimum; tier <= util.SecurityGroupAPITierMaximum; tier++ {
-			acl, err := c.newACL(pgName, direction, util.SecurityGroupBasePriority, match, ovnnb.ACLActionAllowRelated, util.ConvertSGTierToOvnTier(tier))
+			acl, err := c.newACL(pgName, direction, base.priority, base.match, ovnnb.ACLActionAllowRelated, util.ConvertSGTierToOvnTier(tier))
 			if err != nil {
 				return fmt.Errorf("build %s base ACL for security group %s: %w", direction, sgName, err)
 			}
@@ -1833,21 +1841,22 @@ func (c *OVNNbClient) MigrateACLTier() error {
 	return nil
 }
 
-// MigrateSgBaseACLPriority raises the base allow ACLs of security groups above
-// the user rules. It updates them in place, in one transaction, so that a port
+// MigrateSgBaseACLPriority raises the base allow ACLs of security groups, except
+// VRRP, above the user rules. It updates them in place, in one transaction, so that a port
 // never misses an ACL, also in a group that is not reconciled afterwards.
 func (c *OVNNbClient) MigrateSgBaseACLPriority() error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
 
-	legacyPriority, _ := strconv.Atoi(util.SecurityGroupLegacyBasePriority)
+	legacyPriority, _ := strconv.Atoi(util.SecurityGroupLowBasePriority)
 	basePriority, _ := strconv.Atoi(util.SecurityGroupBasePriority)
 	sgPgPrefix := "ovn.sg."
 
 	var aclList []ovnnb.ACL
 	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool {
 		return acl.Priority == legacyPriority && acl.Action == ovnnb.ACLActionAllowRelated &&
-			acl.ExternalIDs["vendor"] == util.VendorTag && strings.HasPrefix(acl.ExternalIDs[aclParentKey], sgPgPrefix)
+			acl.ExternalIDs["vendor"] == util.VendorTag && strings.HasPrefix(acl.ExternalIDs[aclParentKey], sgPgPrefix) &&
+			!strings.Contains(acl.Match, sgVRRPMatch.String())
 	}).List(ctx, &aclList); err != nil {
 		return fmt.Errorf("list security group base acls with priority %d: %w", legacyPriority, err)
 	}

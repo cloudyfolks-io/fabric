@@ -927,19 +927,22 @@ func (suite *OvnClientTestSuite) testCreateSgBaseACL() {
 
 	nbClient := suite.ovnNBClient
 
-	expect := func(pg *ovnnb.PortGroup, match, direction string) {
+	expectAt := func(pg *ovnnb.PortGroup, match, direction, priority string) {
 		for sgTier := util.SecurityGroupAPITierMinimum; sgTier <= util.SecurityGroupAPITierMaximum; sgTier++ {
 			ovnTier := util.ConvertSGTierToOvnTier(sgTier)
-			arpACL, err := nbClient.GetACL(pg.Name, direction, util.SecurityGroupBasePriority, match, ovnTier, false)
+			arpACL, err := nbClient.GetACL(pg.Name, direction, priority, match, ovnTier, false)
 			require.NoError(t, err)
 
-			expect := newACL(pg.Name, direction, util.SecurityGroupBasePriority, match, ovnnb.ACLActionAllowRelated, ovnTier, func(acl *ovnnb.ACL) {
+			expect := newACL(pg.Name, direction, priority, match, ovnnb.ACLActionAllowRelated, ovnTier, func(acl *ovnnb.ACL) {
 				acl.UUID = arpACL.UUID
 			})
 
 			require.Equal(t, expect, arpACL)
 			require.Contains(t, pg.ACLs, arpACL.UUID)
 		}
+	}
+	expect := func(pg *ovnnb.PortGroup, match, direction string) {
+		expectAt(pg, match, direction, util.SecurityGroupBasePriority)
 	}
 
 	t.Run("create sg base ingress acl", func(t *testing.T) {
@@ -973,7 +976,7 @@ func (suite *OvnClientTestSuite) testCreateSgBaseACL() {
 		expect(pg, match, ovnnb.ACLDirectionToLport)
 
 		match = fmt.Sprintf("%s == @%s && ip.proto == 112", portDirection, pgName)
-		expect(pg, match, ovnnb.ACLDirectionToLport)
+		expectAt(pg, match, ovnnb.ACLDirectionToLport, "2005")
 	})
 
 	t.Run("create sg base egress acl", func(t *testing.T) {
@@ -1007,7 +1010,7 @@ func (suite *OvnClientTestSuite) testCreateSgBaseACL() {
 		expect(pg, match, ovnnb.ACLDirectionFromLport)
 
 		match = fmt.Sprintf("%s == @%s && ip.proto == 112", portDirection, pgName)
-		expect(pg, match, ovnnb.ACLDirectionFromLport)
+		expectAt(pg, match, ovnnb.ACLDirectionFromLport, "2005")
 	})
 
 	t.Run("reject an empty security group name", func(t *testing.T) {
@@ -3111,10 +3114,13 @@ func (suite *OvnClientTestSuite) testSgBaseACLPriority() {
 
 	// ACLs as an earlier release left them, and a subnet ACL of the same priority.
 	arpMatch := "inport == @" + pgName + " && arp"
-	legacy, err := nbClient.newACL(pgName, ovnnb.ACLDirectionFromLport, util.SecurityGroupLegacyBasePriority, arpMatch, ovnnb.ACLActionAllowRelated, tier)
+	legacy, err := nbClient.newACL(pgName, ovnnb.ACLDirectionFromLport, util.SecurityGroupLowBasePriority, arpMatch, ovnnb.ACLActionAllowRelated, tier)
 	require.NoError(t, err)
-	require.NoError(t, nbClient.CreateAcls(pgName, portGroupKey, legacy))
-	subnetACL, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, util.SecurityGroupLegacyBasePriority, "ip4", ovnnb.ACLActionAllowRelated, util.NetpolACLTier)
+	vrrpMatch := "inport == @" + pgName + " && ip.proto == 112"
+	legacyVRRP, err := nbClient.newACL(pgName, ovnnb.ACLDirectionFromLport, "2005", vrrpMatch, ovnnb.ACLActionAllowRelated, tier)
+	require.NoError(t, err)
+	require.NoError(t, nbClient.CreateAcls(pgName, portGroupKey, legacy, legacyVRRP))
+	subnetACL, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, util.SecurityGroupLowBasePriority, "ip4", ovnnb.ACLActionAllowRelated, util.NetpolACLTier)
 	require.NoError(t, err)
 	require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, subnetACL))
 
@@ -3130,12 +3136,20 @@ func (suite *OvnClientTestSuite) testSgBaseACLPriority() {
 
 	acls, err := nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: pgName})
 	require.NoError(t, err)
-	require.Len(t, acls, 2)
-	priorities := map[string]int{}
+	require.Len(t, acls, 3)
+	var arp, vrrp, drop int
 	for _, acl := range acls {
-		priorities[acl.Action] = acl.Priority
+		switch {
+		case acl.Action == ovnnb.ACLActionDrop:
+			drop = acl.Priority
+		case acl.Match == vrrpMatch:
+			vrrp = acl.Priority
+		case acl.Match == arpMatch:
+			arp = acl.Priority
+		}
 	}
-	require.Greater(t, priorities[ovnnb.ACLActionAllowRelated], priorities[ovnnb.ACLActionDrop], "the base allow must win over the highest user drop")
+	require.Greater(t, arp, drop, "ARP must win over the highest user drop")
+	require.Less(t, vrrp, drop, "a user drop must still stop VRRP")
 
 	lsACLs, err := nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: lsName})
 	require.NoError(t, err)
@@ -3146,5 +3160,5 @@ func (suite *OvnClientTestSuite) testSgBaseACLPriority() {
 	require.NoError(t, nbClient.CreateSgBaseACL(sgName, ovnnb.ACLDirectionFromLport))
 	acls, err = nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: pgName})
 	require.NoError(t, err)
-	require.Len(t, acls, 5*2+1)
+	require.Len(t, acls, 5*2+1, "the base ACLs exist once")
 }

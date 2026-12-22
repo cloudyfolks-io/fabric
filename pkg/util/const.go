@@ -190,12 +190,14 @@ const (
 
 	SecurityGroupHighestPriority = "18484"
 	// A user rule gets SecurityGroupHighestPriority minus its priority (1 to
-	// 16384), so the base allows sit above every rule.
+	// 16384), so the base allows that a port needs to keep its address sit
+	// above every rule.
 	SecurityGroupBasePriority = SecurityGroupHighestPriority
-	// SecurityGroupLegacyBasePriority is where earlier releases put the base allows.
-	SecurityGroupLegacyBasePriority = "2005"
-	SecurityGroupAllowPriority      = "2004"
-	SecurityGroupDropPriority       = "2003"
+	// SecurityGroupLowBasePriority is the place of the VRRP allow, which a user
+	// rule may override. Earlier releases put every base allow here.
+	SecurityGroupLowBasePriority = "2005"
+	SecurityGroupAllowPriority   = "2004"
+	SecurityGroupDropPriority    = "2003"
 
 	SecurityGroupPriorityMax = 16384
 	SecurityGroupPriorityMin = 1
