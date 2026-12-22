@@ -938,13 +938,13 @@ func TestGetNamedPortByNsReturnsCopy(t *testing.T) {
 
 	np.AddNamedPortByPod(pod)
 
-	result := np.GetNamedPortByNs("test-ns")
+	result := np.GetNamedPortByNs("test-ns", nil)
 	require.NotNil(t, result)
 	assert.Contains(t, result, "http")
 
 	delete(result, "http")
 
-	result2 := np.GetNamedPortByNs("test-ns")
+	result2 := np.GetNamedPortByNs("test-ns", nil)
 	require.NotNil(t, result2)
 	assert.Contains(t, result2, "http", "internal map should not be affected by mutation of returned copy")
 }
@@ -978,13 +978,13 @@ func TestDeleteNamedPortByPodWithRestartableInitContainers(t *testing.T) {
 	}
 
 	np.AddNamedPortByPod(pod)
-	result := np.GetNamedPortByNs("test-ns")
+	result := np.GetNamedPortByNs("test-ns", nil)
 	require.NotNil(t, result)
 	assert.Contains(t, result, "http")
 	assert.Contains(t, result, "metrics")
 
 	np.DeleteNamedPortByPod(pod)
-	result = np.GetNamedPortByNs("test-ns")
+	result = np.GetNamedPortByNs("test-ns", nil)
 	assert.Empty(t, result, "both regular and sidecar init container named ports should be deleted")
 }
 

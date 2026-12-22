@@ -37,129 +37,118 @@ import (
 
 type NamedPort struct {
 	mutex sync.RWMutex
+	// namespace -> port name -> protocol and number -> names of the pods
+	namedPortMap map[string]map[string]map[namedPortKey]*strset.Set
+}
 
-	namedPortMap map[string]map[string]*util.NamedPortInfo
+type namedPortKey struct {
+	protocol v1.Protocol
+	port     int32
 }
 
 func NewNamedPort() *NamedPort {
 	return &NamedPort{
 		mutex:        sync.RWMutex{},
-		namedPortMap: map[string]map[string]*util.NamedPortInfo{},
+		namedPortMap: map[string]map[string]map[namedPortKey]*strset.Set{},
 	}
+}
+
+func namedContainerPorts(pod *v1.Pod) []v1.ContainerPort {
+	containers := make([]v1.Container, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
+	for _, container := range pod.Spec.InitContainers {
+		if container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways {
+			containers = append(containers, container)
+		}
+	}
+	containers = append(containers, pod.Spec.Containers...)
+
+	var ports []v1.ContainerPort
+	for _, container := range containers {
+		for _, port := range container.Ports {
+			if port.Name != "" && port.ContainerPort != 0 {
+				ports = append(ports, port)
+			}
+		}
+	}
+	return ports
 }
 
 func (n *NamedPort) AddNamedPortByPod(pod *v1.Pod) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
 	ns := pod.Namespace
-	podName := pod.Name
 
-	restartableInitContainers := make([]v1.Container, 0, len(pod.Spec.InitContainers))
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].RestartPolicy != nil &&
-			*pod.Spec.InitContainers[i].RestartPolicy == v1.ContainerRestartPolicyAlways {
-			restartableInitContainers = append(restartableInitContainers, pod.Spec.InitContainers[i])
+	for _, port := range namedContainerPorts(pod) {
+		key := namedPortKey{protocol: port.Protocol, port: port.ContainerPort}
+		if key.protocol == "" {
+			key.protocol = v1.ProtocolTCP
 		}
-	}
-
-	containers := slices.Concat(restartableInitContainers, pod.Spec.Containers)
-	if len(containers) == 0 {
-		return
-	}
-
-	for _, container := range containers {
-		if len(container.Ports) == 0 {
-			continue
+		if n.namedPortMap[ns] == nil {
+			n.namedPortMap[ns] = make(map[string]map[namedPortKey]*strset.Set)
 		}
-
-		for _, port := range container.Ports {
-			if port.Name == "" || port.ContainerPort == 0 {
-				continue
-			}
-
-			if _, ok := n.namedPortMap[ns]; ok {
-				if _, ok := n.namedPortMap[ns][port.Name]; ok {
-					if n.namedPortMap[ns][port.Name].PortID == port.ContainerPort {
-						n.namedPortMap[ns][port.Name].Pods.Add(podName)
-					} else {
-						klog.Warningf("named port %s has already been defined with portID %d",
-							port.Name, n.namedPortMap[ns][port.Name].PortID)
-					}
-					continue
-				}
-			} else {
-				n.namedPortMap[ns] = make(map[string]*util.NamedPortInfo)
-			}
-			n.namedPortMap[ns][port.Name] = &util.NamedPortInfo{
-				PortID: port.ContainerPort,
-				Pods:   strset.New(podName),
-			}
+		if n.namedPortMap[ns][port.Name] == nil {
+			n.namedPortMap[ns][port.Name] = make(map[namedPortKey]*strset.Set)
 		}
+		if n.namedPortMap[ns][port.Name][key] == nil {
+			n.namedPortMap[ns][port.Name][key] = strset.New()
+		}
+		n.namedPortMap[ns][port.Name][key].Add(pod.Name)
 	}
 }
 
 func (n *NamedPort) DeleteNamedPortByPod(pod *v1.Pod) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
-
 	ns := pod.Namespace
-	podName := pod.Name
 
-	restartableInitContainers := make([]v1.Container, 0, len(pod.Spec.InitContainers))
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].RestartPolicy != nil &&
-			*pod.Spec.InitContainers[i].RestartPolicy == v1.ContainerRestartPolicyAlways {
-			restartableInitContainers = append(restartableInitContainers, pod.Spec.InitContainers[i])
+	for name, variants := range n.namedPortMap[ns] {
+		for key, pods := range variants {
+			pods.Remove(pod.Name)
+			if pods.Size() == 0 {
+				delete(variants, key)
+			}
+		}
+		if len(variants) == 0 {
+			delete(n.namedPortMap[ns], name)
 		}
 	}
-
-	containers := slices.Concat(restartableInitContainers, pod.Spec.Containers)
-	if len(containers) == 0 {
-		return
-	}
-
-	for _, container := range containers {
-		if len(container.Ports) == 0 {
-			continue
-		}
-
-		for _, port := range container.Ports {
-			if port.Name == "" {
-				continue
-			}
-
-			if _, ok := n.namedPortMap[ns]; !ok {
-				continue
-			}
-
-			if _, ok := n.namedPortMap[ns][port.Name]; !ok {
-				continue
-			}
-
-			if !n.namedPortMap[ns][port.Name].Pods.Has(podName) {
-				continue
-			}
-
-			n.namedPortMap[ns][port.Name].Pods.Remove(podName)
-			if n.namedPortMap[ns][port.Name].Pods.Size() == 0 {
-				delete(n.namedPortMap[ns], port.Name)
-				if len(n.namedPortMap[ns]) == 0 {
-					delete(n.namedPortMap, ns)
-				}
-			}
-		}
+	if len(n.namedPortMap[ns]) == 0 {
+		delete(n.namedPortMap, ns)
 	}
 }
 
-func (n *NamedPort) GetNamedPortByNs(namespace string) map[string]*util.NamedPortInfo {
+// GetNamedPortByNs resolves the port names of a namespace, as declared by the
+// given pods, or by all its pods if the set is nil. A name with more than one
+// protocol or number is left out, so that a rule naming it opens nothing.
+func (n *NamedPort) GetNamedPortByNs(namespace string, selected *strset.Set) map[string]*util.NamedPortInfo {
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
 
-	if result, ok := n.namedPortMap[namespace]; ok {
-		klog.V(3).Infof("namespace %s has %d named ports", namespace, len(result))
-		return maps.Clone(result)
+	nsPorts, ok := n.namedPortMap[namespace]
+	if !ok {
+		return nil
 	}
-	return nil
+
+	result := make(map[string]*util.NamedPortInfo, len(nsPorts))
+	for name, variants := range nsPorts {
+		var found []*util.NamedPortInfo
+		for key, pods := range variants {
+			users := pods.Copy()
+			if selected != nil {
+				users = strset.Intersection(pods, selected)
+			}
+			if users.Size() != 0 {
+				found = append(found, &util.NamedPortInfo{PortID: key.port, Protocol: string(key.protocol), Pods: users})
+			}
+		}
+		switch {
+		case len(found) == 1:
+			result[name] = found[0]
+		case len(found) > 1:
+			klog.Warningf("named port %s in namespace %s has more than one protocol or number, policy rules naming it open nothing", name, namespace)
+		}
+	}
+	return result
 }
 
 func isPodAlive(p *v1.Pod) bool {
@@ -199,6 +188,7 @@ func (c *Controller) enqueueAddPod(obj any) {
 
 	if c.config.EnableNP {
 		c.namedPort.AddNamedPortByPod(p)
+		c.enqueueNamedPortNetworkPolicies(p)
 		if p.Status.PodIP != "" {
 			for _, np := range c.podMatchNetworkPolicies(p) {
 				klog.V(3).Infof("enqueue update network policy %s", np)
@@ -279,6 +269,7 @@ func (c *Controller) enqueueDeletePod(obj any) {
 
 	if c.config.EnableNP {
 		c.namedPort.DeleteNamedPortByPod(p)
+		c.enqueueNamedPortNetworkPolicies(p)
 		for _, np := range c.podMatchNetworkPolicies(p) {
 			c.updateNpQueue.Add(np)
 		}
