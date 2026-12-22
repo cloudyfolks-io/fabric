@@ -4,6 +4,7 @@ go 1.26.6
 
 require (
 	github.com/brianvoe/gofakeit/v7 v7.15.0
+	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cenkalti/backoff/v7 v7.0.0
 	github.com/cert-manager/cert-manager v1.21.1
 	github.com/cnf/structhash v0.0.0-20250313080605-df4c6cc74a9a
@@ -87,7 +88,6 @@ require (
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/blang/semver/v4 v4.0.0 // indirect
-	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cenkalti/hub v1.0.2 // indirect
 	github.com/cenkalti/rpc2 v1.0.5 // indirect

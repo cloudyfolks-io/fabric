@@ -195,6 +195,7 @@ if [[ "$ENABLE_SSL" == "true" ]]; then SSL_OPTIONS="-p test-key -c test-cert -C 
 function rm { :; }
 function get_leader_addr { echo "$DB_CLUSTER_ADDR"; }
 function is_clustered { return 1; }
+function refuse_second_cluster { :; }
 function ovn_db_pre_start { :; }
 function ovn_db_ssl_args { :; }
 function ovn-sbctl { :; }
