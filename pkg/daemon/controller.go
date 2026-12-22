@@ -565,7 +565,8 @@ func (c *Controller) initProviderNetwork(pn *fabricv1.ProviderNetwork, node *v1.
 }
 
 func (c *Controller) recordProviderNetworkErr(providerNetwork, errMsg string) {
-	pod, err := c.podsLister.Pods(c.config.PodNamespace).Get(c.config.PodName)
+	// The lister has no host network Pods, and this Pod is one.
+	pod, err := c.config.KubeClient.CoreV1().Pods(c.config.PodNamespace).Get(context.Background(), c.config.PodName, metav1.GetOptions{})
 	if err != nil {
 		klog.Errorf("failed to get pod %s/%s, %v", c.config.PodNamespace, c.config.PodName, err)
 		return

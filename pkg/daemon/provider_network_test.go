@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
@@ -180,4 +181,31 @@ func TestProviderNetworkHostVlanInterfaces(t *testing.T) {
 
 	pn.Spec.PreserveVlanInterfaces = true
 	require.Equal(t, map[string]int{"bond0.10": 10, "bond0.40": 40}, providerNetworkHostVlanInterfaces(pn, "bond0", exists, detect))
+}
+
+func TestTheErrorOfAProviderNetworkReachesTheHostNetworkPod(t *testing.T) {
+	t.Parallel()
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "fabric-cni-x"}, Spec: corev1.PodSpec{HostNetwork: true}}
+	client := fake.NewClientset(pod)
+	// The informer of the agent leaves host network Pods out.
+	c := &Controller{
+		config:     &Configuration{KubeClient: client, PodNamespace: pod.Namespace, PodName: pod.Name},
+		podsLister: corelisters.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})),
+	}
+	key := fmt.Sprintf(util.ProviderNetworkErrMessageTemplate, "pn")
+	recorded := func() (string, bool) {
+		got, err := client.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		value, found := got.Annotations[key]
+		return value, found
+	}
+
+	c.recordProviderNetworkErr("pn", "no such nic")
+	value, _ := recorded()
+	require.Equal(t, "no such nic", value)
+
+	c.recordProviderNetworkErr("pn", "")
+	_, found := recorded()
+	require.False(t, found)
 }
