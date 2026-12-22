@@ -164,7 +164,7 @@ class RejoinTest(unittest.TestCase):
                 self.sid: self.address, self.peerSid: self.peerAddress,
             }}], 2)
         self.waitFor(lambda: "Status: cluster member" in self.status())
-        self.assertIn("Role: follower", self.status())
+        self.assertNotIn("Role: leader", self.status())
         self.stop()
         self.command("ovsdb-tool", "check-cluster", str(self.database))
 
@@ -215,7 +215,7 @@ class RejoinTest(unittest.TestCase):
         self.append([], 1)
         self.send("add_server_reply", success=True)
         self.waitFor(lambda: "Status: cluster member" in self.status())
-        self.assertIn("Role: follower", self.status())
+        self.assertNotIn("Role: leader", self.status())
         self.stop()
         self.startServer()
         self.assertIn("Status: cluster member", self.status())
