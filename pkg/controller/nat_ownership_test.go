@@ -182,6 +182,7 @@ func TestOvnDnatRule_DeleteRemovesTheVipWhenTheRouterIsGone(t *testing.T) {
 	fc.mockOvnClient.EXPECT().LoadBalancerExists("dnat").Return(true, nil)
 	fc.mockOvnClient.EXPECT().LogicalRouterExists("vpc").Return(false, nil)
 	fc.mockOvnClient.EXPECT().LoadBalancerDeleteVip("dnat", "192.0.2.10:22", true).Return(nil)
+	fc.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).Return(nil)
 
 	require.NoError(t, fc.fakeController.handleUpdateOvnDnatRule("dnat"))
 }
