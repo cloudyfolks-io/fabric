@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -219,17 +220,18 @@ function ovn-nbctl {
 		name, ssl, nodes, previous, write string
 		failed                            bool
 	}{
-		{name: "plain standalone", ssl: "false", write: "WRITE set NB_Global . options:version_compatibility=25.03"},
-		{name: "TLS standalone", ssl: "true", write: "WRITE set NB_Global . options:version_compatibility=25.03"},
-		{name: "TLS clustered bootstrap", ssl: "true", nodes: "192.0.2.10,192.0.2.11", write: "WRITE --db=ssl:[192.0.2.10]:7641,ssl:[192.0.2.11]:7641 -p test-key -c test-cert -C test-ca set NB_Global . options:version_compatibility=25.03"},
-		{name: "already at the target version", ssl: "true", previous: "25.03"},
-		{name: "already completed the upgrade", ssl: "true", previous: "_25.03"},
+		{name: "plain standalone", ssl: "false", write: "WRITE set NB_Global . options:version_compatibility=26.03"},
+		{name: "TLS standalone", ssl: "true", write: "WRITE set NB_Global . options:version_compatibility=26.03"},
+		{name: "TLS clustered bootstrap", ssl: "true", nodes: "192.0.2.10,192.0.2.11", write: "WRITE --db=ssl:[192.0.2.10]:7641,ssl:[192.0.2.11]:7641 -p test-key -c test-cert -C test-ca set NB_Global . options:version_compatibility=26.03"},
+		{name: "already at the target version", ssl: "true", previous: "26.03"},
+		{name: "already completed the upgrade", ssl: "true", previous: "_26.03"},
+		{name: "upgrade from the previous version", ssl: "false", previous: "_25.03", write: "WRITE set NB_Global . options:version_compatibility=26.03"},
 		{name: "unavailable Northbound", ssl: "true", previous: "unavailable", failed: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(bash, "-c", stubs+functions+"\nfunction set_nb_version_compatibility() {"+compatibility+"\n}\n"+startup)
-			cmd.Env = append(os.Environ(), "ENABLE_SSL="+tc.ssl, "NODE_IPS="+tc.nodes, "CURRENT_COMPATIBILITY="+tc.previous, "OVN_VERSION_COMPATIBILITY=25.03")
+			cmd.Env = append(os.Environ(), "ENABLE_SSL="+tc.ssl, "NODE_IPS="+tc.nodes, "CURRENT_COMPATIBILITY="+tc.previous, "OVN_VERSION_COMPATIBILITY=26.03")
 			output, err := cmd.CombinedOutput()
 			if (err != nil) != tc.failed {
 				t.Fatalf("unexpected startup result %v\n%s", err, output)
@@ -247,6 +249,26 @@ function ovn-nbctl {
 				t.Fatalf("Northbound compatibility must be set before northd starts\n%s", output)
 			}
 		})
+	}
+}
+
+func TestChartVersionCompatibilityFollowsTheBaseImage(t *testing.T) {
+	read := func(path, pattern string) string {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", path, err)
+		}
+		match := regexp.MustCompile(pattern).FindSubmatch(content)
+		if match == nil {
+			t.Fatalf("%s does not match %s", path, pattern)
+		}
+		return string(match[1])
+	}
+
+	built := read("../../dist/images/Dockerfile.base", `(?m)^# branch-(\S+)\nARG OVN_COMMIT=`)
+	configured := read("../../charts/fabric/values.yaml", `(?m)^ +versionCompatibility: "([^"]+)"$`)
+	if configured != built {
+		t.Fatalf("the chart sets versionCompatibility %q, the base image builds OVN %q", configured, built)
 	}
 }
 

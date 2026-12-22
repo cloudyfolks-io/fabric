@@ -523,7 +523,7 @@ ovsOvn:
     # -- Value propagated to ovn-central to handle OVS/OVN compatibility with fabric.
     # This value must be updated for each new OVN version.
     # @section -- OVS/OVN daemons configuration
-    versionCompatibility: "25.03"
+    versionCompatibility: "26.03"
 
   # -- Inactivity probe interval, in milliseconds, between ovn-controller and the OVN SB database (external-ids:ovn-remote-probe-interval).
   # @section -- OVS/OVN daemons configuration

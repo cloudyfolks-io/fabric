@@ -2582,7 +2582,7 @@ false
 			<td><pre lang="json">
 {
   "enabled": true,
-  "versionCompatibility": "25.03"
+  "versionCompatibility": "26.03"
 }
 </pre>
 </td>
@@ -2601,7 +2601,7 @@ true
 			<td>ovsOvn.upgrade.versionCompatibility</td>
 			<td>string</td>
 			<td><pre lang="json">
-"25.03"
+"26.03"
 </pre>
 </td>
 			<td>Value propagated to ovn-central to handle OVS/OVN compatibility with fabric. This value must be updated for each new OVN version.</td>
