@@ -97,7 +97,7 @@ ovs-appctl -t "$ovsdb_server_ctl" vlog/set jsonrpc:file:err
 ovs-appctl -t "$ovsdb_server_ctl" vlog/set reconnect:file:err
 
 function handle_underlay_bridges() {
-  bridges=($(ovs-vsctl --no-heading --columns=name find bridge external-ids:vendor=fabric))
+  bridges=($(ovs-vsctl --no-heading --columns=name find bridge external-ids:vendor=kube-ovn))
   for br in "${bridges[@]}"; do
     if ! ip link show "$br" >/dev/null; then
       # the bridge does not exist, leave it to be handled by fabric-cni
@@ -106,7 +106,7 @@ function handle_underlay_bridges() {
     fi
   done
 
-  bridges=($(ovs-vsctl --no-heading --columns=name find bridge external-ids:vendor=fabric external-ids:exchange-link-name=true))
+  bridges=($(ovs-vsctl --no-heading --columns=name find bridge external-ids:vendor=kube-ovn external-ids:exchange-link-name=true))
   for br in "${bridges[@]}"; do
     if [ -z $(ip link show $br type openvswitch 2>/dev/null || true) ]; then
       # the bridge does not exist, leave it to be handled by fabric-cni
