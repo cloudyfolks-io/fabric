@@ -76,6 +76,10 @@ Running workloads:
   traffic after its first successful probe.
 - `ovs-vsctl` fails when ovs-vswitchd cannot apply a new port or bridge.
 
+Uninstall can leave `genev_sys_6081` on the nodes. `uninstall.sh` sets
+`ovn-encap-type=stt` so that ovn-controller removes the tunnels, and OVN 26.03
+does not know `stt`.
+
 Way back: in a clustered ovn-central, roll the images back and leave the
 converted schema. The old ovn-controllers wait until an old northd is active.
 `helm rollback` runs no upgrade hooks. In a standalone ovn-central, restore the
