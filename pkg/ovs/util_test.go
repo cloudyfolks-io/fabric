@@ -525,3 +525,13 @@ func Test_parseDHCPOptionsListValues(t *testing.T) {
 
 	require.Equal(t, map[string]string{"router": "{10.0.0.1", "mtu": "1400"}, parseDHCPOptions("router={10.0.0.1,mtu=1400"))
 }
+
+func Test_parseIpv6RaConfigsListValues(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, map[string]string{
+		"route_info":   "HIGH-fd00::/64,LOW-fd01::/64",
+		"dnssl":        "a.example,b.example",
+		"address_mode": "slaac",
+	}, parseIpv6RaConfigs("route_info=HIGH-fd00::/64, LOW-fd01::/64,dnssl=a.example,b.example,address_mode=slaac,stray"))
+}

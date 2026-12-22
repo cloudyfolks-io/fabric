@@ -65,14 +65,24 @@ func parseIpv6RaConfigs(raw string) map[string]string {
 	Ipv6RaConfigs := make(map[string]string)
 
 	raw = strings.ReplaceAll(raw, " ", "")
-	options := strings.SplitSeq(raw, ",")
-	for option := range options {
+	// route_info and dnssl are comma separated lists themselves, so a field
+	// without "=" after one of them is its next item.
+	var listKey string
+	for option := range strings.SplitSeq(raw, ",") {
+		if listKey != "" && option != "" && !strings.Contains(option, "=") {
+			Ipv6RaConfigs[listKey] += "," + option
+			continue
+		}
+		listKey = ""
 		kv := strings.Split(option, "=")
 
 		if len(kv) != 2 || len(kv[0]) == 0 || len(kv[1]) == 0 {
 			continue
 		}
 		Ipv6RaConfigs[kv[0]] = kv[1]
+		if kv[0] == "route_info" || kv[0] == "dnssl" {
+			listKey = kv[0]
+		}
 	}
 
 	return Ipv6RaConfigs
