@@ -2438,7 +2438,21 @@ func (c *Controller) deletePolicyRouteByGatewayType(subnet *fabricv1.Subnet, gat
 		return nil
 	}
 
-	for cidr := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
+	// On deletion a successor with the same CIDR may be programmed already: keep its routes.
+	dstRouted, srcRouted := subnet, subnet
+	if isDelete {
+		subnets, err := c.subnetsLister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("failed to list subnets: %v", err)
+			return err
+		}
+		dstRouted = withoutSuccessorCIDRs(subnet, subnets, false)
+		// only a centralized successor has a src policy of its own
+		centralized := slices.DeleteFunc(subnets, func(s *fabricv1.Subnet) bool { return s.Spec.GatewayType != fabricv1.GWCentralizedType })
+		srcRouted = withoutSuccessorCIDRs(subnet, centralized, false)
+	}
+
+	for cidr := range strings.SplitSeq(dstRouted.Spec.CIDRBlock, ",") {
 		if cidr == "" || !isDelete {
 			continue
 		}
@@ -2475,9 +2489,9 @@ func (c *Controller) deletePolicyRouteByGatewayType(subnet *fabricv1.Subnet, gat
 		}
 	}
 
-	if gatewayType == fabricv1.GWCentralizedType {
+	if gatewayType == fabricv1.GWCentralizedType && srcRouted.Spec.CIDRBlock != "" {
 		klog.Infof("delete policy route for centralized subnet %s", subnet.Name)
-		if err := c.deletePolicyRouteForCentralizedSubnet(subnet); err != nil {
+		if err := c.deletePolicyRouteForCentralizedSubnet(srcRouted); err != nil {
 			klog.Errorf("delete policy route for subnet %s: %v", subnet.Name, err)
 			return err
 		}
