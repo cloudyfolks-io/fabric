@@ -987,6 +987,10 @@ func (c *OVNNbClient) newACLWithoutCheck(parent, direction, priority, match, act
 }
 
 func (c *OVNNbClient) newSgRuleACL(sgName, direction string, rule fabricv1.SecurityGroupRule, tier int) (*ovnnb.ACL, error) {
+	if err := fabricv1.ValidateSgProtocol(rule.Protocol); err != nil {
+		return nil, err
+	}
+
 	ipSuffix := "ip4"
 	if rule.IPVersion == "ipv6" {
 		ipSuffix = "ip6"

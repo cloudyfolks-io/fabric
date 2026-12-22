@@ -1482,6 +1482,18 @@ func (suite *OvnClientTestSuite) testNewSgRuleACL() {
 	pgName := GetSgPortGroupName(sgName)
 	highestPriority, _ := strconv.Atoi(util.SecurityGroupHighestPriority)
 
+	t.Run("reject an unknown protocol instead of matching all traffic", func(t *testing.T) {
+		t.Parallel()
+		_, err := nbClient.newSgRuleACL(sgName, ovnnb.ACLDirectionToLport, fabricv1.SecurityGroupRule{
+			IPVersion:     "ipv4",
+			RemoteType:    fabricv1.SgRemoteTypeAddress,
+			RemoteAddress: "0.0.0.0/0",
+			Protocol:      "TCP",
+			Policy:        fabricv1.SgPolicyAllow,
+		}, 2)
+		require.ErrorContains(t, err, "invalid security group protocol")
+	})
+
 	t.Run("create securityGroup type sg acl", func(t *testing.T) {
 		t.Parallel()
 		testTier := 2
