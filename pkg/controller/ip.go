@@ -116,8 +116,8 @@ func (c *Controller) enqueueDelIP(obj any) {
 		return
 	}
 
-	if strings.HasPrefix(ipObj.Name, util.U2OInterconnName[0:20]) ||
-		strings.HasPrefix(ipObj.Name, util.McastQuerierName[0:14]) {
+	// a mcast querier IP goes through: a deleting subnet waits for its usage to be counted again
+	if strings.HasPrefix(ipObj.Name, util.U2OInterconnName[0:20]) {
 		return
 	}
 

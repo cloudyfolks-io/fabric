@@ -592,7 +592,17 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 	klog.V(3).Infof("handle add or update subnet %s", cachedSubnet.Name)
 
 	if !cachedSubnet.DeletionTimestamp.IsZero() {
-		_, _, err = c.handleSubnetFinalizer(cachedSubnet.DeepCopy())
+		deleting := cachedSubnet.DeepCopy()
+		// nothing else releases a querier that is disabled while the subnet is being deleted
+		if !deleting.Spec.EnableMulticastSnoop && deleting.Status.McastQuerierIP != "" {
+			if err = c.handleMcastQuerierChange(deleting); err != nil {
+				return err
+			}
+			if _, err = c.releaseMcastQuerierIP(deleting); err != nil {
+				return err
+			}
+		}
+		_, _, err = c.handleSubnetFinalizer(deleting)
 		return err
 	}
 
