@@ -38,13 +38,14 @@ func init() {
 	k8sframework.RegisterClusterFlags(flag.CommandLine)
 }
 
+// getFileInfo returns the birth time and the checksum of a file.
 func getFileInfo(node *kind.Node, filePath string) (string, string) {
 	ginkgo.GinkgoHelper()
 
-	stdout, stderr, err := node.Exec("sh", "-c", fmt.Sprintf(`if [ -f %s ]; then stat --format "%%W %%s" "%s"; else echo 0 0; fi`, filePath, filePath))
-	framework.ExpectNoError(err, fmt.Sprintf("failed to get file size of %q on node %s: stdout = %q, stderr = %q", filePath, node.Name(), stdout, stderr))
+	stdout, stderr, err := node.Exec("sh", "-c", fmt.Sprintf(`if [ -f "%[1]s" ]; then stat --format "%%W" "%[1]s"; md5sum < "%[1]s"; else echo 0 0 -; fi`, filePath))
+	framework.ExpectNoError(err, fmt.Sprintf("failed to get file info of %q on node %s: stdout = %q, stderr = %q", filePath, node.Name(), stdout, stderr))
 	fields := strings.Fields(string(stdout))
-	framework.ExpectHaveLen(fields, 2, "unexpected output of stat command on file %q on node %s: stdout = %q, stderr = %q", filePath, node.Name(), stdout, stderr)
+	framework.ExpectHaveLen(fields, 3, "unexpected file info of %q on node %s: stdout = %q, stderr = %q", filePath, node.Name(), stdout, stderr)
 	return fields[0], fields[1]
 }
 
@@ -183,7 +184,9 @@ func getDbSids(f *framework.Framework, deploy *appsv1.Deployment) map[string]set
 	return dbSids
 }
 
-func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile, dbFileHost, corruptCmd string, kindNodes map[string]*kind.Node) {
+// corruptAndRecover damages the database file of one ovn-central pod. The file
+// has to be replaced when rebuilt is true, and has to stay otherwise.
+func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile, dbFileHost, corruptCmd string, rebuilt bool, kindNodes map[string]*kind.Node) {
 	ginkgo.GinkgoHelper()
 
 	replicas := *deploy.Spec.Replicas
@@ -240,9 +243,9 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	framework.Logf("node with ovn-central pod removed: %s", nodeName)
 
 	ginkgo.By("Getting file info of db file " + dbFileHost + " on node " + nodeName + " before corruption")
-	birth, size := getFileInfo(kindNodes[nodeName], dbFileHost)
-	framework.Logf("file info of db file %s on node %s before corruption: birth time = %s, size = %s",
-		dbFileHost, nodeName, birth, size)
+	birth, sum := getFileInfo(kindNodes[nodeName], dbFileHost)
+	framework.Logf("file info of db file %s on node %s before corruption: birth time = %s, checksum = %s",
+		dbFileHost, nodeName, birth, sum)
 
 	ginkgo.By("Corrupting db file " + dbFileHost + " on node " + nodeName)
 	framework.ExpectHaveKey(kindNodes, nodeName, "getting kind node by name")
@@ -250,10 +253,10 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	stdout, stderr, err := node.Exec("bash", "-exc", corruptCmd)
 	framework.ExpectNoError(err, fmt.Sprintf("failed to corrupt db file %q: stdout = %q, stderr = %q", dbFileHost, stdout, stderr))
 
-	ginkgo.By("Getting file size of db file " + dbFileHost + " on node " + nodeName + " after corruption")
-	_, newSize := getFileInfo(node, dbFileHost)
-	framework.Logf("file size of db file %s on node %s after corruption: %s", dbFileHost, nodeName, newSize)
-	framework.ExpectNotEqual(newSize, size, "file size of db file %q on node %s should change after corruption", dbFileHost, nodeName)
+	ginkgo.By("Getting checksum of db file " + dbFileHost + " on node " + nodeName + " after corruption")
+	_, newSum := getFileInfo(node, dbFileHost)
+	framework.Logf("checksum of db file %s on node %s after corruption: %s", dbFileHost, nodeName, newSum)
+	framework.ExpectNotEqual(newSum, sum, "db file %q on node %s should change by the corruption", dbFileHost, nodeName)
 
 	ginkgo.By("Scaling up deployment ovn-central to " + strconv.Itoa(int(replicas)))
 	deployClient.SetScale(deploy.Name, replicas)
@@ -281,7 +284,11 @@ func corruptAndRecover(f *framework.Framework, deploy *appsv1.Deployment, dbFile
 	ginkgo.By("Getting birth time of db file " + dbFileHost + " on node " + nodeName + " after corruption recovery")
 	newBirth, _ := getFileInfo(node, dbFileHost)
 	framework.Logf("birth time of db file %s on node %s after corruption recovery: %s", dbFileHost, nodeName, newBirth)
-	framework.ExpectNotEqual(newBirth, birth, "birth time of db file %q on node %s should change after corruption recovery", dbFileHost, nodeName)
+	if rebuilt {
+		framework.ExpectNotEqual(newBirth, birth, "db file %q on node %s should be rebuilt after %q", dbFileHost, nodeName, corruptCmd)
+	} else {
+		framework.ExpectEqual(newBirth, birth, "db file %q on node %s should be kept after %q", dbFileHost, nodeName, corruptCmd)
+	}
 }
 
 const fabricControllerName = "fabric-controller"
@@ -409,17 +416,19 @@ var _ = framework.SerialDescribe("[group:ha]", func() {
 		for _, db := range [...]string{"nb", "sb"} {
 			dbFile := dbFilePath(db)
 			dbFileHost := dbFileHostPath(db)
+			// The value says whether the damage needs a rebuild. ovsdb-server
+			// recovers a last write that was cut off by itself.
 			testcases := map[string]bool{
-				fmt.Sprintf(`truncate --no-create --size=+$((5+$RANDOM%%5)) "%s"`, dbFileHost): true,
-				fmt.Sprintf(`truncate --no-create --size=-$((5+$RANDOM%%5)) "%s"`, dbFileHost): true,
+				fmt.Sprintf(`truncate --no-create --size=+$((5+$RANDOM%%5)) "%s"`, dbFileHost): false,
+				fmt.Sprintf(`truncate --no-create --size=-$((5+$RANDOM%%5)) "%s"`, dbFileHost): false,
 
-				fmt.Sprintf(`: > "%s"`, dbFileHost):   !f.VersionPriorTo(1, 14),
-				fmt.Sprintf(`rm -f "%s"`, dbFileHost): !f.VersionPriorTo(1, 14),
+				fmt.Sprintf(`echo damaged >> "%s"`, dbFileHost): true,
+				fmt.Sprintf(`printf damaged | dd of="%[1]s" bs=1 seek=$(($(stat --format %%s "%[1]s") / 2)) conv=notrunc`, dbFileHost): true,
+				fmt.Sprintf(`: > "%s"`, dbFileHost):   true,
+				fmt.Sprintf(`rm -f "%s"`, dbFileHost): true,
 			}
-			for cmd, runSpec := range testcases {
-				if runSpec {
-					corruptAndRecover(f, deploy, dbFile, dbFileHost, cmd, kindNodes)
-				}
+			for cmd, rebuilt := range testcases {
+				corruptAndRecover(f, deploy, dbFile, dbFileHost, cmd, rebuilt, kindNodes)
 			}
 		}
 
@@ -475,7 +484,7 @@ grep -q '"cluster_id": "%[2]s"' %[1]q
 rm -f %[3]q
 `, hdrFileHost, zeroClusterID, dbFileHost)
 
-		corruptAndRecover(f, deploy, dbFile, dbFileHost, poisonCmd, kindNodes)
+		corruptAndRecover(f, deploy, dbFile, dbFileHost, poisonCmd, true, kindNodes)
 
 		ginkgo.By("Checking every ovn-central pod sees a converged three-member OVN DB cluster")
 		clusterDbSids := getDbSidsFromClusterStatus(f, deploy)
