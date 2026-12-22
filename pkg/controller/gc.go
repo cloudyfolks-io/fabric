@@ -189,8 +189,7 @@ func (c *Controller) gcNode() error {
 	for _, ip := range ips {
 		if strings.HasPrefix(ip.Name, util.NodeLspPrefix) && !strings.Contains(ip.Name, ".") {
 			if node := ip.Name[len(util.NodeLspPrefix):]; !nodeNames.Has(node) {
-				klog.Infof("gc node %s", node)
-				if err := c.deleteNode(node); err != nil {
+				if err := c.gcStaleNode(node, func() error { return c.deleteNode(node) }); err != nil {
 					klog.Errorf("failed to gc node %s: %v", node, err)
 					return err
 				}
@@ -210,21 +209,35 @@ func (c *Controller) gcNode() error {
 	}
 	policies = append(policies, gatewayRouterPolicies...)
 	for _, policy := range policies {
-		if _, ok := policy.ExternalIDs["node"]; !ok {
+		owner, ok := policy.ExternalIDs["node"]
+		if !ok || nodeNames.Has(owner) {
 			continue
 		}
-		if nodeNames.Has(policy.ExternalIDs["node"]) {
-			continue
-		}
-		klog.Infof("gc logical router policy %q priority %d on lr %s", policy.Match, policy.Priority, c.config.ClusterRouter)
-		if err = c.OVNNbClient.DeleteLogicalRouterPolicy(c.config.ClusterRouter, policy.Priority, policy.Match); err != nil {
-			klog.Errorf("failed to delete logical router policy %q on lr %s", policy.Match, c.config.ClusterRouter)
+		err = c.gcStaleNode(owner, func() error {
+			klog.Infof("gc logical router policy %q priority %d on lr %s", policy.Match, policy.Priority, c.config.ClusterRouter)
+			return c.OVNNbClient.DeleteLogicalRouterPolicyByUUID(c.config.ClusterRouter, policy.UUID)
+		})
+		if err != nil {
+			klog.Errorf("failed to delete logical router policy %q on lr %s: %v", policy.Match, c.config.ClusterRouter, err)
 			return err
 		}
 	}
 
 	klog.Infof("finish to gc nodes")
 	return nil
+}
+
+// gcStaleNode runs cleanup if the node is still gone. The node may have joined since gc listed
+// the nodes, so it is read again under the lock that its handlers hold.
+func (c *Controller) gcStaleNode(node string, cleanup func() error) error {
+	c.nodeKeyMutex.LockKey(node)
+	defer func() { _ = c.nodeKeyMutex.UnlockKey(node) }()
+
+	if _, err := c.nodesLister.Get(node); !k8serrors.IsNotFound(err) {
+		return err
+	}
+	klog.Infof("gc node %s", node)
+	return cleanup()
 }
 
 func (c *Controller) gcVip() error {

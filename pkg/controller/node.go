@@ -569,7 +569,7 @@ func (c *Controller) deleteNode(key string) error {
 		return err
 	}
 
-	if err := c.deletePolicyRouteForNode(key, portName); err != nil {
+	if err := c.deletePolicyRouteForNode(key); err != nil {
 		klog.Errorf("failed to delete policy route for node %s: %v", key, err)
 		return err
 	}
@@ -1079,21 +1079,25 @@ func (c *Controller) getPolicyRouteParams(cidr string, priority int) (*strset.Se
 	return strset.New(policyList[0].Nexthops...), maps.Clone(policyList[0].ExternalIDs), nil
 }
 
-func (c *Controller) deletePolicyRouteForNode(nodeName, portName string) error {
+func (c *Controller) deletePolicyRouteForNode(nodeName string) error {
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("get subnets: %v", err)
 		return err
 	}
 
-	addresses := c.ipam.GetPodAddress(portName)
-	for _, addr := range addresses {
-		if addr.IP == "" {
-			continue
-		}
-		klog.Infof("deleting logical router policy with nexthop %q from %s for node %s", addr.IP, c.config.ClusterRouter, nodeName)
-		if err = c.OVNNbClient.DeleteLogicalRouterPolicyByNexthop(c.config.ClusterRouter, util.NodeRouterPolicyPriority, addr.IP); err != nil {
-			klog.Errorf("failed to delete logical router policy with nexthop %q from %s for node %s: %v", addr.IP, c.config.ClusterRouter, nodeName, err)
+	// By owner, not by join address: another node can hold that address by now. A policy
+	// without a node external ID has no known owner and is left alone.
+	policies, err := c.OVNNbClient.ListLogicalRouterPolicies(c.config.ClusterRouter, util.NodeRouterPolicyPriority,
+		map[string]string{"vendor": util.VendorTag, "node": nodeName}, false)
+	if err != nil {
+		klog.Errorf("failed to list logical router policies of node %s on %s: %v", nodeName, c.config.ClusterRouter, err)
+		return err
+	}
+	for _, policy := range policies {
+		klog.Infof("deleting logical router policy %q of node %s from %s", policy.Match, nodeName, c.config.ClusterRouter)
+		if err = c.OVNNbClient.DeleteLogicalRouterPolicyByUUID(c.config.ClusterRouter, policy.UUID); err != nil {
+			klog.Errorf("failed to delete logical router policy %q of node %s: %v", policy.Match, nodeName, err)
 			return err
 		}
 	}
