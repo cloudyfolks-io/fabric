@@ -108,35 +108,52 @@ The chart does not upgrade an external OVN-IC server, whose schemas also change.
 nodes under traffic. The times are the longest wait until every node sees a
 change which is made during the upgrade. The last two columns hold the ovs-ovn
 rollout for 60 s on each node (`NODE_PAUSE=60`), to stand for a region with more
-nodes. "All at once" is the same images without the order. Each column is one
-run, but "nodes first" is two runs, with Helm 4.2 and Helm 3.22.
+nodes. "All at once" is the same images without the order. "All at once" is one
+run without the rollout delay and two runs with it. "Nodes first" is three runs
+without the delay, with Helm 4.2 and Helm 3.22, and one run with it.
 
 | | all at once | nodes first | all at once, 60 s per node | nodes first, 60 s per node |
 |---|---|---|---|---|
-| new pod reachable from every node | 28 s | 21 to 23 s | 148 s | 21 s |
-| Service backend change | 24 s | 2 to 8 s | 122 s | 5 s |
-| network policy change | 7 s | 1 to 7 s | 124 s | 3 s |
+| new pod reachable from every node | 28 s | 21 to 26 s | 158 to 159 s | 21 s |
+| Service backend change | 24 s | 2 to 8 s | 117 to 122 s | 5 s |
+| network policy change | 7 s | 1 to 7 s | 50 to 124 s | 3 s |
 
-Without an upgrade, a new pod takes 7 to 9 s and the other changes take less
-than 1 s. All at once, the waits grow with the time of the node rollout, because
-a node whose ovn-controller does not match northd applies no change.
+Without an upgrade, a new pod takes 7 to 9 s and the other changes take about
+1 s. All at once, the waits grow with the time of the node rollout, because a
+node whose ovn-controller does not match northd applies no change.
 
 With the nodes first:
 
 - No denied connection succeeds.
-- A node restarts ovs-vswitchd once. Traffic of that node stops for up to 1.4 s
-  and a long TCP connection pauses for up to 2 s. A restart of ovs-ovn without a
-  version change does the same.
+- With `RollingUpdate`, a node restarts ovs-vswitchd once. Traffic of that node
+  stops for up to 1.4 s and a long TCP connection pauses for up to 2 s. A restart
+  of ovs-ovn without a version change does the same. Gateway and NAT traffic are
+  not in these limits.
+- With `OnDelete`, the old pod goes before the new one starts. In a run on a busy
+  host, new connections of the node failed for up to 4.3 s and long ones paused
+  for up to 6.8 s.
+- About one restart in three of the active gateway node of a VPC stops SNAT and
+  DNAT for 8 to 11 s for new connections and 14 to 17 s for long ones, with and
+  without a version change. The test did not move a gateway away before the
+  restart of its node.
 - One SNAT connection of a custom VPC pauses for up to 3.5 s in the first
   seconds of some runs, also all at once.
-- One of the three runs resets one inbound DNAT connection during the node
-  rollout.
-- In one run a fabric-cni pod restarts once, because it starts while
+- One of the runs resets one inbound DNAT connection during the node rollout.
+- In some runs a fabric-cni pod restarts once, because it starts while
   ovsdb-server on its node restarts.
 
-Not tested: a failed upgrade and its retry, the steps by hand, a hosted control
-plane, `OnDelete` and DPDK on a real cluster, KubeVirt VMs and live migration,
-TLS, IPv6, OVN-IC, real network cards and switches, and databases of real size.
+A new ovs-ovn pod which crash loops stops the traffic of its node, and the
+rollout can reach every node. With a memory limit of 25Mi, traffic of all three
+nodes stopped for 263 s, until `helm upgrade` ran again with a correct limit.
+That retry finished the upgrade. A second test stopped one node: the pre-upgrade
+hook failed and changed nothing, and after the deletion of its Node object the
+upgrade finished.
+
+`hack/upgrade-test.sh --upgrade retry` runs the failed upgrade and the retry.
+
+Not tested: the steps by hand, a hosted control plane, DPDK, a node which goes
+down during the upgrade, KubeVirt VMs and live migration, TLS, IPv6, OVN-IC,
+real network cards and switches, and databases of real size.
 
 ### Running workloads
 
