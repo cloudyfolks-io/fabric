@@ -30,8 +30,9 @@ The base images build OVS branch-3.7 and OVN branch-26.03. The commits are
 
 ## Upgrade from OVS 3.5 and OVN 25.03
 
-No upgrade or rollback between these versions is tested. This section comes
-from the sources of OVS, OVN and the chart.
+One `helm upgrade` of the chart makes this upgrade. It upgrades ovn-controller
+on every node first and then the databases and northd, which is the order OVN
+documents.
 
 Back up first:
 
@@ -43,48 +44,124 @@ Back up first:
   database is converted without a backup. For a standalone database, `ovn-ctl`
   leaves a `<db>.backup<version>-<checksum>` file next to it.
 
-Order: OVN upgrades ovn-controller first, then the databases and northd. The
-chart does not do that. `helm upgrade` rolls ovn-central, ovs-ovn and
-fabric-controller at the same time, and nothing holds the ovs-ovn rollout
-between nodes until the network of a node is checked. The first new
-ovn-central pod converts the database schemas. The chart does not upgrade an
-external OVN-IC server, whose schemas also change.
+Run the upgrade:
 
-Running workloads:
+- Do not use `--atomic` or `--rollback-on-failure`. They roll every component
+  back at once. See the way back below.
+- Set `--timeout` long enough for the ovs-ovn rollout over all nodes and for
+  ovn-central. The post-upgrade hook runs inside it.
+- Do not add nodes during the upgrade. A new node has no hold, so its
+  ovn-controller applies nothing until northd is upgraded.
+- The upgrade needs a running ovs-ovn pod on every node.
 
-- ovs-vswitchd restarts once on each node. The flows are saved and restored,
-  and new datapath flows are not set up during the restart. The restart also
-  resets BFD on the tunnels of the node.
-- Fabric sets `ovn-match-northd-version`. While the versions of ovn-controller
-  and northd differ on a node, ovn-controller applies no change there. The node
-  keeps its old view of the whole network. New pods, VM starts and migrations
-  to the node wait. Its workloads cannot reach pods and VMs which start on or
-  migrate to other nodes, and changes to Services and network policies do not
-  apply to it. Do not drain nodes or migrate VMs until the versions match on all
-  nodes.
-- A gateway moves only to a node whose ovn-controller matches northd. If the
-  active gateway node restarts while no standby matches, north-south traffic of
-  the VPC stops until that node is back or a standby matches. The chart does not
-  upgrade the gateway nodes in a chosen order.
-- A mismatched ovn-controller which restarted also serves no DNS or load
-  balancer health checks and learns no MAC addresses.
-- While the versions differ on a node, do not reboot it, do not delete its
-  ovs-ovn pod and do not let the container of that pod restart. ovs-vswitchd
-  then starts without flows, ovn-controller installs none, and the workloads of
-  the node lose the network until the versions match.
+The order works like this:
+
+1. The pre-upgrade hook sets `external-ids:fabric-hold-northd-match` in the
+   Open vSwitch database of every node. A node with the hold starts its new
+   ovn-controller with `ovn-match-northd-version=false`. A node which still runs
+   the old image keeps `true`.
+2. The chart pauses ovn-central and fabric-controller. ovs-ovn and fabric-cni
+   roll.
+3. The post-upgrade hook waits for ovs-ovn, resumes ovn-central and then
+   fabric-controller. With `OnDelete`, it deletes the outdated ovs-ovn pods one
+   node at a time.
+4. When northd runs the version of every ovn-controller, the hook sets
+   `ovn-match-northd-version=true` and removes the hold. Nothing restarts.
+
+If the upgrade fails, ovn-central and fabric-controller can stay paused and the
+nodes keep the hold. Run `helm upgrade` again.
+
+The hooks and the pause exist only in `installMode: full` with
+`ovsOvn.upgrade.enabled`, and only for `helm upgrade`. A tool which applies the
+output of `helm template` renders no pause. Without them, for example with a
+hosted control plane, do the steps by hand:
+
+1. In every ovs-ovn pod:
+   `ovs-vsctl set open . external-ids:fabric-hold-northd-match=true`
+2. Upgrade ovs-ovn and wait until every node runs the new pod.
+3. Upgrade ovn-central, then fabric-controller.
+4. In every ovs-ovn pod:
+   `ovs-vsctl set open . external-ids:ovn-match-northd-version=true -- remove open . external-ids fabric-hold-northd-match`
+
+The chart does not upgrade an external OVN-IC server, whose schemas also change.
+
+### What the test shows
+
+`hack/upgrade-test.sh` runs the upgrade from v1.2.9 on a kind cluster of three
+nodes under traffic. The times are the longest wait until every node sees a
+change which is made during the upgrade. The last two columns hold the ovs-ovn
+rollout for 60 s on each node (`NODE_PAUSE=60`), to stand for a region with more
+nodes. "All at once" is the same images without the order. Each column is one
+run, but "nodes first" is two runs, with Helm 4.2 and Helm 3.22.
+
+| | all at once | nodes first | all at once, 60 s per node | nodes first, 60 s per node |
+|---|---|---|---|---|
+| new pod reachable from every node | 28 s | 21 to 23 s | 148 s | 21 s |
+| Service backend change | 24 s | 2 to 8 s | 122 s | 5 s |
+| network policy change | 7 s | 1 to 7 s | 124 s | 3 s |
+
+Without an upgrade, a new pod takes 7 to 9 s and the other changes take less
+than 1 s. All at once, the waits grow with the time of the node rollout, because
+a node whose ovn-controller does not match northd applies no change.
+
+With the nodes first:
+
+- No denied connection succeeds.
+- A node restarts ovs-vswitchd once. Traffic of that node stops for up to 1.4 s
+  and a long TCP connection pauses for up to 2 s. A restart of ovs-ovn without a
+  version change does the same.
+- One SNAT connection of a custom VPC pauses for up to 3.5 s in the first
+  seconds of some runs, also all at once.
+- One of the three runs resets one inbound DNAT connection during the node
+  rollout.
+- In one run a fabric-cni pod restarts once, because it starts while
+  ovsdb-server on its node restarts.
+
+Not tested: a failed upgrade and its retry, the steps by hand, a hosted control
+plane, `OnDelete` and DPDK on a real cluster, KubeVirt VMs and live migration,
+TLS, IPv6, OVN-IC, real network cards and switches, and databases of real size.
+
+### Running workloads
+
+From the sources of OVS and OVN, not from the test:
+
+- The ovs-ovn restart also resets BFD on the tunnels of the node. The chart does
+  not upgrade the gateway nodes in a chosen order.
 - A new load balancer health check starts as offline, so a new backend gets
   traffic after its first successful probe.
 - `ovs-vsctl` fails when ovs-vswitchd cannot apply a new port or bridge.
+
+A node whose ovn-controller has the match on and another version than northd
+keeps its old view of the network. It learns no new MAC address. If its ovs-ovn
+pod or its host restarts in that state, ovn-controller installs no flows and the
+workloads of the node lose the network until the versions match. The hold
+prevents this state.
+
+An LB affinity session can move to another backend once, when northd is
+upgraded.
 
 Uninstall can leave `genev_sys_6081` on the nodes. `uninstall.sh` sets
 `ovn-encap-type=stt` so that ovn-controller removes the tunnels, and OVN 26.03
 does not know `stt`.
 
-Way back: in a clustered ovn-central, roll the images back and leave the
-converted schema. The old ovn-controllers wait until an old northd is active.
-`helm rollback` runs no upgrade hooks. In a standalone ovn-central, restore the
-database backups before old images start: the old `ovn-ctl` can replace a
-converted database with an empty one.
+### Way back
+
+If the upgrade fails before ovn-central is resumed, `helm rollback` is enough.
+
+After ovn-central runs the new version, go back in two steps, ovn-central first:
+
+1. `helm upgrade` with the new chart and `--set central.image.tag=v1.2.9`. The
+   nodes keep the hold, because the versions stay apart.
+2. `helm rollback` to the revision of v1.2.9.
+
+`hack/upgrade-test.sh --upgrade rollback` passes this way back. One inbound DNAT
+connection is reset in the second step. An old ovn-controller cannot read the flows of a new northd, so
+never put the old image on the nodes while northd is new and the match is off.
+
+In a clustered ovn-central the schema stays converted and the old northd works
+on it. In a standalone ovn-central, restore the database backups before old
+images start: the old `ovn-ctl` replaces a converted SB database with an empty
+one.
 
 ## x86 E2E gate rollout
 
