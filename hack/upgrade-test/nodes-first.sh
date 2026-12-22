@@ -11,8 +11,8 @@ check_node_order() {
     sleep 2
     agents=$(awk '$2 == "ovs-ovn" && $4 == "ready" {t = $1} END {print t}' "$OUT/rollout.log")
     central=$(awk -v from="$(awk '$2 == "upgrade" {print $1}' "$OUT/steps.log")" \
-        '$1 > from && $2 == "ovn-central" && $4 == "deleting" {print $1; exit}' "$OUT/rollout.log")
-    echo "last ovs-ovn pod ready at $agents, first ovn-central pod deleting at $central" | tee "$OUT/order.txt"
+        '$1 > from && $2 == "ovn-central" && $4 != "ready" {print $1; exit}' "$OUT/rollout.log")
+    echo "last ovs-ovn pod ready at $agents, first ovn-central pod changed at $central" | tee "$OUT/order.txt"
     python3 -c "import sys; sys.exit(not $agents <= $central)" || fail "ovn-central changed before every ovs-ovn pod was ready"
     for pod in $(kubectl -n kube-system get pod -l app=ovs -o name); do
         state=$(kubectl -n kube-system exec "$pod" -c openvswitch -- ovs-vsctl get open . external-ids | tr -d '"')

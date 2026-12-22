@@ -47,6 +47,6 @@ for app in ovs ovs-dpdk; do
             echo "node ${node} has no running openvswitch container (pod ${pod}), repair it first" >&2
             exit 1
         fi
-        echo "node ${node} has no running openvswitch container, going on without its hold"
+        echo "node ${node} has no running openvswitch container, going on without setting its hold"
     done
 done
