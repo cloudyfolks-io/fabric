@@ -2181,7 +2181,7 @@ false
 ""
 </pre>
 </td>
-			<td>Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.</td>
+			<td>Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default. The OVN database servers use TLS 1.2 or later and do not support a maximum below TLS12.</td>
 		</tr>
 		<tr>
 			<td>networking.tlsMinVersion</td>

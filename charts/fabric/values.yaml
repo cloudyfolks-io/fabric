@@ -151,7 +151,7 @@ networking:
   # -- Minimum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.
   # @section -- Network parameters of the CNI
   tlsMinVersion: ""
-  # -- Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.
+  # -- Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default. The OVN database servers use TLS 1.2 or later and do not support a maximum below TLS12.
   # @section -- Network parameters of the CNI
   tlsMaxVersion: ""
   # -- Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.
