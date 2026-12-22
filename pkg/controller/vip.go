@@ -26,8 +26,8 @@ import (
 func (c *Controller) enqueueAddVirtualIP(obj any) {
 	vip := obj.(*fabricv1.Vip)
 	key := cache.MetaObjectToName(vip).String()
-	if isManagedProbeVIP(vip) && !vip.DeletionTimestamp.IsZero() {
-		klog.Infof("resume cleanup for probe vip %s", key)
+	if !vip.DeletionTimestamp.IsZero() {
+		klog.Infof("resume cleanup for vip %s", key)
 		c.updateVirtualIPQueue.Add(key)
 		return
 	}
