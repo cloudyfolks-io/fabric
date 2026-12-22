@@ -645,3 +645,30 @@ func TestFetchPodsOnNodeSkipsSecondaryPortsOutsideClusterRouter(t *testing.T) {
 		port("custom-primary", provider),
 	}, ports)
 }
+
+func TestFetchPodsOnNodeSkipsAPodWhoseNetworksCannotBeResolved(t *testing.T) {
+	newPod := func(name, subnet string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault, Annotations: map[string]string{
+				util.LogicalSwitchAnnotation:                                        subnet,
+				fmt.Sprintf(util.AllocatedAnnotationTemplate, util.OvnProvider):     "true",
+				fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, util.OvnProvider): subnet,
+				fmt.Sprintf(util.LogicalRouterAnnotationTemplate, util.OvnProvider): util.DefaultVpc,
+			}},
+			Spec:   corev1.PodSpec{NodeName: "node-a"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods: []*corev1.Pod{newPod("broken", "deleted-subnet"), newPod("healthy", util.DefaultSubnet)},
+		Subnets: []*fabricv1.Subnet{{
+			ObjectMeta: metav1.ObjectMeta{Name: util.DefaultSubnet},
+			Spec:       fabricv1.SubnetSpec{Provider: util.OvnProvider, Vpc: util.DefaultVpc},
+		}},
+	})
+	require.NoError(t, err)
+
+	ports, err := fc.fakeController.fetchPodsOnNode("node-a")
+	require.NoError(t, err)
+	require.Equal(t, []string{"healthy.default"}, ports)
+}

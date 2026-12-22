@@ -939,8 +939,9 @@ func (c *Controller) fetchPodsOnNode(nodeName string) ([]string, error) {
 
 		podNets, err := c.getPodFabricNets(pod)
 		if err != nil {
-			klog.Errorf("failed to get pod nets %v", err)
-			return nil, err
+			// one pod with a deleted NAD or subnet must not stop the port groups of every node
+			klog.Errorf("failed to get nets of pod %s/%s, skip it: %v", pod.Namespace, pod.Name, err)
+			continue
 		}
 
 		for _, podNet := range podNets {
