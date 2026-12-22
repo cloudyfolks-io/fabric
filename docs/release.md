@@ -24,6 +24,52 @@ run builds and pushes the new base tags before it builds the `fabric` image.
 Pull request CI builds the base image only when the base inputs change.
 Other CI runs pull the published tags with `make pull-base`.
 
+The base images build OVS branch-3.7 and OVN branch-26.03. The commits are
+`OVS_COMMIT` and `OVN_COMMIT` in the base Dockerfiles, and the patches are in
+`dist/images/patches`. The DPDK image builds with DPDK 25.11.2.
+
+## Upgrade from OVS 3.5 and OVN 25.03
+
+No upgrade or rollback between these versions is tested. This section comes
+from the sources of OVS, OVN and the chart.
+
+Back up first:
+
+- Compact both databases on each ovn-central pod:
+  `ovn-appctl -t /var/run/ovn/ovnnb_db.ctl ovsdb-server/compact`, and the same
+  with `ovnsb_db.ctl`. OVN asks for it because it removes the STT tunnel type.
+- Take an `ovsdb-client backup` of the NB and SB databases, see
+  [ovn-central-raft.md](ovn-central-raft.md#backup-and-restore). A clustered
+  database is converted without a backup. For a standalone database, `ovn-ctl`
+  leaves a `<db>.backup<version>-<checksum>` file next to it.
+
+Order: OVN upgrades ovn-controller first, then the databases and northd. The
+chart does not do that. `helm upgrade` rolls ovn-central, ovs-ovn and
+fabric-controller at the same time, and nothing holds the ovs-ovn rollout
+between nodes until the network of a node is checked. The first new
+ovn-central pod converts the database schemas. The chart does not upgrade an
+external OVN-IC server, whose schemas also change.
+
+Running workloads:
+
+- ovs-vswitchd restarts once on each node. The flows are saved and restored,
+  and new datapath flows are not set up during the restart. The restart also
+  resets BFD on the tunnels of the node, so a gateway can move.
+- Fabric sets `ovn-match-northd-version`. While the versions of ovn-controller
+  and northd differ, ovn-controller changes nothing on its node: new pods, VM
+  starts and migrations to the node wait. A controller which restarted in that
+  time also serves no DHCP, DNS or load balancer health checks and learns no
+  MAC addresses. Do not reboot a node then, it comes up without flows.
+- A new load balancer health check starts as offline, so a new backend gets
+  traffic after its first successful probe.
+- `ovs-vsctl` fails when ovs-vswitchd cannot apply a new port or bridge.
+
+Way back: in a clustered ovn-central, roll the images back and leave the
+converted schema. The old ovn-controllers wait until an old northd is active.
+`helm rollback` runs no upgrade hooks. In a standalone ovn-central, restore the
+database backups before old images start: the old `ovn-ctl` can replace a
+converted database with an empty one.
+
 ## x86 E2E gate rollout
 
 1. Drain gate and dispatcher runs from the old revision, including queued
