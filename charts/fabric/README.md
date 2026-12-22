@@ -2595,7 +2595,7 @@ false
 true
 </pre>
 </td>
-			<td>Upgrade the node agents before ovn-central and fabric-controller: pause both Deployments in an upgrade and run the pre-upgrade and post-upgrade hooks that resume them.</td>
+			<td>Upgrade the node agents before ovn-central and fabric-controller: pause both Deployments in an upgrade and run the pre-upgrade and post-upgrade hooks that resume them. Has no effect with central.hcp.enabled.</td>
 		</tr>
 		<tr>
 			<td>ovsOvn.upgrade.versionCompatibility</td>

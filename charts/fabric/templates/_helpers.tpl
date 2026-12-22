@@ -212,12 +212,22 @@ true
 {{- end -}}
 
 {{/*
+The upgrade hooks handle ovn-central as a Deployment of the release namespace,
+so a hosted control plane has none.
+*/}}
+{{- define "fabric.upgradeHooks" -}}
+{{- if and .Values.ovsOvn.upgrade.enabled (not .Values.central.hcp.enabled) (include "fabric.renderFullOnly" .) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
 An upgrade holds back ovn-central and fabric-controller until every node runs the
 new ovn-controller. The post-upgrade hook resumes them, so this follows the
 condition of the hooks.
 */}}
 {{- define "fabric.pauseForUpgrade" -}}
-{{- if and .Release.IsUpgrade .Values.ovsOvn.upgrade.enabled (include "fabric.renderFullOnly" .) -}}
+{{- if and .Release.IsUpgrade (include "fabric.upgradeHooks" .) -}}
 true
 {{- end -}}
 {{- end -}}

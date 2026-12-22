@@ -9,7 +9,6 @@ templates:
   - ic/ic-controller-deploy.yaml
   - ovs-ovn/ovs-ovn-daemonset.yaml
   - ovs-ovn/ovs-ovn-dpdk-daemonset.yaml
-  - hooks/upgrade-ovs-ovn.yaml
 tests:
   - it: renders ovn-central as a PVC-backed StatefulSet in the HCP namespace
     template: central/central-deployment.yaml
@@ -315,19 +314,3 @@ tests:
           content:
             name: OVN_SB_ADDR
             value: tcp:ovn-sb.example.com:6642
-
-  - it: points ovs upgrade hook at the HCP OVN NB address
-    template: hooks/upgrade-ovs-ovn.yaml
-    documentSelector:
-      path: kind
-      value: Job
-    set:
-      central.hcp.enabled: true
-      central.hcp.nbAddress: tcp:ovn-nb.example.com:6641
-      central.hcp.sbAddress: tcp:ovn-sb.example.com:6642
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: OVN_NB_ADDR
-            value: tcp:ovn-nb.example.com:6641

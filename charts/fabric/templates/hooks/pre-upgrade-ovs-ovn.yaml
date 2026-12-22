@@ -1,4 +1,4 @@
-{{- if and (include "fabric.renderFullOnly" .) .Values.ovsOvn.upgrade.enabled -}}
+{{- if include "fabric.upgradeHooks" . -}}
 ---
 apiVersion: v1
 kind: ServiceAccount

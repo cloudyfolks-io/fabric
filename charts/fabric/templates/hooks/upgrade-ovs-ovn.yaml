@@ -1,4 +1,4 @@
-{{- if and (include "fabric.renderFullOnly" .) .Values.ovsOvn.upgrade.enabled -}}
+{{- if include "fabric.upgradeHooks" . -}}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -158,13 +158,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
-            {{- if .Values.central.hcp.enabled }}
-            - name: OVN_NB_ADDR
-              value: "{{ include "fabric.ovnNbAddress" . }}"
-            {{- else }}
             - name: OVN_DB_IPS
               value: "{{ include "fabric.masterNodes" . | default (include "fabric.nodeIPs" .) }}"
-            {{- end }}
             - name: OVN_VERSION_COMPATIBILITY
               value: {{ .Values.ovsOvn.upgrade.versionCompatibility | quote }}
           command:
