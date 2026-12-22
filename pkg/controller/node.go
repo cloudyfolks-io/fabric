@@ -940,7 +940,8 @@ func (c *Controller) fetchPodsOnNode(nodeName string) ([]string, error) {
 		podNets, err := c.getPodFabricNets(pod)
 		if err != nil {
 			// one pod with a deleted NAD or subnet must not stop the port groups of every node
-			klog.Errorf("failed to get nets of pod %s/%s, skip it: %v", pod.Namespace, pod.Name, err)
+			klog.Errorf("failed to get nets of pod %s/%s, keep its allocated ports: %v", pod.Namespace, pod.Name, err)
+			ports = append(ports, c.allocatedClusterRouterPorts(pod)...)
 			continue
 		}
 
@@ -966,6 +967,23 @@ func (c *Controller) fetchPodsOnNode(nodeName string) ([]string, error) {
 		}
 	}
 	return ports, nil
+}
+
+// allocatedClusterRouterPorts returns the ports of a pod in the default VPC by its annotations
+// alone. A port without a router is on a VLAN.
+func (c *Controller) allocatedClusterRouterPorts(pod *v1.Pod) []string {
+	var ports []string
+	for key, value := range pod.Annotations {
+		provider, found := strings.CutSuffix(key, fmt.Sprintf(util.AllocatedAnnotationTemplate, ""))
+		if !found || value != "true" || !util.IsOvnProvider(provider) {
+			continue
+		}
+		router := pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, provider)]
+		if router == "" || router == c.config.ClusterRouter {
+			ports = append(ports, ovs.PodNameToPortName(c.getNameByPod(pod), pod.Namespace, provider))
+		}
+	}
+	return ports
 }
 
 func (c *Controller) CheckNodePortGroup() {
