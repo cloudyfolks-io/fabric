@@ -13,6 +13,7 @@ import (
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -230,10 +231,13 @@ func TestOmittedHealthCheckSettingMeansChecked(t *testing.T) {
 				service.Annotations[util.ServiceHealthCheck] = *tc.setting
 			}
 			vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "vpc1-tcp"}}
-			fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}})
+			pod := healthCheckBackendPod("tenant", "app-0", "10.0.0.2")
+			fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{service}, Vpcs: []*fabricv1.Vpc{vpc}, Pods: []*corev1.Pod{pod}, Subnets: []*fabricv1.Subnet{healthCheckBackendSubnet()}})
 			require.NoError(t, err)
 			controller := fixture.fakeController
-			useSharedParentSlices(t, controller, sharedParentSlice(service, map[string]int32{"http": 8080}, "10.0.0.2"))
+			slice := sharedParentSlice(service, map[string]int32{"http": 8080}, "10.0.0.2")
+			slice.Endpoints[0].TargetRef = &corev1.ObjectReference{Kind: util.KindPod, Namespace: "tenant", Name: "app-0"}
+			useSharedParentSlices(t, controller, slice)
 			// A probe VIP that predates managed VIPs: usable, never owned.
 			_, err = controller.config.FabricClient.FabricV1().Vips().Create(ctx, &fabricv1.Vip{
 				ObjectMeta: metav1.ObjectMeta{Name: "tenant-subnet"},
@@ -245,7 +249,8 @@ func TestOmittedHealthCheckSettingMeansChecked(t *testing.T) {
 			claim := ovs.LoadBalancerVipClaim{Owner: "tenant/slr-app", UID: "app-uid", Backends: []string{"10.0.0.2:8080"}}
 			if tc.checked {
 				claim.HealthCheck = true
-				claim.IPPortMappings = map[string]string{}
+				claim.IPPortMappings = map[string]string{"10.0.0.2": "app-0.tenant:10.0.0.10"}
+				fixture.mockOvnClient.EXPECT().GetLogicalSwitchPort("app-0.tenant", true).Return(&ovnnb.LogicalSwitchPort{Name: "app-0.tenant"}, nil)
 				claim.HealthCheckExternalIDs = map[string]string{util.SwitchLBRuleSubnet: "tenant-subnet"}
 			}
 			fixture.mockOvnClient.EXPECT().LoadBalancerClaimVip("vpc1-tcp", "192.0.2.15:80", claim).Return(nil)
