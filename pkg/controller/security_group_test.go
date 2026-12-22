@@ -7,14 +7,18 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/keymutex"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	fabricfake "github.com/cloudyfolks-io/fabric/pkg/client/clientset/versioned/fake"
+	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -104,38 +108,151 @@ func Test_getPortSg(t *testing.T) {
 	})
 }
 
-func Test_securityGroupALLNotExist(t *testing.T) {
-	t.Parallel()
+func newSecurityGroupController(t *testing.T, groups ...*fabricv1.SecurityGroup) *fakeController {
+	t.Helper()
+	fake := newFakeController(t)
+	c := fake.fakeController
+	c.sgKeyMutex = keymutex.NewHashed(0)
+	c.addOrUpdateSgQueue = newTypedRateLimitingQueue[string](t.Name()+"-groups", nil)
+	c.syncSgPortsQueue = newTypedRateLimitingQueue[string](t.Name()+"-ports", nil)
+	t.Cleanup(c.addOrUpdateSgQueue.ShutDown)
+	t.Cleanup(c.syncSgPortsQueue.ShutDown)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, group := range groups {
+		require.NoError(t, indexer.Add(group))
+	}
+	c.sgsLister = fabriclister.NewSecurityGroupLister(indexer)
+	return fake
+}
 
-	fakeController := newFakeController(t)
-	ctrl := fakeController.fakeController
-	mockOvnClient := fakeController.mockOvnClient
+func requireDenyAllQueued(t *testing.T, c *Controller) {
+	t.Helper()
+	require.Equal(t, 1, c.addOrUpdateSgQueue.Len())
+	key, _ := c.addOrUpdateSgQueue.Get()
+	defer c.addOrUpdateSgQueue.Done(key)
+	require.Equal(t, util.DenyAllSecurityGroup, key)
+}
 
-	sgName := "sg"
-	pgName := ovs.GetSgPortGroupName(sgName)
+func TestPortsOfMissingSecurityGroupsAreDenied(t *testing.T) {
+	fake := newSecurityGroupController(t)
+	fake.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{sgsKey: ""}).Return([]ovnnb.LogicalSwitchPort{
+		{Name: "missing", ExternalIDs: map[string]string{sgsKey: "typo"}},
+		{Name: "existing", ExternalIDs: map[string]string{sgsKey: "ready"}},
+	}, nil)
+	fake.mockOvnClient.EXPECT().PortGroupSetPorts(ovs.GetSgPortGroupName(util.DenyAllSecurityGroup), []string{"missing", "existing"}).Return(nil)
 
-	t.Run("should return false when some port group exists", func(t *testing.T) {
-		mockOvnClient.EXPECT().PortGroupExists(gomock.Eq(pgName)).Return(true, nil)
-		mockOvnClient.EXPECT().PortGroupExists(gomock.Not(pgName)).Return(false, nil).Times(3)
+	require.NoError(t, fake.fakeController.updateDenyAllSgPorts())
+}
 
-		exist, err := ctrl.securityGroupAllNotExist([]string{sgName, "sg1", "sg2", "sg3"})
-		require.NoError(t, err)
-		require.False(t, exist)
-	})
+func TestDenyAllIsRefreshedWhenTheGroupIsNotReady(t *testing.T) {
+	fake := newSecurityGroupController(t, &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: "later"}})
+	notReady := errors.New("port group is not ready")
+	fake.mockOvnClient.EXPECT().ListLogicalSwitchPorts(false, map[string]string{"associated_sg_later": "true"}, nil).Return([]ovnnb.LogicalSwitchPort{{Name: "early"}}, nil)
+	fake.mockOvnClient.EXPECT().PortGroupSetPorts("", []string{"early"}).Return(notReady)
 
-	t.Run("should return true when all port group don't exist", func(t *testing.T) {
-		mockOvnClient.EXPECT().PortGroupExists(gomock.Any()).Return(false, nil).Times(3)
+	require.ErrorIs(t, fake.fakeController.syncSgLogicalPort("later"), notReady)
+	requireDenyAllQueued(t, fake.fakeController)
+}
 
-		exist, err := ctrl.securityGroupAllNotExist([]string{"sg1", "sg2", "sg3"})
-		require.NoError(t, err)
-		require.True(t, exist)
-	})
+func TestDenyAllIsRefreshedAfterThePortNamesItsGroups(t *testing.T) {
+	fake := newSecurityGroupController(t)
+	c := fake.fakeController
+	gomock.InOrder(
+		fake.mockOvnClient.EXPECT().GetLogicalSwitchPort("port", false).Return(&ovnnb.LogicalSwitchPort{Name: "port"}, nil),
+		fake.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("port", map[string]string{"associated_sg_later": "true"}).Return(nil),
+		fake.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("port", map[string]string{sgsKey: "later"}).DoAndReturn(func(string, map[string]string) error {
+			require.Zero(t, c.addOrUpdateSgQueue.Len())
+			return nil
+		}),
+	)
 
-	t.Run("should return true when sgs is empty", func(t *testing.T) {
-		exist, err := ctrl.securityGroupAllNotExist([]string{})
-		require.NoError(t, err)
-		require.True(t, exist)
-	})
+	require.NoError(t, c.reconcilePortSg("port", "later"))
+	requireDenyAllQueued(t, c)
+}
+
+func TestSecurityGroupIsRetriedWhenItsRemoteGroupAppears(t *testing.T) {
+	refers := func(name, remote string, observed int64) *fabricv1.SecurityGroup {
+		sg := &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 1}}
+		sg.Spec.IngressRules = []fabricv1.SecurityGroupRule{{RemoteType: fabricv1.SgRemoteTypeSg, RemoteSecurityGroup: remote}}
+		if observed != 0 {
+			sg.Status = fabricv1.SecurityGroupStatus{ObservedGeneration: observed, PortGroup: name}
+		}
+		return sg
+	}
+	remote := &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: "remote", Generation: 1}}
+	c := newSecurityGroupController(t, remote, refers("waiting", "remote", 0), refers("applied", "remote", 1), refers("unrelated", "other", 0)).fakeController
+
+	c.enqueueAddSg(remote)
+
+	var queued []string
+	for c.addOrUpdateSgQueue.Len() != 0 {
+		key, _ := c.addOrUpdateSgQueue.Get()
+		c.addOrUpdateSgQueue.Done(key)
+		queued = append(queued, key)
+	}
+	require.ElementsMatch(t, []string{"remote", "waiting"}, queued)
+}
+
+func TestPodSecurityGroupsIgnoresWhiteSpace(t *testing.T) {
+	for annotation, want := range map[string]string{
+		"": "", "sg-a": "sg-a", " sg-a ": "sg-a", "sg-a\n": "sg-a", "sg-a, sg-b": "sg-a,sg-b", "sg-a,,\tsg-b,": "sg-a,sg-b",
+	} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"net1.cloudyfolks.io/security_groups": annotation}}}
+		require.Equal(t, want, podSecurityGroups(pod, "net1"), "%q", annotation)
+	}
+}
+
+func TestInvalidStoredSecurityGroupDoesNotStopTheStartupSync(t *testing.T) {
+	invalid := &fabricv1.SecurityGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid"},
+		Spec: fabricv1.SecurityGroupSpec{IngressRules: []fabricv1.SecurityGroupRule{{
+			IPVersion: "ipv4", Priority: 1, RemoteType: fabricv1.SgRemoteTypeAddress, RemoteAddress: "0.0.0.0/0",
+			Protocol: "sctp", Policy: fabricv1.SgPolicyAllow,
+		}}},
+	}
+	valid := &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: "valid"}}
+	fake := newSecurityGroupController(t, invalid, valid)
+	fake.mockOvnClient.EXPECT().SGLostACL(valid).Return(false, nil)
+
+	require.NoError(t, fake.fakeController.syncSecurityGroup())
+}
+
+func TestSecurityGroupRulesThatOVNWouldMisreadAreRejected(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*fabricv1.SecurityGroupRule)
+		want   string
+	}{
+		"valid":                   {change: func(*fabricv1.SecurityGroupRule) {}},
+		"empty protocol":          {change: func(r *fabricv1.SecurityGroupRule) { r.Protocol = "" }},
+		"one address":             {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "10.0.0.1" }},
+		"IPv6":                    {change: func(r *fabricv1.SecurityGroupRule) { r.IPVersion, r.RemoteAddress = "ipv6", "fd00::/64" }},
+		"uppercase protocol":      {change: func(r *fabricv1.SecurityGroupRule) { r.Protocol = "TCP" }, want: "invalid security group protocol"},
+		"unsupported protocol":    {change: func(r *fabricv1.SecurityGroupRule) { r.Protocol = "sctp" }, want: "invalid security group protocol"},
+		"remote address list":     {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "10.0.0.1/32,10.0.0.2/32" }, want: "remote address: invalid IP or CIDR"},
+		"local address list":      {change: func(r *fabricv1.SecurityGroupRule) { r.LocalAddress = "10.0.0.1/32,10.0.0.2/32" }, want: "local address: invalid IP or CIDR"},
+		"IPv6 address, IPv4 rule": {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "fd00::1" }, want: "is not an ipv4 address"},
+		"IPv4-mapped, IPv4 rule":  {change: func(r *fabricv1.SecurityGroupRule) { r.RemoteAddress = "::ffff:10.0.0.1" }, want: "is not an ipv4 address"},
+		"IPv4 address, IPv6 rule": {change: func(r *fabricv1.SecurityGroupRule) { r.IPVersion = "ipv6" }, want: "is not an ipv6 address"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rule := fabricv1.SecurityGroupRule{
+				IPVersion: "ipv4", Priority: 1, RemoteType: fabricv1.SgRemoteTypeAddress, RemoteAddress: "10.0.0.0/8",
+				Protocol: fabricv1.SgProtocolICMP, Policy: fabricv1.SgPolicyDrop,
+			}
+			tc.change(&rule)
+			for _, spec := range []fabricv1.SecurityGroupSpec{
+				{IngressRules: []fabricv1.SecurityGroupRule{rule}},
+				{EgressRules: []fabricv1.SecurityGroupRule{rule}},
+			} {
+				err := (&Controller{}).validateSgRule(&fabricv1.SecurityGroup{Spec: spec})
+				if tc.want == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.want)
+				}
+			}
+		})
+	}
 }
 
 func Test_validateSgRule(t *testing.T) {
@@ -197,7 +314,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        fabricv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "invalid CIDR")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("invalid local address IP", func(t *testing.T) {
@@ -213,7 +330,7 @@ func Test_validateSgRule(t *testing.T) {
 			Policy:        fabricv1.SgPolicy(ovnnb.ACLActionAllow),
 		})
 		err := ctrl.validateSgRule(sg)
-		require.ErrorContains(t, err, "invalid ip address")
+		require.ErrorContains(t, err, "invalid IP or CIDR")
 	})
 
 	t.Run("valid local port range with TCP and local address", func(t *testing.T) {

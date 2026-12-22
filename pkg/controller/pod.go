@@ -752,9 +752,9 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				}
 			}
 
-			securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
+			securityGroups := podSecurityGroups(pod, podNet.ProviderName)
 			if err := c.OVNNbClient.CreateLogicalSwitchPort(subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
-				portSecurity, securityGroupAnnotation, vips, enableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
+				portSecurity, securityGroups, vips, enableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", "stage=createLogicalSwitchPort error=%v", err)
 				klog.Errorf("%v", err)
 				return nil, err
@@ -768,8 +768,7 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				}
 			}
 
-			if securityGroupAnnotation != "" || oldSgList != nil {
-				securityGroups := strings.ReplaceAll(securityGroupAnnotation, " ", "")
+			if securityGroups != "" || oldSgList != nil {
 				newSgList := strings.Split(securityGroups, ",")
 				sgNames := util.UnionStringSlice(oldSgList, newSgList)
 				for _, sgName := range sgNames {
@@ -1330,13 +1329,9 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 
 		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-		securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
-		if securityGroupAnnotation != "" {
-			securityGroups := strings.ReplaceAll(securityGroupAnnotation, " ", "")
-			for sgName := range strings.SplitSeq(securityGroups, ",") {
-				if sgName != "" {
-					c.syncSgPortsQueue.Add(sgName)
-				}
+		for sgName := range strings.SplitSeq(podSecurityGroups(pod, podNet.ProviderName), ",") {
+			if sgName != "" {
+				c.syncSgPortsQueue.Add(sgName)
 			}
 		}
 	}
@@ -1401,14 +1396,10 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		}
 
 		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-		securityGroupAnnotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
-		var securityGroups string
-		if securityGroupAnnotation != "" {
-			securityGroups = strings.ReplaceAll(securityGroupAnnotation, " ", "")
-			for sgName := range strings.SplitSeq(securityGroups, ",") {
-				if sgName != "" {
-					c.syncSgPortsQueue.Add(sgName)
-				}
+		securityGroups := podSecurityGroups(pod, podNet.ProviderName)
+		for sgName := range strings.SplitSeq(securityGroups, ",") {
+			if sgName != "" {
+				c.syncSgPortsQueue.Add(sgName)
 			}
 		}
 		if err = c.reconcilePortSg(portName, securityGroups); err != nil {
