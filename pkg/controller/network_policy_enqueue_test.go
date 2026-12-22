@@ -177,4 +177,20 @@ func TestNamedPortPodRefreshesPoliciesThatNameAPort(t *testing.T) {
 	c.enqueueDeletePod(namedPortPod("server", "server", 80))
 
 	require.Equal(t, 1, c.updateNpQueue.Len())
+	key, _ := c.updateNpQueue.Get()
+	c.updateNpQueue.Done(key)
+
+	running := namedPortPod("server", "server", 80)
+	running.ResourceVersion = "1"
+	ready := running.DeepCopy()
+	ready.ResourceVersion = "2"
+	c.enqueueUpdatePod(running, ready)
+	require.Equal(t, 0, c.updateNpQueue.Len(), "a pod whose ports still count changes nothing")
+
+	finished := ready.DeepCopy()
+	finished.ResourceVersion = "3"
+	finished.Spec.RestartPolicy = corev1.RestartPolicyNever
+	finished.Status.Phase = corev1.PodSucceeded
+	c.enqueueUpdatePod(ready, finished)
+	require.Equal(t, 1, c.updateNpQueue.Len(), "a pod that finished gives up its ports")
 }

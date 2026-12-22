@@ -949,6 +949,32 @@ func TestGetNamedPortByNsReturnsCopy(t *testing.T) {
 	assert.Contains(t, result2, "http", "internal map should not be affected by mutation of returned copy")
 }
 
+func TestNamedPortFollowsTheLivePods(t *testing.T) {
+	finished := namedPortPod("old", "web", 80)
+	finished.Status.Phase = corev1.PodSucceeded
+	finished.Spec.RestartPolicy = corev1.RestartPolicyNever
+	evicted := namedPortPod("old", "web", 80)
+	evicted.Status = corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}
+	for name, last := range map[string]*corev1.Pod{
+		"finished":                    finished,
+		"evicted":                     evicted,
+		"recreated with another port": namedPortPod("old", "web", 8080),
+	} {
+		t.Run(name, func(t *testing.T) {
+			np := NewNamedPort()
+			np.AddNamedPortByPod(namedPortPod("old", "web", 80))
+			np.AddNamedPortByPod(namedPortPod("new", "web", 8080))
+			require.NotContains(t, np.GetNamedPortByNs("default", nil), "http")
+
+			np.AddNamedPortByPod(last)
+
+			ports := np.GetNamedPortByNs("default", nil)
+			require.Contains(t, ports, "http")
+			require.Equal(t, int32(8080), ports["http"].PortID)
+		})
+	}
+}
+
 func TestDeleteNamedPortByPodWithRestartableInitContainers(t *testing.T) {
 	restartAlways := corev1.ContainerRestartPolicyAlways
 	np := NewNamedPort()

@@ -73,9 +73,16 @@ func namedContainerPorts(pod *v1.Pod) []v1.ContainerPort {
 	return ports
 }
 
+// AddNamedPortByPod records the named ports of a pod in place of what was known
+// of it. A finished pod has none: it must not make the name of a running pod
+// ambiguous.
 func (n *NamedPort) AddNamedPortByPod(pod *v1.Pod) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
+	n.deleteNamedPortByPodLocked(pod)
+	if !isPodStatusPhaseAlive(pod) {
+		return
+	}
 	ns := pod.Namespace
 
 	for _, port := range namedContainerPorts(pod) {
@@ -99,8 +106,11 @@ func (n *NamedPort) AddNamedPortByPod(pod *v1.Pod) {
 func (n *NamedPort) DeleteNamedPortByPod(pod *v1.Pod) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
-	ns := pod.Namespace
+	n.deleteNamedPortByPodLocked(pod)
+}
 
+func (n *NamedPort) deleteNamedPortByPodLocked(pod *v1.Pod) {
+	ns := pod.Namespace
 	for name, variants := range n.namedPortMap[ns] {
 		for key, pods := range variants {
 			pods.Remove(pod.Name)
@@ -331,6 +341,10 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 	key := cache.MetaObjectToName(newPod).String()
 	if c.config.EnableNP {
 		c.namedPort.AddNamedPortByPod(newPod)
+		if oldPod.UID != newPod.UID || isPodStatusPhaseAlive(oldPod) != isPodStatusPhaseAlive(newPod) {
+			c.enqueueNamedPortNetworkPolicies(oldPod)
+			c.enqueueNamedPortNetworkPolicies(newPod)
+		}
 		newNp := c.podMatchNetworkPolicies(newPod)
 		if !maps.Equal(oldPod.Labels, newPod.Labels) {
 			oldNp := c.podMatchNetworkPolicies(oldPod)
