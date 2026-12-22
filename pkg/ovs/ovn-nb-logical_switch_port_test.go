@@ -275,6 +275,22 @@ func (suite *OvnClientTestSuite) testCreateLocalnetLogicalSwitchPort() {
 		require.Equal(t, 200, *lsp.Tag)
 	})
 
+	t.Run("a changed vlan id replaces the tag of the port", func(t *testing.T) {
+		for _, vlanID := range []int{300, 0} {
+			require.NoError(t, nbClient.CreateLocalnetLogicalSwitchPort(lsName, lspName, provider, "192.168.0.0/24,fd00::/120", vlanID))
+
+			lsp, err := nbClient.GetLogicalSwitchPort(lspName, false)
+			require.NoError(t, err)
+			if vlanID == 0 {
+				require.Nil(t, lsp.Tag)
+				require.Nil(t, lsp.TagRequest)
+				continue
+			}
+			require.Equal(t, &vlanID, lsp.Tag)
+			require.Equal(t, &vlanID, lsp.TagRequest)
+		}
+	})
+
 	t.Run("create localnet logical switch port without vlan id", func(t *testing.T) {
 		lspName := "test-create-localnet-port-lsp-no-vlan-id"
 		err = nbClient.CreateLocalnetLogicalSwitchPort(lsName, lspName, provider, "192.168.1.0/24,fd01::/120", 0)
@@ -391,6 +407,18 @@ func (suite *OvnClientTestSuite) testCreateVirtualLogicalSwitchPort() {
 		require.NoError(t, err)
 		err = nbClient.CreateVirtualLogicalSwitchPort(lspName, "test-create-virtual-port-ls2", vip)
 		require.NoError(t, err)
+	})
+
+	t.Run("replace the virtual ip of a port and set its addresses", func(t *testing.T) {
+		name := "test-update-one-virtual-port-lsp"
+		require.NoError(t, nbClient.CreateVirtualLogicalSwitchPort(name, lsName, vip+",fd00::10"))
+		require.NoError(t, nbClient.CreateVirtualLogicalSwitchPort(name, lsName, vip))
+		require.NoError(t, nbClient.SetVirtualLogicalSwitchPortAddresses(name, "02:00:00:00:00:10 "+vip))
+
+		lsp, err := nbClient.GetLogicalSwitchPort(name, false)
+		require.NoError(t, err)
+		require.Equal(t, vip, lsp.Options["virtual-ip"])
+		require.Equal(t, []string{"02:00:00:00:00:10 " + vip}, lsp.Addresses)
 	})
 
 	t.Run("should print err log when logical switch port does not exist", func(t *testing.T) {
@@ -2526,6 +2554,30 @@ func (suite *OvnClientTestSuite) testResetLogicalSwitchPortMigrateOptions() {
 			"requested-chassis": srcNodeName,
 		}
 		require.Equal(t, expectedOptions, updatedLsp.Options)
+	})
+
+	t.Run("a failed migration resets the options left by an earlier one", func(t *testing.T) {
+		lsp.Options = map[string]string{"requested-chassis": "first-node," + srcNodeName, "activation-strategy": "rarp"}
+		require.NoError(t, nbClient.UpdateLogicalSwitchPort(lsp, &lsp.Options))
+
+		require.NoError(t, nbClient.ResetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, targetNodeName, true))
+
+		updatedLsp, err := nbClient.GetLogicalSwitchPort(lspName, false)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"requested-chassis": srcNodeName}, updatedLsp.Options)
+	})
+
+	t.Run("keep the options of another migration", func(t *testing.T) {
+		lsp.Options = map[string]string{"requested-chassis": "src-node,other-node", "activation-strategy": "rarp"}
+		require.NoError(t, nbClient.UpdateLogicalSwitchPort(lsp, &lsp.Options))
+
+		for _, failed := range []bool{false, true} {
+			require.NoError(t, nbClient.ResetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, targetNodeName, failed))
+
+			updatedLsp, err := nbClient.GetLogicalSwitchPort(lspName, false)
+			require.NoError(t, err)
+			require.Equal(t, lsp.Options, updatedLsp.Options)
+		}
 	})
 
 	t.Run("should print err log when logical switch port does not exist", func(t *testing.T) {

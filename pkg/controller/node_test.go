@@ -596,12 +596,19 @@ func TestFetchPodsOnNodeSkipsSecondaryPortsOutsideClusterRouter(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 
+	// The primary NIC is in a custom VPC, the secondary one in the default VPC.
+	customPrimary := newPod("custom-primary", util.DefaultVpc)
+	customPrimary.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, util.OvnProvider)] = "customer"
+	customPrimary.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, util.OvnProvider)] = "tenant-vpc"
+	customPrimary.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] = util.DefaultSubnet
+
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Pods: []*corev1.Pod{
 			plainPod,
 			newPod("tenant", "tenant-vpc"),
 			newPod("same-router", util.DefaultVpc),
 			newPod("no-router", ""),
+			customPrimary,
 		},
 		NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{{
 			ObjectMeta: metav1.ObjectMeta{Name: "vpc", Namespace: "kube-system"},
@@ -635,5 +642,44 @@ func TestFetchPodsOnNodeSkipsSecondaryPortsOutsideClusterRouter(t *testing.T) {
 		port("same-router", provider),
 		port("no-router", util.OvnProvider),
 		port("no-router", provider),
+		port("custom-primary", provider),
+	}, ports)
+}
+
+func TestFetchPodsOnNodeKeepsThePortsOfAPodWhoseNetworksCannotBeResolved(t *testing.T) {
+	const provider = "gone.default." + util.OvnProvider
+	const custom = "custom.default." + util.OvnProvider
+	newPod := func(name string, routers map[string]string) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault, Annotations: map[string]string{
+				util.LogicalSwitchAnnotation: util.DefaultSubnet,
+			}},
+			Spec:   corev1.PodSpec{NodeName: "node-a"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		for provider, router := range routers {
+			pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] = "true"
+			pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, provider)] = router
+		}
+		return pod
+	}
+	broken := newPod("broken", map[string]string{util.OvnProvider: util.DefaultVpc, provider: util.DefaultVpc, custom: "tenant", "macvlan.default": ""})
+	// this attachment no longer exists
+	broken.Annotations[nadv1.NetworkAttachmentAnnot] = "default/gone"
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods: []*corev1.Pod{broken, newPod("healthy", map[string]string{util.OvnProvider: util.DefaultVpc})},
+		Subnets: []*fabricv1.Subnet{{
+			ObjectMeta: metav1.ObjectMeta{Name: util.DefaultSubnet},
+			Spec:       fabricv1.SubnetSpec{Provider: util.OvnProvider, Vpc: util.DefaultVpc},
+		}},
+	})
+	require.NoError(t, err)
+
+	ports, err := fc.fakeController.fetchPodsOnNode("node-a")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{
+		"healthy.default",
+		"broken.default",
+		ovs.PodNameToPortName("broken", metav1.NamespaceDefault, provider),
 	}, ports)
 }

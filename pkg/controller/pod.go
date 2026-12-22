@@ -37,129 +37,128 @@ import (
 
 type NamedPort struct {
 	mutex sync.RWMutex
+	// namespace -> port name -> protocol and number -> names of the pods
+	namedPortMap map[string]map[string]map[namedPortKey]*strset.Set
+}
 
-	namedPortMap map[string]map[string]*util.NamedPortInfo
+type namedPortKey struct {
+	protocol v1.Protocol
+	port     int32
 }
 
 func NewNamedPort() *NamedPort {
 	return &NamedPort{
 		mutex:        sync.RWMutex{},
-		namedPortMap: map[string]map[string]*util.NamedPortInfo{},
+		namedPortMap: map[string]map[string]map[namedPortKey]*strset.Set{},
 	}
 }
 
+func namedContainerPorts(pod *v1.Pod) []v1.ContainerPort {
+	containers := make([]v1.Container, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
+	for _, container := range pod.Spec.InitContainers {
+		if container.RestartPolicy != nil && *container.RestartPolicy == v1.ContainerRestartPolicyAlways {
+			containers = append(containers, container)
+		}
+	}
+	containers = append(containers, pod.Spec.Containers...)
+
+	var ports []v1.ContainerPort
+	for _, container := range containers {
+		for _, port := range container.Ports {
+			if port.Name != "" && port.ContainerPort != 0 {
+				ports = append(ports, port)
+			}
+		}
+	}
+	return ports
+}
+
+// AddNamedPortByPod records the named ports of a pod in place of what was known
+// of it. A finished pod has none: it must not make the name of a running pod
+// ambiguous.
 func (n *NamedPort) AddNamedPortByPod(pod *v1.Pod) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
-	ns := pod.Namespace
-	podName := pod.Name
-
-	restartableInitContainers := make([]v1.Container, 0, len(pod.Spec.InitContainers))
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].RestartPolicy != nil &&
-			*pod.Spec.InitContainers[i].RestartPolicy == v1.ContainerRestartPolicyAlways {
-			restartableInitContainers = append(restartableInitContainers, pod.Spec.InitContainers[i])
-		}
-	}
-
-	containers := slices.Concat(restartableInitContainers, pod.Spec.Containers)
-	if len(containers) == 0 {
+	n.deleteNamedPortByPodLocked(pod)
+	if !isPodStatusPhaseAlive(pod) {
 		return
 	}
+	ns := pod.Namespace
 
-	for _, container := range containers {
-		if len(container.Ports) == 0 {
-			continue
+	for _, port := range namedContainerPorts(pod) {
+		key := namedPortKey{protocol: port.Protocol, port: port.ContainerPort}
+		if key.protocol == "" {
+			key.protocol = v1.ProtocolTCP
 		}
-
-		for _, port := range container.Ports {
-			if port.Name == "" || port.ContainerPort == 0 {
-				continue
-			}
-
-			if _, ok := n.namedPortMap[ns]; ok {
-				if _, ok := n.namedPortMap[ns][port.Name]; ok {
-					if n.namedPortMap[ns][port.Name].PortID == port.ContainerPort {
-						n.namedPortMap[ns][port.Name].Pods.Add(podName)
-					} else {
-						klog.Warningf("named port %s has already been defined with portID %d",
-							port.Name, n.namedPortMap[ns][port.Name].PortID)
-					}
-					continue
-				}
-			} else {
-				n.namedPortMap[ns] = make(map[string]*util.NamedPortInfo)
-			}
-			n.namedPortMap[ns][port.Name] = &util.NamedPortInfo{
-				PortID: port.ContainerPort,
-				Pods:   strset.New(podName),
-			}
+		if n.namedPortMap[ns] == nil {
+			n.namedPortMap[ns] = make(map[string]map[namedPortKey]*strset.Set)
 		}
+		if n.namedPortMap[ns][port.Name] == nil {
+			n.namedPortMap[ns][port.Name] = make(map[namedPortKey]*strset.Set)
+		}
+		if n.namedPortMap[ns][port.Name][key] == nil {
+			n.namedPortMap[ns][port.Name][key] = strset.New()
+		}
+		n.namedPortMap[ns][port.Name][key].Add(pod.Name)
 	}
 }
 
 func (n *NamedPort) DeleteNamedPortByPod(pod *v1.Pod) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
+	n.deleteNamedPortByPodLocked(pod)
+}
 
+func (n *NamedPort) deleteNamedPortByPodLocked(pod *v1.Pod) {
 	ns := pod.Namespace
-	podName := pod.Name
-
-	restartableInitContainers := make([]v1.Container, 0, len(pod.Spec.InitContainers))
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].RestartPolicy != nil &&
-			*pod.Spec.InitContainers[i].RestartPolicy == v1.ContainerRestartPolicyAlways {
-			restartableInitContainers = append(restartableInitContainers, pod.Spec.InitContainers[i])
+	for name, variants := range n.namedPortMap[ns] {
+		for key, pods := range variants {
+			pods.Remove(pod.Name)
+			if pods.Size() == 0 {
+				delete(variants, key)
+			}
+		}
+		if len(variants) == 0 {
+			delete(n.namedPortMap[ns], name)
 		}
 	}
-
-	containers := slices.Concat(restartableInitContainers, pod.Spec.Containers)
-	if len(containers) == 0 {
-		return
-	}
-
-	for _, container := range containers {
-		if len(container.Ports) == 0 {
-			continue
-		}
-
-		for _, port := range container.Ports {
-			if port.Name == "" {
-				continue
-			}
-
-			if _, ok := n.namedPortMap[ns]; !ok {
-				continue
-			}
-
-			if _, ok := n.namedPortMap[ns][port.Name]; !ok {
-				continue
-			}
-
-			if !n.namedPortMap[ns][port.Name].Pods.Has(podName) {
-				continue
-			}
-
-			n.namedPortMap[ns][port.Name].Pods.Remove(podName)
-			if n.namedPortMap[ns][port.Name].Pods.Size() == 0 {
-				delete(n.namedPortMap[ns], port.Name)
-				if len(n.namedPortMap[ns]) == 0 {
-					delete(n.namedPortMap, ns)
-				}
-			}
-		}
+	if len(n.namedPortMap[ns]) == 0 {
+		delete(n.namedPortMap, ns)
 	}
 }
 
-func (n *NamedPort) GetNamedPortByNs(namespace string) map[string]*util.NamedPortInfo {
+// GetNamedPortByNs resolves the port names of a namespace, as declared by the
+// given pods, or by all its pods if the set is nil. A name with more than one
+// protocol or number is left out, so that a rule naming it opens nothing.
+func (n *NamedPort) GetNamedPortByNs(namespace string, selected *strset.Set) map[string]*util.NamedPortInfo {
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
 
-	if result, ok := n.namedPortMap[namespace]; ok {
-		klog.V(3).Infof("namespace %s has %d named ports", namespace, len(result))
-		return maps.Clone(result)
+	nsPorts, ok := n.namedPortMap[namespace]
+	if !ok {
+		return nil
 	}
-	return nil
+
+	result := make(map[string]*util.NamedPortInfo, len(nsPorts))
+	for name, variants := range nsPorts {
+		var found []*util.NamedPortInfo
+		for key, pods := range variants {
+			users := pods.Copy()
+			if selected != nil {
+				users = strset.Intersection(pods, selected)
+			}
+			if users.Size() != 0 {
+				found = append(found, &util.NamedPortInfo{PortID: key.port, Protocol: string(key.protocol), Pods: users})
+			}
+		}
+		switch {
+		case len(found) == 1:
+			result[name] = found[0]
+		case len(found) > 1:
+			klog.Warningf("named port %s in namespace %s has more than one protocol or number, policy rules naming it open nothing", name, namespace)
+		}
+	}
+	return result
 }
 
 func isPodAlive(p *v1.Pod) bool {
@@ -199,6 +198,7 @@ func (c *Controller) enqueueAddPod(obj any) {
 
 	if c.config.EnableNP {
 		c.namedPort.AddNamedPortByPod(p)
+		c.enqueueNamedPortNetworkPolicies(p)
 		if p.Status.PodIP != "" {
 			for _, np := range c.podMatchNetworkPolicies(p) {
 				klog.V(3).Infof("enqueue update network policy %s", np)
@@ -279,6 +279,7 @@ func (c *Controller) enqueueDeletePod(obj any) {
 
 	if c.config.EnableNP {
 		c.namedPort.DeleteNamedPortByPod(p)
+		c.enqueueNamedPortNetworkPolicies(p)
 		for _, np := range c.podMatchNetworkPolicies(p) {
 			c.updateNpQueue.Add(np)
 		}
@@ -340,10 +341,14 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 	key := cache.MetaObjectToName(newPod).String()
 	if c.config.EnableNP {
 		c.namedPort.AddNamedPortByPod(newPod)
+		if oldPod.UID != newPod.UID || isPodStatusPhaseAlive(oldPod) != isPodStatusPhaseAlive(newPod) {
+			c.enqueueNamedPortNetworkPolicies(oldPod)
+			c.enqueueNamedPortNetworkPolicies(newPod)
+		}
 		newNp := c.podMatchNetworkPolicies(newPod)
 		if !maps.Equal(oldPod.Labels, newPod.Labels) {
 			oldNp := c.podMatchNetworkPolicies(oldPod)
-			for _, np := range util.DiffStringSlice(oldNp, newNp) {
+			for _, np := range util.UnionStringSlice(oldNp, newNp) {
 				c.updateNpQueue.Add(np)
 			}
 		}
@@ -520,6 +525,11 @@ func (c *Controller) handleAddOrUpdatePod(key string) (err error) {
 		return nil
 	}
 	needAllocatePodNets := needAllocateSubnets(pod, podNets)
+	if len(needAllocatePodNets) != 0 && c.isSettledMigrationPod(pod) {
+		needAllocatePodNets = slices.DeleteFunc(needAllocatePodNets, func(n *fabricNet) bool {
+			return pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, n.ProviderName)] == "true"
+		})
+	}
 	if len(needAllocatePodNets) != 0 {
 		if pod, err = c.reconcileAllocateSubnets(pod, needAllocatePodNets); err != nil {
 			klog.Error(err)
@@ -739,17 +749,17 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 
 			enableDHCP := podNet.Subnet.Spec.EnableDHCP || hasPerPortDHCP
 
+			// StatefulSet and VM pods reuse their port: read its groups before the
+			// update replaces them, so that the groups it leaves are synced.
 			var oldSgList []string
-			if vmKey != "" {
-				existingLsp, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
-				if err != nil {
-					klog.Errorf("failed to get logical switch port %s: %v", portName, err)
-					recordFailure("getLogicalSwitchPort", err)
-					return nil, err
-				}
-				if existingLsp != nil {
-					oldSgList, _ = c.getPortSg(existingLsp)
-				}
+			existingLsp, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
+			if err != nil {
+				klog.Errorf("failed to get logical switch port %s: %v", portName, err)
+				recordFailure("getLogicalSwitchPort", err)
+				return nil, err
+			}
+			if existingLsp != nil {
+				oldSgList, _ = c.getPortSg(existingLsp)
 			}
 
 			securityGroups := podSecurityGroups(pod, podNet.ProviderName)
@@ -760,14 +770,6 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				return nil, err
 			}
 
-			if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
-				if err := c.OVNNbClient.EnablePortLayer2forward(portName); err != nil {
-					c.recorder.Eventf(pod, v1.EventTypeWarning, "SetOVNPortL2ForwardFailed", "stage=setLogicalSwitchPortLayer2Forward error=%v", err)
-					klog.Errorf("%v", err)
-					return nil, err
-				}
-			}
-
 			if securityGroups != "" || oldSgList != nil {
 				newSgList := strings.Split(securityGroups, ",")
 				sgNames := util.UnionStringSlice(oldSgList, newSgList)
@@ -775,6 +777,14 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 					if sgName != "" {
 						c.syncSgPortsQueue.Add(sgName)
 					}
+				}
+			}
+
+			if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
+				if err := c.OVNNbClient.EnablePortLayer2forward(portName); err != nil {
+					c.recorder.Eventf(pod, v1.EventTypeWarning, "SetOVNPortL2ForwardFailed", "stage=setLogicalSwitchPortLayer2Forward error=%v", err)
+					klog.Errorf("%v", err)
+					return nil, err
 				}
 			}
 
@@ -1279,10 +1289,19 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				continue
 			}
 			ipCR, err := c.ipsLister.Get(portName)
-			if err != nil {
+			if k8serrors.IsNotFound(err) {
+				// the cache may lag behind: release the allocation only once the IP CR is known to be gone
+				ipCR, err = c.config.FabricClient.FabricV1().IPs().Get(context.Background(), portName, metav1.GetOptions{})
 				if k8serrors.IsNotFound(err) {
+					for _, name := range c.releaseNicAddresses(podKey, portName) {
+						changed = true
+						released = append(released, fmt.Sprintf("ipam=%s subnet=%s", portName, name))
+						c.updateSubnetStatusQueue.Add(name)
+					}
 					continue
 				}
+			}
+			if err != nil {
 				klog.Errorf("failed to get ip %s, %v", portName, err)
 				return err
 			}
@@ -1336,6 +1355,23 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 	}
 	return nil
+}
+
+// releaseNicAddresses releases what the pod key holds for one NIC, in whichever subnet it was
+// allocated from, and returns those subnets.
+func (c *Controller) releaseNicAddresses(podKey, nicName string) []string {
+	var subnets []string
+	for _, address := range c.ipam.GetPodAddress(podKey) {
+		name := address.Subnet.Name
+		c.ipam.ReleaseMatchingPodAddresses(podKey, name, func(nic string) bool {
+			if nic != nicName {
+				return false
+			}
+			subnets = append(subnets, name)
+			return true
+		})
+	}
+	return subnets
 }
 
 func (c *Controller) handleUpdatePodSecurity(key string) error {
@@ -1682,6 +1718,26 @@ func getNextHopByTunnelIP(gw []net.IP) string {
 	return nextHop
 }
 
+// isSettledMigrationPod reports whether a pod that was the target of a migration is no longer one:
+// the VMI runs on its node, or it is the source of the migration the VMI records. It keeps the
+// migration annotation for life, and allocating it again would rewrite its ports.
+func (c *Controller) isSettledMigrationPod(pod *v1.Pod) bool {
+	isVM, vmName := isVMPod(pod)
+	if !isVM || pod.Annotations[kubevirtv1.MigrationJobNameAnnotation] == "" || c.config.KubevirtClient == nil {
+		return false
+	}
+	vmi, err := c.config.KubevirtClient.VirtualMachineInstance(pod.Namespace).Get(context.Background(), vmName, metav1.GetOptions{})
+	if err != nil {
+		klog.V(3).Infof("failed to get VMI %s/%s of migration pod %s: %v", pod.Namespace, vmName, pod.Name, err)
+		return false
+	}
+	if pod.Spec.NodeName != "" && vmi.Status.NodeName == pod.Spec.NodeName {
+		return true
+	}
+	state := vmi.Status.MigrationState
+	return state != nil && state.SourcePod == pod.Name && state.TargetPod != pod.Name
+}
+
 func needAllocateSubnets(pod *v1.Pod, nets []*fabricNet) []*fabricNet {
 	if !isPodAlive(pod) {
 		return nil
@@ -1807,6 +1863,10 @@ func (c *Controller) getPodDefaultSubnet(pod *v1.Pod) (*fabricv1.Subnet, error) 
 	}
 
 	subnetNames := ns.Annotations[util.LogicalSwitchAnnotation]
+	retained, err := c.retainedPodSubnet(pod, subnetNames)
+	if err != nil || retained != nil {
+		return retained, err
+	}
 	for subnetName := range strings.SplitSeq(subnetNames, ",") {
 		if subnetName == "" {
 			err = fmt.Errorf("namespace %s default logical switch is not found", ns.Name)
@@ -1847,6 +1907,34 @@ func (c *Controller) getPodDefaultSubnet(pod *v1.Pod) (*fabricv1.Subnet, error) 
 		return subnet, nil
 	}
 	return nil, ipam.ErrNoAvailable
+}
+
+// retainedPodSubnet returns the subnet of the IP that a StatefulSet or VM pod
+// kept over its restart, if the namespace still has that subnet. Otherwise the
+// choice by free addresses would move the pod, also when its own subnet is full
+// only because it holds that address.
+func (c *Controller) retainedPodSubnet(pod *v1.Pod, subnetNames string) (*fabricv1.Subnet, error) {
+	isSts, _, _ := isStatefulSetPod(pod)
+	isVM, _ := isVMPod(pod)
+	if !isSts && (!isVM || !c.config.EnableKeepVMIP) {
+		return nil, nil
+	}
+
+	ip, err := c.ipsLister.Get(ovs.PodNameToPortName(c.getNameByPod(pod), pod.Namespace, util.OvnProvider))
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get the retained IP of pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	if !ip.DeletionTimestamp.IsZero() || !slices.Contains(strings.Split(subnetNames, ","), ip.Spec.Subnet) {
+		return nil, nil
+	}
+	subnet, err := c.subnetsLister.Get(ip.Spec.Subnet)
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	return subnet, err
 }
 
 func (c *Controller) podCanUseExcludeIPs(pod *v1.Pod, subnet *fabricv1.Subnet) bool {
@@ -2548,11 +2636,21 @@ func appendCheckPodNetToDel(c *Controller, pod *v1.Pod, ownerRefName, ownerRefKi
 
 	case util.KindVirtualMachineInstance:
 		vm, err := c.config.KubevirtClient.VirtualMachine(pod.Namespace).Get(context.Background(), ownerRefName, metav1.GetOptions{})
-		if err != nil {
-			if k8serrors.IsNotFound(err) {
+		if k8serrors.IsNotFound(err) {
+			// a VMI without a VirtualMachine owns its address itself
+			vmi, vmiErr := c.config.KubevirtClient.VirtualMachineInstance(pod.Namespace).Get(context.Background(), ownerRefName, metav1.GetOptions{})
+			if k8serrors.IsNotFound(vmiErr) || vmiErr == nil && !vmi.DeletionTimestamp.IsZero() {
 				klog.Infof("VirtualMachine %s is not found", ownerRefName)
 				return true, nil, nil
 			}
+			if vmiErr != nil {
+				klog.Errorf("failed to get VirtualMachineInstance %s, %v", ownerRefName, vmiErr)
+				return false, nil, vmiErr
+			}
+			ownerRefAnnotations = vmi.Annotations
+			break
+		}
+		if err != nil {
 			klog.Errorf("failed to get VirtualMachine %s, %v", ownerRefName, err)
 			return false, nil, err
 		}

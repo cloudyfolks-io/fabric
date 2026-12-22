@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -378,17 +379,26 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 		} else {
 			addresses = lsp.Addresses
 		}
+		var lspIPs []string
 		for _, as := range addresses {
-			fields := strings.Fields(as)
-			if len(fields) < 2 {
-				continue
+			if fields := strings.Fields(as); len(fields) > 1 {
+				lspIPs = append(lspIPs, fields[1:]...)
 			}
-			for _, address := range fields[1:] {
-				if strings.Contains(address, ":") {
-					v6s = append(v6s, address)
-				} else {
-					v4s = append(v4s, address)
+		}
+		// Without port security the VIPs are only in the external IDs. An entry
+		// that is not an address would break the whole address set.
+		if len(lsp.PortSecurity) == 0 {
+			for vip := range strings.SplitSeq(lsp.ExternalIDs["vips"], ",") {
+				if net.ParseIP(vip) != nil {
+					lspIPs = append(lspIPs, vip)
 				}
+			}
+		}
+		for _, address := range lspIPs {
+			if strings.Contains(address, ":") {
+				v6s = append(v6s, address)
+			} else {
+				v4s = append(v4s, address)
 			}
 		}
 	}

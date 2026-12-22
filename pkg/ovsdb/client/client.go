@@ -55,6 +55,25 @@ func NamedUUID() string {
 	return fmt.Sprintf("u%010d", atomic.AddUint32(&namedUUIDCounter, 1))
 }
 
+// The first monitor transfers the whole database, so it gets far more time
+// than a connect.
+const minInitialMonitorTimeout = time.Minute
+
+type monitorClient interface {
+	NewMonitor(...client.MonitorOption) *client.Monitor
+	Monitor(context.Context, *client.Monitor) (client.MonitorCookie, error)
+}
+
+// initialMonitor is bounded: a reply that never comes must not hang startup.
+func initialMonitor(c monitorClient, monitors []client.MonitorOption, timeout time.Duration) error {
+	monitor := c.NewMonitor(monitors...)
+	monitor.Method = ovsdb.ConditionalMonitorRPC
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, err := c.Monitor(ctx, monitor)
+	return err
+}
+
 func NewOvsDbClient(
 	db string,
 	addr string,
@@ -116,9 +135,7 @@ func NewOvsDbClient(
 
 	if len(monitors) != 0 {
 		klog.Infof("setting up monitors for %s database on server %s", db, addr)
-		monitor := c.NewMonitor(monitors...)
-		monitor.Method = ovsdb.ConditionalMonitorRPC
-		if _, err = c.Monitor(context.TODO(), monitor); err != nil {
+		if err = initialMonitor(c, monitors, max(connectTimeout, minInitialMonitorTimeout)); err != nil {
 			c.Close()
 			klog.Errorf("failed to monitor database on %s server %s: %v", db, addr, err)
 			return nil, err

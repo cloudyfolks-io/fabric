@@ -938,15 +938,41 @@ func TestGetNamedPortByNsReturnsCopy(t *testing.T) {
 
 	np.AddNamedPortByPod(pod)
 
-	result := np.GetNamedPortByNs("test-ns")
+	result := np.GetNamedPortByNs("test-ns", nil)
 	require.NotNil(t, result)
 	assert.Contains(t, result, "http")
 
 	delete(result, "http")
 
-	result2 := np.GetNamedPortByNs("test-ns")
+	result2 := np.GetNamedPortByNs("test-ns", nil)
 	require.NotNil(t, result2)
 	assert.Contains(t, result2, "http", "internal map should not be affected by mutation of returned copy")
+}
+
+func TestNamedPortFollowsTheLivePods(t *testing.T) {
+	finished := namedPortPod("old", "web", 80)
+	finished.Status.Phase = corev1.PodSucceeded
+	finished.Spec.RestartPolicy = corev1.RestartPolicyNever
+	evicted := namedPortPod("old", "web", 80)
+	evicted.Status = corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"}
+	for name, last := range map[string]*corev1.Pod{
+		"finished":                    finished,
+		"evicted":                     evicted,
+		"recreated with another port": namedPortPod("old", "web", 8080),
+	} {
+		t.Run(name, func(t *testing.T) {
+			np := NewNamedPort()
+			np.AddNamedPortByPod(namedPortPod("old", "web", 80))
+			np.AddNamedPortByPod(namedPortPod("new", "web", 8080))
+			require.NotContains(t, np.GetNamedPortByNs("default", nil), "http")
+
+			np.AddNamedPortByPod(last)
+
+			ports := np.GetNamedPortByNs("default", nil)
+			require.Contains(t, ports, "http")
+			require.Equal(t, int32(8080), ports["http"].PortID)
+		})
+	}
 }
 
 func TestDeleteNamedPortByPodWithRestartableInitContainers(t *testing.T) {
@@ -978,13 +1004,13 @@ func TestDeleteNamedPortByPodWithRestartableInitContainers(t *testing.T) {
 	}
 
 	np.AddNamedPortByPod(pod)
-	result := np.GetNamedPortByNs("test-ns")
+	result := np.GetNamedPortByNs("test-ns", nil)
 	require.NotNil(t, result)
 	assert.Contains(t, result, "http")
 	assert.Contains(t, result, "metrics")
 
 	np.DeleteNamedPortByPod(pod)
-	result = np.GetNamedPortByNs("test-ns")
+	result = np.GetNamedPortByNs("test-ns", nil)
 	assert.Empty(t, result, "both regular and sidecar init container named ports should be deleted")
 }
 
@@ -1707,6 +1733,7 @@ func TestHandleAddOrUpdatePodRecordsAllocationSuccess(t *testing.T) {
 	portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
 	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, gomock.Any()).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(subnet.Name, portName, gomock.Any(), subnet.Spec.CIDRBlock, "", "", "", 0).Return(&ovs.DHCPOptionsUUIDs{}, false, nil).Times(2)
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(subnet.Name, portName, gomock.Any(), gomock.Any(), pod.Name, pod.Namespace, false, "", "", false, gomock.Any(), util.DefaultVpc).Return(nil)
 
 	err = fc.fakeController.handleAddOrUpdatePod("default/test-pod")
@@ -1742,6 +1769,7 @@ func TestHandleAddOrUpdatePodReportsOnlyAllocatedNetworks(t *testing.T) {
 	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, gomock.Any()).Return([]ovnnb.LogicalSwitchPort{{Name: defaultPort}}, nil)
 	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(attachmentSubnet.Name, attachmentPort, gomock.Any(), attachmentSubnet.Spec.CIDRBlock, "", "", "", 0).Return(&ovs.DHCPOptionsUUIDs{}, false, nil).Times(2)
 	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(defaultSubnet.Name, defaultPort, gomock.Any(), defaultSubnet.Spec.CIDRBlock, "", "", "", 0).Return(&ovs.DHCPOptionsUUIDs{}, false, nil)
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(attachmentSubnet.Name, attachmentPort, gomock.Any(), gomock.Any(), pod.Name, pod.Namespace, false, "", "", false, gomock.Any(), util.DefaultVpc).Return(nil)
 
 	err = fc.fakeController.handleAddOrUpdatePod("default/test-pod")
@@ -1788,6 +1816,7 @@ func TestHandleAddOrUpdatePodCombinesAllocatedAndRemovedNetworks(t *testing.T) {
 	fc.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(removedPort).Return(nil)
 	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(attachmentSubnet.Name, allocatedPort, gomock.Any(), attachmentSubnet.Spec.CIDRBlock, "", "", "", 0).Return(&ovs.DHCPOptionsUUIDs{}, false, nil).Times(2)
 	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(defaultSubnet.Name, defaultPort, gomock.Any(), defaultSubnet.Spec.CIDRBlock, "", "", "", 0).Return(&ovs.DHCPOptionsUUIDs{}, false, nil)
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(attachmentSubnet.Name, allocatedPort, gomock.Any(), gomock.Any(), pod.Name, pod.Namespace, false, "", "", false, gomock.Any(), util.DefaultVpc).Return(nil)
 
 	err = fc.fakeController.handleAddOrUpdatePod("default/test-pod")
@@ -1913,6 +1942,7 @@ func TestReconcileAllocateSubnetsSpecificFailureEventsIncludeStage(t *testing.T)
 		require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, nil))
 		expectNoPortHoldsAddress(fc)
 		fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&ovs.DHCPOptionsUUIDs{}, false, nil)
+		fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 		fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("create port failed"))
 
 		_, err = fc.fakeController.reconcileAllocateSubnets(pod, []*fabricNet{{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet, IsDefault: true}})
@@ -1929,6 +1959,7 @@ func TestReconcileAllocateSubnetsSpecificFailureEventsIncludeStage(t *testing.T)
 		require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, nil))
 		expectNoPortHoldsAddress(fc)
 		fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&ovs.DHCPOptionsUUIDs{}, false, nil)
+		fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 		fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 		fc.mockOvnClient.EXPECT().EnablePortLayer2forward(gomock.Any()).Return(errors.New("enable layer2 forward failed"))
 
@@ -1987,6 +2018,7 @@ func TestHandleAddOrUpdatePodReportsActualAllocatedSubnet(t *testing.T) {
 	expectNoPortHoldsAddress(fc)
 	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, gomock.Any()).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&ovs.DHCPOptionsUUIDs{}, false, nil).Times(2)
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort("subnet-b", gomock.Any(), "10.1.0.2", "00:00:00:00:00:01", pod.Name, pod.Namespace, false, "", "10.1.0.100", false, gomock.Any(), util.DefaultVpc).Return(nil)
 
 	err = fc.fakeController.handleAddOrUpdatePod("default/test-pod")
@@ -2375,4 +2407,122 @@ func TestReconcileRouteSubnetsKeepsPortInPolicyGroupsOnSingleNode(t *testing.T) 
 // no logical switch port that holds the offered address.
 func expectNoPortHoldsAddress(fc *fakeController) {
 	fc.mockOvnClient.EXPECT().ListLogicalSwitchPorts(true, gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+}
+
+func TestReconcileAllocateSubnetsSyncsSecurityGroupsOfReusedPort(t *testing.T) {
+	for _, l2Fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("layer2 failure %v", l2Fails), func(t *testing.T) {
+			pod, subnet := podEventFixture()
+			pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, util.OvnProvider)] = "kept"
+			pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, util.OvnProvider)] = "true"
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*fabricv1.Subnet{subnet}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("SyncSgPorts", nil)
+			t.Cleanup(c.syncSgPortsQueue.ShutDown)
+			require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, nil))
+			expectNoPortHoldsAddress(fc)
+
+			var l2Err error
+			if l2Fails {
+				l2Err = errors.New("layer2 failed")
+			}
+			fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&ovs.DHCPOptionsUUIDs{}, false, nil)
+			fc.mockOvnClient.EXPECT().GetLogicalSwitchPort("test-pod.default", true).Return(&ovnnb.LogicalSwitchPort{
+				ExternalIDs: map[string]string{"associated_sg_removed": "true", "associated_sg_kept": "true"},
+			}, nil)
+			fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), "kept", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			fc.mockOvnClient.EXPECT().EnablePortLayer2forward("test-pod.default").Return(l2Err)
+
+			_, err = c.reconcileAllocateSubnets(pod, []*fabricNet{{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet, IsDefault: true}})
+			require.ErrorIs(t, err, l2Err)
+
+			queued := []string{}
+			for c.syncSgPortsQueue.Len() != 0 {
+				name, _ := c.syncSgPortsQueue.Get()
+				queued = append(queued, name)
+				c.syncSgPortsQueue.Done(name)
+			}
+			assert.ElementsMatch(t, []string{"removed", "kept"}, queued)
+		})
+	}
+}
+
+func TestRestartedWorkloadKeepsTheSubnetOfItsRetainedIP(t *testing.T) {
+	controller := true
+	vmPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "virt-launcher-vm-x", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+		APIVersion: kubevirtv1.SchemeGroupVersion.String(), Kind: util.KindVirtualMachineInstance, Name: "vm", Controller: &controller,
+	}}}}
+	stsPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: util.KindStatefulSet, Name: "web", Controller: &controller,
+	}}}}
+	subnet := func(name string, free int) *fabricv1.Subnet {
+		return &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       fabricv1.SubnetSpec{Protocol: fabricv1.ProtocolIPv4},
+			Status:     fabricv1.SubnetStatus{V4AvailableIPs: internal.NewBigInt(int64(free))},
+		}
+	}
+
+	for _, tc := range []struct {
+		name, ipName, ipSubnet, want string
+		pod                          *corev1.Pod
+	}{
+		{name: "VM on a full subnet", pod: vmPod, ipName: "vm.default", ipSubnet: "second", want: "second"},
+		{name: "StatefulSet on a full subnet", pod: stsPod, ipName: "web-0.default", ipSubnet: "second", want: "second"},
+		{name: "namespace left the subnet", pod: stsPod, ipName: "web-0.default", ipSubnet: "gone", want: "first"},
+		{name: "no retained IP", pod: stsPod, ipName: "other.default", ipSubnet: "second", want: "first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default", Annotations: map[string]string{util.LogicalSwitchAnnotation: "first,second"}}}},
+				Subnets:    []*fabricv1.Subnet{subnet("first", 10), subnet("second", 0)},
+				IPs:        []*fabricv1.IP{{ObjectMeta: metav1.ObjectMeta{Name: tc.ipName}, Spec: fabricv1.IPSpec{Subnet: tc.ipSubnet}}},
+			})
+			require.NoError(t, err)
+			fc.fakeController.config.EnableKeepVMIP = true
+
+			got, err := fc.fakeController.getPodDefaultSubnet(tc.pod)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Name)
+		})
+	}
+}
+
+// The restored IPAM holds the address of the stopped workload, so its subnet is
+// full: the restart must still get that address.
+func TestRestartedStatefulSetKeepsItsAddressAfterIPAMRestore(t *testing.T) {
+	controller := true
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: util.KindStatefulSet, Name: "web", Controller: &controller,
+	}}}}
+	subnet := func(name, cidr, gateway string, free int) *fabricv1.Subnet {
+		return &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       fabricv1.SubnetSpec{Protocol: fabricv1.ProtocolIPv4, CIDRBlock: cidr, Gateway: gateway, Provider: util.OvnProvider, ExcludeIps: []string{gateway}},
+			Status:     fabricv1.SubnetStatus{V4AvailableIPs: internal.NewBigInt(int64(free))},
+		}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods:       []*corev1.Pod{pod},
+		Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default", Annotations: map[string]string{util.LogicalSwitchAnnotation: "first,second"}}}},
+		Subnets:    []*fabricv1.Subnet{subnet("first", "10.0.0.0/24", "10.0.0.1", 253), subnet("second", "10.1.0.0/30", "10.1.0.1", 0)},
+		IPs: []*fabricv1.IP{{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-0.default"},
+			Spec:       fabricv1.IPSpec{Subnet: "second", PodName: "web-0", Namespace: "default", PodType: util.KindStatefulSet, IPAddress: "10.1.0.2", V4IPAddress: "10.1.0.2", MacAddress: "00:00:00:00:00:02"},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	require.NoError(t, c.InitIPAM())
+	expectNoPortHoldsAddress(fc)
+
+	podNets, err := c.getPodFabricNets(pod)
+	require.NoError(t, err)
+	v4, _, mac, got, err := c.acquireUnownedAddress(pod, podNets[0])
+
+	require.NoError(t, err)
+	require.Equal(t, "second", got.Name)
+	require.Equal(t, "10.1.0.2", v4)
+	require.Equal(t, "00:00:00:00:00:02", mac)
 }

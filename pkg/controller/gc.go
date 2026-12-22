@@ -189,8 +189,7 @@ func (c *Controller) gcNode() error {
 	for _, ip := range ips {
 		if strings.HasPrefix(ip.Name, util.NodeLspPrefix) && !strings.Contains(ip.Name, ".") {
 			if node := ip.Name[len(util.NodeLspPrefix):]; !nodeNames.Has(node) {
-				klog.Infof("gc node %s", node)
-				if err := c.deleteNode(node); err != nil {
+				if err := c.gcStaleNode(node, func() error { return c.deleteNode(node) }); err != nil {
 					klog.Errorf("failed to gc node %s: %v", node, err)
 					return err
 				}
@@ -210,21 +209,35 @@ func (c *Controller) gcNode() error {
 	}
 	policies = append(policies, gatewayRouterPolicies...)
 	for _, policy := range policies {
-		if _, ok := policy.ExternalIDs["node"]; !ok {
+		owner, ok := policy.ExternalIDs["node"]
+		if !ok || nodeNames.Has(owner) {
 			continue
 		}
-		if nodeNames.Has(policy.ExternalIDs["node"]) {
-			continue
-		}
-		klog.Infof("gc logical router policy %q priority %d on lr %s", policy.Match, policy.Priority, c.config.ClusterRouter)
-		if err = c.OVNNbClient.DeleteLogicalRouterPolicy(c.config.ClusterRouter, policy.Priority, policy.Match); err != nil {
-			klog.Errorf("failed to delete logical router policy %q on lr %s", policy.Match, c.config.ClusterRouter)
+		err = c.gcStaleNode(owner, func() error {
+			klog.Infof("gc logical router policy %q priority %d on lr %s", policy.Match, policy.Priority, c.config.ClusterRouter)
+			return c.OVNNbClient.DeleteLogicalRouterPolicyByUUID(c.config.ClusterRouter, policy.UUID)
+		})
+		if err != nil {
+			klog.Errorf("failed to delete logical router policy %q on lr %s: %v", policy.Match, c.config.ClusterRouter, err)
 			return err
 		}
 	}
 
 	klog.Infof("finish to gc nodes")
 	return nil
+}
+
+// gcStaleNode runs cleanup if the node is still gone. The node may have joined since gc listed
+// the nodes, so it is read again under the lock that its handlers hold.
+func (c *Controller) gcStaleNode(node string, cleanup func() error) error {
+	c.nodeKeyMutex.LockKey(node)
+	defer func() { _ = c.nodeKeyMutex.UnlockKey(node) }()
+
+	if _, err := c.nodesLister.Get(node); !k8serrors.IsNotFound(err) {
+		return err
+	}
+	klog.Infof("gc node %s", node)
+	return cleanup()
 }
 
 func (c *Controller) gcVip() error {
@@ -264,7 +277,7 @@ func (c *Controller) gcVip() error {
 }
 
 func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
-	if _, ok := c.ipam.Subnets[ip.Spec.Subnet]; !ok {
+	if _, ok := c.ipam.GetSubnet(ip.Spec.Subnet); !ok {
 		return false, nil
 	}
 
@@ -278,8 +291,8 @@ func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
 
 	if ip.Spec.PodType == util.KindVirtualMachine {
 		_, err := c.config.KubevirtClient.VirtualMachine(ip.Spec.Namespace).Get(context.Background(), ip.Spec.PodName, metav1.GetOptions{})
-		if err != nil && k8serrors.IsNotFound(err) {
-			return false, nil
+		if k8serrors.IsNotFound(err) {
+			return c.standaloneVMIExists(ip.Spec.Namespace, ip.Spec.PodName)
 		}
 		return true, err
 	}
@@ -330,6 +343,23 @@ func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// standaloneVMIExists reports whether a VMI without a VirtualMachine, or one of its launcher pods,
+// still uses the address of the VMI.
+func (c *Controller) standaloneVMIExists(namespace, name string) (bool, error) {
+	vmi, err := c.config.KubevirtClient.VirtualMachineInstance(namespace).Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return false, err
+	}
+	if err == nil && vmi.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	pods, err := c.podsLister.Pods(namespace).List(labels.Everything())
+	if err != nil {
+		return false, err
+	}
+	return hasAliveSiblingVMPod(pods, name, ""), nil
 }
 
 func (c *Controller) gcIP() error {
@@ -488,13 +518,24 @@ func (c *Controller) markAndCleanLSP() error {
 				continue
 			}
 			if key := lsp.ExternalIDs["pod"]; key != "" {
-				c.ipam.ReleaseAddressByPod(key, ipCR.Spec.Subnet)
+				// only this NIC: the pod's other attachments in the subnet are still in use
+				c.ipam.ReleaseAddressByNic(key, lsp.Name, ipCR.Spec.Subnet)
 			}
 		} else {
 			klog.Infof("gc skip reserved ip %s", ipCR.Name)
 		}
 	}
 	lastNoPodLSP = noPodLSP
+
+	// The add handler creates the port of an allocated node again; nothing else does before a restart.
+	for _, node := range nodes {
+		portName := util.NodeLspName(node.Name)
+		if node.Annotations[util.AllocatedAnnotation] == "true" && !lspMap.Has(portName) {
+			klog.Warningf("logical switch port %s of node %s is missing, enqueue the node", portName, node.Name)
+			c.addNodeQueue.Add(node.Name)
+			ipMap.Remove(portName)
+		}
+	}
 
 	ipMap.Each(func(ipName string) bool {
 		if !lspMap.Has(ipName) {
@@ -679,6 +720,13 @@ func (c *Controller) gcAddressSet() error {
 
 	asList := make([]string, 0)
 	for _, as := range addressSets {
+		if vpc := as.ExternalIDs[u2oOverlayCIDRsVpcKey]; vpc != "" && as.ExternalIDs[u2oOverlayCIDRsKey] == "true" {
+			if err := c.deleteOrphanedU2OOverlayCIDRsAddressSets(vpc); err != nil {
+				return err
+			}
+			continue
+		}
+
 		sg := as.ExternalIDs[sgKey]
 		if sg == "" {
 			continue

@@ -393,3 +393,18 @@ func Test_validateSgRule(t *testing.T) {
 		require.ErrorContains(t, err, "range Minimum value greater than maximum value")
 	})
 }
+
+func TestSecurityGroupAddressSetsHoldVipsWithoutPortSecurity(t *testing.T) {
+	sg := &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Status: fabricv1.SecurityGroupStatus{PortGroup: "pg"}}
+	fake := newSecurityGroupController(t, sg)
+	fake.mockOvnClient.EXPECT().ListLogicalSwitchPorts(false, map[string]string{"associated_sg_web": "true"}, nil).Return([]ovnnb.LogicalSwitchPort{{
+		Name:        "port",
+		Addresses:   []string{"00:00:00:00:00:01 10.0.0.10"},
+		ExternalIDs: map[string]string{"vips": "10.0.0.100,fd00::100,broken"},
+	}}, nil)
+	fake.mockOvnClient.EXPECT().PortGroupSetPorts("pg", []string{"port"}).Return(nil)
+	fake.mockOvnClient.EXPECT().AddressSetUpdateAddress(ovs.GetSgV4AssociatedName("web"), "10.0.0.10", "10.0.0.100").Return(nil)
+	fake.mockOvnClient.EXPECT().AddressSetUpdateAddress(ovs.GetSgV6AssociatedName("web"), "fd00::100").Return(nil)
+
+	require.NoError(t, fake.fakeController.syncSgLogicalPort("web"))
+}

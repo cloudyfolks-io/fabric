@@ -228,21 +228,16 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 			rulePorts = *anpr.Ports
 		}
 
-		if len(v4Addrs) != 0 {
-			aclName := fmt.Sprintf("anp/%s/ingress/%s/%d", anpName, fabricv1.ProtocolIPv4, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, ingressAsV4Name, fabricv1.ProtocolIPv4, aclName, aclPriority, aclAction, logActions, rulePorts, true, false)
+		// The ACL exists even without peers: a later label change only fills
+		// the address set.
+		for _, set := range []struct{ name, protocol string }{
+			{ingressAsV4Name, fabricv1.ProtocolIPv4},
+			{ingressAsV6Name, fabricv1.ProtocolIPv6},
+		} {
+			aclName := fmt.Sprintf("anp/%s/ingress/%s/%d", anpName, set.protocol, index)
+			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, set.name, set.protocol, aclName, aclPriority, aclAction, logActions, rulePorts, true, false)
 			if err != nil {
-				klog.Errorf("failed to add v4 ingress acls for anp %s: %v", key, err)
-				return err
-			}
-			ingressACLOps = append(ingressACLOps, ops...)
-		}
-
-		if len(v6Addrs) != 0 {
-			aclName := fmt.Sprintf("anp/%s/ingress/%s/%d", anpName, fabricv1.ProtocolIPv6, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, ingressAsV6Name, fabricv1.ProtocolIPv6, aclName, aclPriority, aclAction, logActions, rulePorts, true, false)
-			if err != nil {
-				klog.Errorf("failed to add v6 ingress acls for anp %s: %v", key, err)
+				klog.Errorf("failed to add %s ingress acls for anp %s: %v", set.protocol, key, err)
 				return err
 			}
 			ingressACLOps = append(ingressACLOps, ops...)
@@ -277,7 +272,6 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 		desiredEgressAddrSet.Add(egressAsV4Name, egressAsV6Name)
 
 		var v4Addrs, v4Addr, v6Addrs, v6Addr []string
-		hasDomainNames := false
 
 		for _, anprpeer := range anpr.To {
 			if v4Addr, v6Addr, err = c.fetchEgressSelectedAddresses(&anprpeer); err != nil {
@@ -286,8 +280,6 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 			}
 			v4Addrs = append(v4Addrs, v4Addr...)
 			v6Addrs = append(v6Addrs, v6Addr...)
-
-			hasDomainNames = hasDomainNames || len(anprpeer.DomainNames) > 0
 		}
 		klog.Infof("anp %s, egress rule %s, selected v4 address %v, v6 address %v", anpName, anpr.Name, v4Addrs, v6Addrs)
 
@@ -307,21 +299,16 @@ func (c *Controller) handleAddAnp(key string) (err error) {
 			rulePorts = *anpr.Ports
 		}
 
-		if len(v4Addrs) != 0 || hasDomainNames {
-			aclName := fmt.Sprintf("anp/%s/egress/%s/%d", anpName, fabricv1.ProtocolIPv4, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, egressAsV4Name, fabricv1.ProtocolIPv4, aclName, aclPriority, aclAction, logActions, rulePorts, false, false)
+		// The ACL exists even without peers: a later label change only fills
+		// the address set.
+		for _, set := range []struct{ name, protocol string }{
+			{egressAsV4Name, fabricv1.ProtocolIPv4},
+			{egressAsV6Name, fabricv1.ProtocolIPv6},
+		} {
+			aclName := fmt.Sprintf("anp/%s/egress/%s/%d", anpName, set.protocol, index)
+			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, set.name, set.protocol, aclName, aclPriority, aclAction, logActions, rulePorts, false, false)
 			if err != nil {
-				klog.Errorf("failed to add v4 egress acls for anp %s: %v", key, err)
-				return err
-			}
-			egressACLOps = append(egressACLOps, ops...)
-		}
-
-		if len(v6Addrs) != 0 || hasDomainNames {
-			aclName := fmt.Sprintf("anp/%s/egress/%s/%d", anpName, fabricv1.ProtocolIPv6, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, egressAsV6Name, fabricv1.ProtocolIPv6, aclName, aclPriority, aclAction, logActions, rulePorts, false, false)
-			if err != nil {
-				klog.Errorf("failed to add v6 egress acls for anp %s: %v", key, err)
+				klog.Errorf("failed to add %s egress acls for anp %s: %v", set.protocol, key, err)
 				return err
 			}
 			egressACLOps = append(egressACLOps, ops...)

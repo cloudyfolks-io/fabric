@@ -148,7 +148,7 @@ func Test_getOvnEipNat(t *testing.T) {
 			OvnSnatRules: []*fabricv1.OvnSnatRule{ipv6Snat},
 		})
 		require.NoError(t, err)
-		nat, err := fc.fakeController.getOvnEipNat("", "fc00:1::7")
+		nat, err := fc.fakeController.getOvnEipNat("", "", "fc00:1::7")
 		require.NoError(t, err)
 		require.Empty(t, nat)
 	})
@@ -159,7 +159,7 @@ func Test_getOvnEipNat(t *testing.T) {
 			OvnSnatRules: []*fabricv1.OvnSnatRule{ipv6Snat},
 		})
 		require.NoError(t, err)
-		nat, err := fc.fakeController.getOvnEipNat("", "fc00:1::a")
+		nat, err := fc.fakeController.getOvnEipNat("", "", "fc00:1::a")
 		require.NoError(t, err)
 		require.Equal(t, util.DnatUsingEip+","+util.SnatUsingEip, nat)
 	})
@@ -169,7 +169,7 @@ func Test_getOvnEipNat(t *testing.T) {
 			OvnDnatRules: []*fabricv1.OvnDnatRule{ipv4Dnat},
 		})
 		require.NoError(t, err)
-		nat, err := fc.fakeController.getOvnEipNat("192.168.0.5", "")
+		nat, err := fc.fakeController.getOvnEipNat("", "192.168.0.5", "")
 		require.NoError(t, err)
 		require.Equal(t, util.DnatUsingEip, nat)
 	})
@@ -179,7 +179,7 @@ func Test_getOvnEipNat(t *testing.T) {
 			OvnDnatRules: []*fabricv1.OvnDnatRule{ipv4Dnat},
 		})
 		require.NoError(t, err)
-		nat, err := fc.fakeController.getOvnEipNat("192.168.0.99", "")
+		nat, err := fc.fakeController.getOvnEipNat("", "192.168.0.99", "")
 		require.NoError(t, err)
 		require.Empty(t, nat)
 	})
@@ -189,7 +189,7 @@ func Test_getOvnEipNat(t *testing.T) {
 			OvnDnatRules: []*fabricv1.OvnDnatRule{ipv6Dnat},
 		})
 		require.NoError(t, err)
-		nat, err := fc.fakeController.getOvnEipNat("", "")
+		nat, err := fc.fakeController.getOvnEipNat("", "", "")
 		require.NoError(t, err)
 		require.Empty(t, nat)
 	})

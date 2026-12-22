@@ -26,8 +26,8 @@ import (
 func (c *Controller) enqueueAddVirtualIP(obj any) {
 	vip := obj.(*fabricv1.Vip)
 	key := cache.MetaObjectToName(vip).String()
-	if isManagedProbeVIP(vip) && !vip.DeletionTimestamp.IsZero() {
-		klog.Infof("resume cleanup for probe vip %s", key)
+	if !vip.DeletionTimestamp.IsZero() {
+		klog.Infof("resume cleanup for vip %s", key)
 		c.updateVirtualIPQueue.Add(key)
 		return
 	}
@@ -48,7 +48,11 @@ func (c *Controller) enqueueUpdateVirtualIP(oldObj, newObj any) {
 		klog.Infof("enqueue update vip %s", key)
 		c.updateVirtualIPQueue.Add(key)
 	}
-	if !slices.Equal(oldVip.Spec.Selector, newVip.Spec.Selector) {
+	// the virtual ports are made from the status
+	if !slices.Equal(oldVip.Spec.Selector, newVip.Spec.Selector) ||
+		oldVip.Status.Mac != newVip.Status.Mac ||
+		oldVip.Status.V4ip != newVip.Status.V4ip ||
+		oldVip.Status.V6ip != newVip.Status.V6ip {
 		klog.Infof("enqueue update virtual parents for %s", key)
 		c.updateVirtualParentsQueue.Add(key)
 	}
@@ -99,6 +103,10 @@ func (c *Controller) handleAddVirtualIP(key string) error {
 		}
 	}
 	if cachedVip.Status.Mac != "" {
+		// converge the virtual ports of existing Vips after a restart
+		if cachedVip.Spec.Type == "" {
+			c.updateVirtualParentsQueue.Add(key)
+		}
 		if cachedVip.Spec.Type == util.SwitchLBRuleVip {
 			_, err := c.reconcileSwitchLBVipPort(cachedVip)
 			return err
@@ -171,11 +179,9 @@ func (c *Controller) handleAddVirtualIP(key string) error {
 		klog.Infof("created host network pod vm ip %s", key)
 		return nil
 	}
-	if err := c.handleUpdateVirtualParents(key); err != nil {
-		err := fmt.Errorf("error syncing virtual parents for vip '%s': %s", key, err.Error())
-		klog.Error(err)
-		return err
-	}
+	// Only queued: the lister may not have the status yet, and a second worker must not create
+	// the same port.
+	c.updateVirtualParentsQueue.Add(key)
 
 	c.updateSubnetStatusQueue.Add(subnetName)
 	return nil
@@ -213,9 +219,11 @@ func (c *Controller) handleUpdateVirtualIP(key string) error {
 			}
 		}
 
-		if err := c.OVNNbClient.DeleteLogicalSwitchPort(vip.Name); err != nil {
-			klog.Errorf("delete virtual logical switch port %s from logical switch %s: %v", vip.Name, vip.Spec.Subnet, err)
-			return err
+		for _, name := range []string{vip.Name, virtualVipIPv6PortName(vip.Name)} {
+			if err := c.OVNNbClient.DeleteLogicalSwitchPort(name); err != nil {
+				klog.Errorf("delete virtual logical switch port %s from logical switch %s: %v", name, vip.Spec.Subnet, err)
+				return err
+			}
 		}
 
 		c.ipam.ReleaseAddressByPod(vip.Name, vip.Spec.Subnet)
@@ -388,14 +396,21 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 		return nil
 	}
 
+	// the delete handler removes the ports: they must not come back
+	if !cachedVip.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
 	if (cachedVip.Status.V4ip == "" && cachedVip.Status.V6ip == "") || cachedVip.Spec.Namespace == "" {
 		return nil
 	}
 
-	ipStr := util.GetStringIP(cachedVip.Status.V4ip, cachedVip.Status.V6ip)
-	if err = c.OVNNbClient.CreateVirtualLogicalSwitchPort(cachedVip.Name, cachedVip.Spec.Subnet, ipStr); err != nil {
-		klog.Errorf("create virtual port with vip %s from logical switch %s: %v", cachedVip.Name, cachedVip.Spec.Subnet, err)
-		return err
+	virtualPorts := virtualVipPorts(cachedVip)
+	for _, port := range virtualPorts {
+		if err = c.OVNNbClient.CreateVirtualLogicalSwitchPort(port.name, cachedVip.Spec.Subnet, port.ip); err != nil {
+			klog.Errorf("create virtual port %s with vip %s on logical switch %s: %v", port.name, port.ip, cachedVip.Spec.Subnet, err)
+			return err
+		}
 	}
 
 	if cachedVip.Spec.Type == util.SwitchLBRuleVip {
@@ -422,8 +437,9 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 	}
 
 	var virtualParents []string
+	parentNodes := make(map[string]bool)
 	for _, pod := range pods {
-		if pod.Annotations == nil {
+		if pod.Annotations == nil || !isPodAlive(pod) {
 			continue
 		}
 		if aaps := strings.Split(pod.Annotations[util.AAPsAnnotation], ","); !slices.Contains(aaps, cachedVip.Name) {
@@ -433,6 +449,7 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 		podNets, err := c.getPodFabricNets(pod)
 		if err != nil {
 			klog.Errorf("failed to get pod nets %v", err)
+			return err
 		}
 		for _, podNet := range podNets {
 			if !isOvnSubnet(podNet.Subnet) {
@@ -442,6 +459,9 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 			if podNet.Subnet.Name == cachedVip.Spec.Subnet {
 				portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
 				virtualParents = append(virtualParents, portName)
+				if pod.Spec.NodeName != "" {
+					parentNodes[pod.Spec.NodeName] = true
+				}
 				key := cache.MetaObjectToName(pod).String()
 				klog.Infof("enqueue update pod security for %s", key)
 				c.updatePodSecurityQueue.Add(key)
@@ -451,11 +471,79 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 	}
 
 	parents := strings.Join(virtualParents, ",")
-	if err = c.OVNNbClient.SetVirtualLogicalSwitchPortVirtualParents(cachedVip.Name, parents); err != nil {
-		klog.Errorf("set vip %s virtual parents %s: %v", cachedVip.Name, parents, err)
-		return err
+	for _, port := range virtualPorts {
+		if err = c.OVNNbClient.SetVirtualLogicalSwitchPortVirtualParents(port.name, parents); err != nil {
+			klog.Errorf("set vip %s virtual parents %s: %v", port.name, parents, err)
+			return err
+		}
 	}
 
+	return c.syncVirtualVipPortGroups(cachedVip, virtualPorts, parentNodes)
+}
+
+type virtualVipPort struct {
+	name string
+	ip   string
+}
+
+func virtualVipIPv6PortName(vipName string) string {
+	return "vip:" + vipName + ":ipv6"
+}
+
+// virtualVipPorts returns one virtual port per address, as OVN takes one virtual-ip per port. The
+// first is named after the Vip, so only dual stack has a second port.
+func virtualVipPorts(vip *fabricv1.Vip) []virtualVipPort {
+	switch v4ip, v6ip := vip.Status.V4ip, vip.Status.V6ip; {
+	case v4ip != "" && v6ip != "":
+		return []virtualVipPort{{name: vip.Name, ip: v4ip}, {name: virtualVipIPv6PortName(vip.Name), ip: v6ip}}
+	default:
+		return []virtualVipPort{{name: vip.Name, ip: v4ip + v6ip}}
+	}
+}
+
+// syncVirtualVipPortGroups puts the virtual ports in the port groups that the parents' nodes have
+// for a distributed subnet, so that the policy routes of those nodes cover the VIP.
+func (c *Controller) syncVirtualVipPortGroups(vip *fabricv1.Vip, virtualPorts []virtualVipPort, parentNodes map[string]bool) error {
+	if vip.Status.Mac == "" {
+		return nil
+	}
+	subnet, err := c.subnetsLister.Get(vip.Spec.Subnet)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get subnet %s: %w", vip.Spec.Subnet, err)
+	}
+	if subnet.Spec.GatewayType != fabricv1.GWDistributedType || subnet.Spec.Vpc != c.config.ClusterRouter ||
+		(subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) || subnet.Name == c.config.NodeSwitch {
+		return nil
+	}
+
+	portGroups, err := c.OVNNbClient.ListPortGroups(map[string]string{"subnet": subnet.Name, "node": "", networkPolicyKey: ""})
+	if err != nil {
+		return fmt.Errorf("list port groups of subnet %s: %w", subnet.Name, err)
+	}
+
+	for _, port := range virtualPorts {
+		if err = c.OVNNbClient.SetVirtualLogicalSwitchPortAddresses(port.name, vip.Status.Mac+" "+port.ip); err != nil {
+			return err
+		}
+		var others []string
+		for _, pg := range portGroups {
+			if !parentNodes[pg.ExternalIDs["node"]] {
+				others = append(others, pg.Name)
+				continue
+			}
+			if err = c.OVNNbClient.PortGroupAddPorts(pg.Name, port.name); err != nil {
+				return fmt.Errorf("add virtual port %s to port group %s: %w", port.name, pg.Name, err)
+			}
+		}
+		if len(others) != 0 {
+			if err = c.OVNNbClient.RemovePortFromPortGroups(port.name, others...); err != nil {
+				return fmt.Errorf("remove virtual port %s from port groups: %w", port.name, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -595,11 +683,12 @@ func (c *Controller) releaseVip(key string) error {
 			klog.Errorf("failed to patch label for vip '%s', %v", vip.Name, err)
 			return err
 		}
-		mac := &vip.Status.Mac
-		if vip.Status.Mac == "" {
+		ips, macStr := vipIPAMAllocation(vip)
+		mac := &macStr
+		if macStr == "" {
 			mac = nil
 		}
-		if _, _, _, err = c.ipam.GetStaticAddress(key, vip.Name, vip.Status.V4ip, mac, vip.Spec.Subnet, false); err != nil {
+		if _, _, _, err = c.ipam.GetStaticAddress(key, vip.Name, ips, mac, vip.Spec.Subnet, false); err != nil {
 			klog.Errorf("failed to recover IPAM from vip CR %s: %v", vip.Name, err)
 		}
 	}

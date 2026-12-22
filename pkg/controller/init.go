@@ -40,6 +40,11 @@ func (c *Controller) InitOVN() error {
 		return err
 	}
 
+	if err = c.OVNNbClient.MigrateSgBaseACLPriority(); err != nil {
+		klog.Errorf("failed to migrate security group base ACL priority: %v", err)
+		return err
+	}
+
 	if err = c.OVNNbClient.CleanNoParentKeyAcls(); err != nil {
 		klog.Errorf("failed to clean all no parent key acls: %v", err)
 		return err
@@ -509,7 +514,7 @@ func (c *Controller) InitIPAM() error {
 		return err
 	}
 	for _, oeip := range oeips {
-		if _, _, _, err = c.ipam.GetStaticAddress(oeip.Name, oeip.Name, oeip.Status.V4Ip, &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
+		if _, _, _, err = c.ipam.GetStaticAddress(oeip.Name, oeip.Name, util.GetStringIP(oeip.Status.V4Ip, oeip.Status.V6Ip), &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
 			klog.Errorf("failed to init ipam from ovn eip cr %s: %v", oeip.Name, err)
 		}
 	}

@@ -189,7 +189,13 @@ const (
 	GeneveNic = "genev_sys_6081"
 
 	SecurityGroupHighestPriority = "18484"
-	SecurityGroupBasePriority    = "2005"
+	// A user rule gets SecurityGroupHighestPriority minus its priority (1 to
+	// 16384), so the base allows that a port needs to keep its address sit
+	// above every rule.
+	SecurityGroupBasePriority = SecurityGroupHighestPriority
+	// SecurityGroupLowBasePriority is the place of the VRRP allow, which a user
+	// rule may override. Earlier releases put every base allow here.
+	SecurityGroupLowBasePriority = "2005"
 	SecurityGroupAllowPriority   = "2004"
 	SecurityGroupDropPriority    = "2003"
 

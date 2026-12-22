@@ -14,6 +14,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -140,7 +141,15 @@ func (c *Controller) handleUpdateNp(key string) error {
 		return err
 	}
 
-	namedPortMap := c.namedPort.GetNamedPortByNs(np.Namespace)
+	// An ingress rule names ports of the pods the policy selects. An egress
+	// rule is resolved over the whole namespace.
+	selectedPods, err := c.selectedPodNames(np.Namespace, &np.Spec.PodSelector)
+	if err != nil {
+		klog.Errorf("list pods selected by np %s: %v", key, err)
+		return err
+	}
+	ingressNamedPorts := c.namedPort.GetNamedPortByNs(np.Namespace, selectedPods)
+	egressNamedPorts := c.namedPort.GetNamedPortByNs(np.Namespace, nil)
 	ports, subnetNames, err := c.fetchSelectedPorts(np.Namespace, &np.Spec.PodSelector, providers)
 	if err != nil {
 		klog.Errorf("fetch ports belongs to np %s: %v", key, err)
@@ -235,7 +244,7 @@ func (c *Controller) handleUpdateNp(key string) error {
 				}
 
 				if len(selectorAllows) != 0 {
-					ops, err := c.OVNNbClient.UpdateIngressACLOps(pgName, ingressAllowAsName, ingressExceptAsName, protocol, aclName, npr.Ports, logEnable, logActions, logRate, namedPortMap)
+					ops, err := c.OVNNbClient.UpdateIngressACLOps(pgName, ingressAllowAsName, ingressExceptAsName, protocol, aclName, npr.Ports, logEnable, logActions, logRate, ingressNamedPorts)
 					if err != nil {
 						klog.Errorf("generate operations that add ingress acls to np %s: %v", key, err)
 						return err
@@ -245,7 +254,7 @@ func (c *Controller) handleUpdateNp(key string) error {
 
 				if len(ipBlocks) != 0 {
 					ipBlockACLName := fmt.Sprintf("np/%s.%s/ingress/%s/%d/ipBlock", npName, np.Namespace, protocol, idx)
-					ops, err := c.OVNNbClient.UpdateIngressIPBlockACLOps(pgName, protocol, ipBlockACLName, ipBlocks, npr.Ports, logEnable, logActions, logRate, namedPortMap)
+					ops, err := c.OVNNbClient.UpdateIngressIPBlockACLOps(pgName, protocol, ipBlockACLName, ipBlocks, npr.Ports, logEnable, logActions, logRate, ingressNamedPorts)
 					if err != nil {
 						klog.Errorf("generate operations that add ingress ipBlock acls to np %s: %v", key, err)
 						return err
@@ -267,7 +276,7 @@ func (c *Controller) handleUpdateNp(key string) error {
 					return err
 				}
 
-				ops, err := c.OVNNbClient.UpdateIngressACLOps(pgName, ingressAllowAsName, ingressExceptAsName, protocol, aclName, nil, logEnable, logActions, logRate, namedPortMap)
+				ops, err := c.OVNNbClient.UpdateIngressACLOps(pgName, ingressAllowAsName, ingressExceptAsName, protocol, aclName, nil, logEnable, logActions, logRate, ingressNamedPorts)
 				if err != nil {
 					klog.Errorf("generate operations that add ingress acls to np %s: %v", key, err)
 					return err
@@ -390,7 +399,7 @@ func (c *Controller) handleUpdateNp(key string) error {
 				}
 
 				if len(selectorAllows) != 0 {
-					ops, err := c.OVNNbClient.UpdateEgressACLOps(pgName, egressAllowAsName, egressExceptAsName, protocol, aclName, npr.Ports, logEnable, logActions, logRate, namedPortMap)
+					ops, err := c.OVNNbClient.UpdateEgressACLOps(pgName, egressAllowAsName, egressExceptAsName, protocol, aclName, npr.Ports, logEnable, logActions, logRate, egressNamedPorts)
 					if err != nil {
 						klog.Errorf("generate operations that add egress acls to np %s: %v", key, err)
 						return err
@@ -400,7 +409,7 @@ func (c *Controller) handleUpdateNp(key string) error {
 
 				if len(ipBlocks) != 0 {
 					ipBlockACLName := fmt.Sprintf("np/%s.%s/egress/%s/%d/ipBlock", npName, np.Namespace, protocol, idx)
-					ops, err := c.OVNNbClient.UpdateEgressIPBlockACLOps(pgName, protocol, ipBlockACLName, ipBlocks, npr.Ports, logEnable, logActions, logRate, namedPortMap)
+					ops, err := c.OVNNbClient.UpdateEgressIPBlockACLOps(pgName, protocol, ipBlockACLName, ipBlocks, npr.Ports, logEnable, logActions, logRate, egressNamedPorts)
 					if err != nil {
 						klog.Errorf("generate operations that add egress ipBlock acls to np %s: %v", key, err)
 						return err
@@ -422,7 +431,7 @@ func (c *Controller) handleUpdateNp(key string) error {
 					return err
 				}
 
-				ops, err := c.OVNNbClient.UpdateEgressACLOps(pgName, egressAllowAsName, egressExceptAsName, protocol, aclName, nil, logEnable, logActions, logRate, namedPortMap)
+				ops, err := c.OVNNbClient.UpdateEgressACLOps(pgName, egressAllowAsName, egressExceptAsName, protocol, aclName, nil, logEnable, logActions, logRate, egressNamedPorts)
 				if err != nil {
 					klog.Errorf("generate operations that add egress acls to np %s: %v", key, err)
 					return err
@@ -722,6 +731,53 @@ func (c *Controller) fetchPolicySelectedAddresses(namespace, protocol string, np
 	return selectedAddresses, exceptAddresses, nil
 }
 
+func (c *Controller) selectedPodNames(namespace string, selector *metav1.LabelSelector) (*strset.Set, error) {
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil {
+		return nil, fmt.Errorf("error creating label selector, %w", err)
+	}
+	pods, err := c.podsLister.Pods(namespace).List(sel)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list pods, %w", err)
+	}
+	names := strset.NewWithSize(len(pods))
+	for _, pod := range pods {
+		names.Add(pod.Name)
+	}
+	return names, nil
+}
+
+// enqueueNamedPortNetworkPolicies refreshes the policies that name a port when
+// a pod that declares named ports comes or goes, which changes what a name means.
+func (c *Controller) enqueueNamedPortNetworkPolicies(pod *corev1.Pod) {
+	if len(namedContainerPorts(pod)) == 0 {
+		return
+	}
+	nps, err := c.npsLister.NetworkPolicies(pod.Namespace).List(labels.Everything())
+	if err != nil {
+		utilruntime.HandleError(fmt.Errorf("failed to list network policies: %w", err))
+		return
+	}
+	for _, np := range nps {
+		if networkPolicyHasNamedPort(np) {
+			c.updateNpQueue.Add(cache.MetaObjectToName(np).String())
+		}
+	}
+}
+
+func networkPolicyHasNamedPort(policy *netv1.NetworkPolicy) bool {
+	var ports []netv1.NetworkPolicyPort
+	for _, rule := range policy.Spec.Ingress {
+		ports = append(ports, rule.Ports...)
+	}
+	for _, rule := range policy.Spec.Egress {
+		ports = append(ports, rule.Ports...)
+	}
+	return slices.ContainsFunc(ports, func(port netv1.NetworkPolicyPort) bool {
+		return port.Port != nil && port.Port.Type == intstr.String
+	})
+}
+
 func (c *Controller) podMatchNetworkPolicies(pod *corev1.Pod) []string {
 	podNs, err := c.namespacesLister.Get(pod.Namespace)
 	if err != nil {
@@ -799,9 +855,6 @@ func isNamespaceMatchNetworkPolicy(ns *corev1.Namespace, policy *netv1.NetworkPo
 		for _, npp := range npr.From {
 			if npp.NamespaceSelector != nil {
 				nsSel, _ := metav1.LabelSelectorAsSelector(npp.NamespaceSelector)
-				if ns.Labels == nil {
-					ns.Labels = map[string]string{}
-				}
 				if nsSel.Matches(labels.Set(ns.Labels)) {
 					return true
 				}
@@ -813,9 +866,6 @@ func isNamespaceMatchNetworkPolicy(ns *corev1.Namespace, policy *netv1.NetworkPo
 		for _, npp := range npr.To {
 			if npp.NamespaceSelector != nil {
 				nsSel, _ := metav1.LabelSelectorAsSelector(npp.NamespaceSelector)
-				if ns.Labels == nil {
-					ns.Labels = map[string]string{}
-				}
 				if nsSel.Matches(labels.Set(ns.Labels)) {
 					return true
 				}

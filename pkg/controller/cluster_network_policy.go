@@ -152,7 +152,7 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 	}
 
 	for index, rule := range cnp.Spec.Ingress {
-		v4AddressSetName, as4len, v6AddressSetName, as6len, err := c.generateCnpIngressAddressSet(cnpName, pgName, rule, index)
+		v4AddressSetName, _, v6AddressSetName, _, err := c.generateCnpIngressAddressSet(cnpName, pgName, rule, index)
 		if err != nil {
 			err := fmt.Errorf("failed to generate ingress address set for cnp %s: %w", cnp.Name, err)
 			klog.Error(err)
@@ -167,21 +167,16 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 			rulePorts = *rule.Ports
 		}
 
-		if as4len != 0 {
-			aclName := getCnpACLName(cnpName, fabricv1.ProtocolIPv4, "ingress", index)
-			ops, err := c.OVNNbClient.UpdateCnpRuleACLOps(pgName, v4AddressSetName, fabricv1.ProtocolIPv4, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, rulePorts, true, cnpACLTier)
+		// The ACL exists even without peers: a later label change only fills
+		// the address set.
+		for _, set := range []struct{ name, protocol string }{
+			{v4AddressSetName, fabricv1.ProtocolIPv4},
+			{v6AddressSetName, fabricv1.ProtocolIPv6},
+		} {
+			aclName := getCnpACLName(cnpName, set.protocol, "ingress", index)
+			ops, err := c.OVNNbClient.UpdateCnpRuleACLOps(pgName, set.name, set.protocol, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, rulePorts, true, cnpACLTier)
 			if err != nil {
-				klog.Errorf("failed to add v4 ingress acls for cnp %s: %v", key, err)
-				return err
-			}
-			ingressACLOps = append(ingressACLOps, ops...)
-		}
-
-		if as6len != 0 {
-			aclName := getCnpACLName(cnpName, fabricv1.ProtocolIPv6, "ingress", index)
-			ops, err := c.OVNNbClient.UpdateCnpRuleACLOps(pgName, v6AddressSetName, fabricv1.ProtocolIPv6, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, rulePorts, true, cnpACLTier)
-			if err != nil {
-				klog.Errorf("failed to add v6 ingress acls for cnp %s: %v", cnp.Name, err)
+				klog.Errorf("failed to add %s ingress acls for cnp %s: %v", set.protocol, key, err)
 				return err
 			}
 			ingressACLOps = append(ingressACLOps, ops...)
@@ -203,10 +198,8 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 
 	c.domainResolver.setPolicyDomains(cnpName, getCnpDomainsNames(cnp))
 
-	hasDomainNames := hasCnpDomainNames(cnp)
-
 	for index, rule := range cnp.Spec.Egress {
-		v4AddressSetName, as4len, v6AddressSetName, as6len, err := c.generateCnpEgressAddressSet(cnpName, pgName, rule, index)
+		v4AddressSetName, _, v6AddressSetName, _, err := c.generateCnpEgressAddressSet(cnpName, pgName, rule, index)
 		if err != nil {
 			err := fmt.Errorf("failed to generate egress address set for cnp %s: %w", cnp.Name, err)
 			klog.Error(err)
@@ -221,21 +214,16 @@ func (c *Controller) handleAddCnp(key string) (err error) {
 			rulePorts = *rule.Ports
 		}
 
-		if as4len != 0 || hasDomainNames {
-			aclName := getCnpACLName(cnpName, fabricv1.ProtocolIPv4, "egress", index)
-			ops, err := c.OVNNbClient.UpdateCnpRuleACLOps(pgName, v4AddressSetName, fabricv1.ProtocolIPv4, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, rulePorts, false, cnpACLTier)
+		// The ACL exists even without peers: a later label change only fills
+		// the address set.
+		for _, set := range []struct{ name, protocol string }{
+			{v4AddressSetName, fabricv1.ProtocolIPv4},
+			{v6AddressSetName, fabricv1.ProtocolIPv6},
+		} {
+			aclName := getCnpACLName(cnpName, set.protocol, "egress", index)
+			ops, err := c.OVNNbClient.UpdateCnpRuleACLOps(pgName, set.name, set.protocol, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, rulePorts, false, cnpACLTier)
 			if err != nil {
-				klog.Errorf("failed to add v4 egress acls for cnp %s: %v", key, err)
-				return err
-			}
-			egressACLOps = append(egressACLOps, ops...)
-		}
-
-		if as6len != 0 || hasDomainNames {
-			aclName := getCnpACLName(cnpName, fabricv1.ProtocolIPv6, "egress", index)
-			ops, err := c.OVNNbClient.UpdateCnpRuleACLOps(pgName, v6AddressSetName, fabricv1.ProtocolIPv6, aclName, aclPriority, getCnpACLAction(rule.Action), logActions, rulePorts, false, cnpACLTier)
-			if err != nil {
-				klog.Errorf("failed to add v6 egress acls for cnp %s: %v", key, err)
+				klog.Errorf("failed to add %s egress acls for cnp %s: %v", set.protocol, key, err)
 				return err
 			}
 			egressACLOps = append(egressACLOps, ops...)

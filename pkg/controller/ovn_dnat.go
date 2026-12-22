@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -17,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -91,6 +94,9 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 				return err
 			}
 		}
+		return nil
+	}
+	if !cachedDnat.DeletionTimestamp.IsZero() {
 		return nil
 	}
 	klog.Infof("handle add dnat %s", key)
@@ -176,7 +182,7 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 		klog.Error(err)
 		return err
 	}
-	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, "", key); err != nil {
+	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, cachedDnat.Spec.Protocol, "", cachedDnat); err != nil {
 		klog.Errorf("failed to create dnat %s, %v", cachedDnat.Name, err)
 		return err
 	}
@@ -188,6 +194,16 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 	if protocol == "" {
 		err := fmt.Errorf("failed to create dnat %s, no protocol", cachedDnat.Name)
 		klog.Error(err)
+		return err
+	}
+
+	// record what is about to be created first, so a delete after a partial failure removes it
+	if err := c.handleAddOvnDnatFinalizer(cachedDnat); err != nil {
+		klog.Errorf("failed to add finalizer for ovn dnat %s, %v", cachedDnat.Name, err)
+		return err
+	}
+	if err = c.patchOvnDnatStatus(key, vpcName, v4Eip, v6Eip, internalV4Ip, internalV6Ip, false); err != nil {
+		klog.Errorf("failed to record nat status for dnat %s, %v", key, err)
 		return err
 	}
 
@@ -203,11 +219,6 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 			return err
 		}
 	}
-	if err := c.handleAddOvnDnatFinalizer(cachedDnat); err != nil {
-		klog.Errorf("failed to add finalizer for ovn dnat %s, %v", cachedDnat.Name, err)
-		return err
-	}
-
 	if err = c.natLabelAndAnnoOvnEip(eipName, cachedDnat.Name, vpcName); err != nil {
 		klog.Errorf("failed to label dnat '%s' in eip %s, %v", cachedDnat.Name, eipName, err)
 		return err
@@ -239,19 +250,9 @@ func (c *Controller) handleDelOvnDnatRule(key string) error {
 		return err
 	}
 	if cachedDnat.Status.Vpc != "" {
-		if cachedDnat.Status.V4Eip != "" && cachedDnat.Status.ExternalPort != "" {
-			if err = c.DelDnatRule(cachedDnat.Status.Vpc, cachedDnat.Name,
-				cachedDnat.Status.V4Eip, cachedDnat.Status.ExternalPort); err != nil {
-				klog.Errorf("failed to delete v4 dnat %s, %v", key, err)
-				return err
-			}
-		}
-		if cachedDnat.Status.V6Eip != "" && cachedDnat.Status.ExternalPort != "" {
-			if err = c.DelDnatRule(cachedDnat.Status.Vpc, cachedDnat.Name,
-				cachedDnat.Status.V6Eip, cachedDnat.Status.ExternalPort); err != nil {
-				klog.Errorf("failed to delete v6 dnat %s, %v", key, err)
-				return err
-			}
+		if err = c.delOvnDnatVips(cachedDnat); err != nil {
+			klog.Errorf("failed to delete dnat %s, %v", key, err)
+			return err
 		}
 	} else {
 		err := fmt.Errorf("failed to delete dnat %s, no vpc", cachedDnat.Name)
@@ -288,19 +289,9 @@ func (c *Controller) handleUpdateOvnDnatRule(key string) error {
 			return nil
 		}
 
-		if cachedDnat.Status.V4Eip != "" && cachedDnat.Status.ExternalPort != "" {
-			if err = c.DelDnatRule(cachedDnat.Status.Vpc, cachedDnat.Name,
-				cachedDnat.Status.V4Eip, cachedDnat.Status.ExternalPort); err != nil {
-				klog.Errorf("failed to delete v4 dnat %s, %v", key, err)
-				return err
-			}
-		}
-		if cachedDnat.Status.V6Eip != "" && cachedDnat.Status.ExternalPort != "" {
-			if err = c.DelDnatRule(cachedDnat.Status.Vpc, cachedDnat.Name,
-				cachedDnat.Status.V6Eip, cachedDnat.Status.ExternalPort); err != nil {
-				klog.Errorf("failed to delete v6 dnat %s, %v", key, err)
-				return err
-			}
+		if err = c.delOvnDnatVips(cachedDnat); err != nil {
+			klog.Errorf("failed to delete dnat %s, %v", key, err)
+			return err
 		}
 
 		if err = c.handleDelOvnDnatFinalizer(cachedDnat); err != nil {
@@ -416,7 +407,7 @@ func (c *Controller) handleUpdateOvnDnatRule(key string) error {
 		klog.Error(err)
 		return err
 	}
-	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, "", key); err != nil {
+	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, cachedDnat.Spec.Protocol, "", cachedDnat); err != nil {
 		klog.Errorf("failed to update dnat %s, %v", cachedDnat.Name, err)
 		return err
 	}
@@ -547,7 +538,7 @@ func (c *Controller) patchOvnDnatStatus(key, vpcName, v4Eip, v6Eip, internalV4Ip
 		dnat.Status.InternalPort = dnat.Spec.InternalPort
 		changed = true
 	}
-	if ready && dnat.Spec.ExternalPort != "" && dnat.Status.ExternalPort != dnat.Spec.ExternalPort {
+	if dnat.Spec.ExternalPort != "" && dnat.Status.ExternalPort != dnat.Spec.ExternalPort {
 		dnat.Status.ExternalPort = dnat.Spec.ExternalPort
 		changed = true
 	}
@@ -616,6 +607,55 @@ func (c *Controller) DelDnatRule(vpcName, dnatName, externalIP, externalPort str
 	}
 
 	return nil
+}
+
+// delOvnDnatVips accepts a load balancer or a router that is already gone: the status is recorded
+// before the rule is created.
+func (c *Controller) delOvnDnatVips(dnat *fabricv1.OvnDnatRule) error {
+	lbExists, err := c.OVNNbClient.LoadBalancerExists(dnat.Name)
+	if err != nil || !lbExists {
+		return err
+	}
+	lrExists, err := c.OVNNbClient.LogicalRouterExists(dnat.Status.Vpc)
+	if err != nil {
+		return err
+	}
+	for _, eip := range []string{dnat.Status.V4Eip, dnat.Status.V6Eip} {
+		if eip == "" || dnat.Status.ExternalPort == "" {
+			continue
+		}
+		if lrExists {
+			err = c.DelDnatRule(dnat.Status.Vpc, dnat.Name, eip, dnat.Status.ExternalPort)
+		} else {
+			err = c.OVNNbClient.LoadBalancerDeleteVip(dnat.Name, net.JoinHostPort(eip, dnat.Status.ExternalPort), true)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return c.deleteEmptyDnatLoadBalancer(dnat.Name)
+}
+
+// deleteEmptyDnatLoadBalancer removes the row of a deleted rule, which a later rule of the same
+// name would otherwise reuse with its old protocol.
+func (c *Controller) deleteEmptyDnatLoadBalancer(name string) error {
+	vpcs, err := c.vpcsLister.List(labels.Everything())
+	if err != nil {
+		return err
+	}
+	// a rule may be named like a VPC load balancer, which is often empty and has to stay
+	for _, vpc := range vpcs {
+		lbs := c.GenVpcLoadBalancer(vpc.Name)
+		if slices.Contains([]string{
+			lbs.TCPLoadBalancer, lbs.TCPSessLoadBalancer, lbs.UDPLoadBalancer,
+			lbs.UDPSessLoadBalancer, lbs.SctpLoadBalancer, lbs.SctpSessLoadBalancer,
+		}, name) {
+			return nil
+		}
+	}
+	return c.OVNNbClient.DeleteLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
+		return lb.Name == name && lb.ExternalIDs["vendor"] == util.VendorTag && len(lb.Vips) == 0
+	})
 }
 
 func (c *Controller) syncOvnDnatFinalizer(cl client.Client) error {

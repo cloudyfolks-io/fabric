@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
@@ -224,4 +225,14 @@ func TestInitLB_SkipsCtFlushForSessionAffinityUDP(t *testing.T) {
 			require.NoError(t, ctrl.initLB(lbName, tt.protocol, tt.sessionAffinity))
 		})
 	}
+}
+
+func TestInitOVNMigratesSgBaseACLPriority(t *testing.T) {
+	fc := newFakeController(t)
+	migrateErr := errors.New("migration failed")
+	fc.mockOvnClient.EXPECT().MigrateVendorExternalIDs().Return(nil)
+	fc.mockOvnClient.EXPECT().MigrateACLTier().Return(nil)
+	fc.mockOvnClient.EXPECT().MigrateSgBaseACLPriority().Return(migrateErr)
+
+	require.ErrorIs(t, fc.fakeController.InitOVN(), migrateErr)
 }

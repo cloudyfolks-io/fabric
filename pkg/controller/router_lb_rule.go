@@ -132,7 +132,11 @@ func (c *Controller) enqueueDeleteRouterLBRule(obj any) {
 	c.delRouterLBRuleQueue.Add(newRouterLBRuleInfo(rlr))
 }
 
-func (c *Controller) checkEipPortConflict(eipName, portStr, excludeRlr, excludeDnat string) error {
+// checkEipPortConflict rejects a port that a RouterLBRule, or an OvnDnatRule of the same protocol,
+// already uses on the EIP. dnat is the OvnDnatRule being checked, nil for any other user.
+func (c *Controller) checkEipPortConflict(eipName, portStr, protocol, excludeRlr string, dnat *fabricv1.OvnDnatRule) error {
+	portStr = canonicalPort(portStr)
+
 	rlrs, err := c.routerLBRuleLister.List(labels.Everything())
 	if err != nil {
 		return err
@@ -148,18 +152,72 @@ func (c *Controller) checkEipPortConflict(eipName, portStr, excludeRlr, excludeD
 		}
 	}
 
-	dnats, err := c.ovnDnatRulesLister.List(labels.SelectorFromSet(labels.Set{
-		util.VpcDnatEPortLabel: portStr,
-	}))
-	if err != nil && !k8serrors.IsNotFound(err) {
+	dnats, err := c.ovnDnatRulesLister.List(labels.Everything())
+	if err != nil {
 		return err
 	}
 	for _, d := range dnats {
-		if d.Name != excludeDnat && d.Spec.OvnEip == eipName {
-			return fmt.Errorf("eip %s port %s already used by OvnDnatRule %s", eipName, portStr, d.Name)
+		if d.Spec.OvnEip != eipName || canonicalPort(d.Spec.ExternalPort) != portStr ||
+			!strings.EqualFold(portProtocol(d.Spec.Protocol), portProtocol(protocol)) {
+			continue
+		}
+		if ovnDnatHoldsPort(d, dnat) {
+			return fmt.Errorf("eip %s port %s/%s already used by OvnDnatRule %s", eipName, portStr, portProtocol(protocol), d.Name)
 		}
 	}
 	return nil
+}
+
+func canonicalPort(port string) string {
+	value, err := strconv.Atoi(port)
+	if err != nil {
+		return port
+	}
+	return strconv.Itoa(value)
+}
+
+func portProtocol(protocol string) string {
+	if protocol == "" {
+		return "tcp"
+	}
+	return strings.ToLower(protocol)
+}
+
+// ovnDnatHoldsPort reports whether other takes precedence over current for their EIP port. A
+// ready rule holds it. Otherwise one that is partly programmed goes first, then the older one, then
+// the lower name, so that exactly one is rejected. current is nil when the contender is not an
+// OvnDnatRule.
+func ovnDnatHoldsPort(other, current *fabricv1.OvnDnatRule) bool {
+	if current != nil && other.Name == current.Name {
+		return false
+	}
+	if other.Status.Ready {
+		return true
+	}
+	started := other.Status.V4Eip != "" || other.Status.V6Eip != ""
+	if current == nil {
+		return started
+	}
+	if current.Status.Ready {
+		return false
+	}
+	if currentStarted := current.Status.V4Eip != "" || current.Status.V6Eip != ""; started != currentStarted {
+		return started
+	}
+	if !started && (!other.DeletionTimestamp.IsZero() || !ovnDnatSpecComplete(other)) {
+		return false
+	}
+	if !other.CreationTimestamp.Equal(&current.CreationTimestamp) {
+		return other.CreationTimestamp.Before(&current.CreationTimestamp)
+	}
+	return other.Name < current.Name
+}
+
+// ovnDnatSpecComplete reports whether the spec has all that programming the rule needs.
+func ovnDnatSpecComplete(dnat *fabricv1.OvnDnatRule) bool {
+	spec := dnat.Spec
+	return spec.Protocol != "" && spec.InternalPort != "" &&
+		(spec.IPName != "" || (spec.Vpc != "" && (spec.V4Ip != "" || spec.V6Ip != "")))
 }
 
 func backendSubnetGateway(subnets []*fabricv1.Subnet, backendIPs []string) string {
@@ -373,7 +431,7 @@ func (c *Controller) handleAddOrUpdateRouterLBRule(key string) error {
 	}
 
 	for _, port := range rlr.Spec.Ports {
-		if err = c.checkEipPortConflict(rlr.Spec.OvnEip, strconv.Itoa(int(port.Port)), rlr.Name, ""); err != nil {
+		if err = c.checkEipPortConflict(rlr.Spec.OvnEip, strconv.Itoa(int(port.Port)), port.Protocol, rlr.Name, nil); err != nil {
 			klog.Errorf("RouterLBRule %s port conflict: %v", key, err)
 			return err
 		}

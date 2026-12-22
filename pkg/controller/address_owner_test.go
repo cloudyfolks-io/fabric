@@ -153,6 +153,7 @@ func TestReconcileAllocateSubnetsRefusesAddressOfAnotherController(t *testing.T)
 			portName := ovs.PodNameToPortName(pod.Name, pod.Namespace, util.OvnProvider)
 			fc.mockOvnClient.EXPECT().ReconcilePortDHCPOptions(subnet.Name, portName, gomock.Any(), subnet.Spec.CIDRBlock, "", "", "", 0).Return(&ovs.DHCPOptionsUUIDs{}, false, nil)
 			var created string
+			fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(gomock.Any(), true).Return(nil, nil)
 			fc.mockOvnClient.EXPECT().CreateLogicalSwitchPort(subnet.Name, portName, gomock.Any(), gomock.Any(), pod.Name, pod.Namespace, false, "", "", false, gomock.Any(), util.DefaultVpc).
 				DoAndReturn(func(_, _, ip, _, _, _ string, _ bool, _, _ string, _ bool, _ *ovs.DHCPOptionsUUIDs, _ string) error {
 					created = ip

@@ -1494,6 +1494,20 @@ func (mr *MockLogicalSwitchPortMockRecorder) ResetLogicalSwitchPortMigrateOption
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockLogicalSwitchPort)(nil).ResetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName, migratedFail)
 }
 
+// SetGatewayLogicalSwitchPortGarp mocks base method.
+func (m *MockLogicalSwitchPort) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
+func (mr *MockLogicalSwitchPortMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
+}
+
 // SetLogicalSwitchPortActivationStrategy mocks base method.
 func (m *MockLogicalSwitchPort) SetLogicalSwitchPortActivationStrategy(lspName, chassis string) error {
 	m.ctrl.T.Helper()
@@ -1578,20 +1592,6 @@ func (mr *MockLogicalSwitchPortMockRecorder) SetLogicalSwitchPortMigrateOptions(
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName)
 }
 
-// SetGatewayLogicalSwitchPortGarp mocks base method.
-func (m *MockLogicalSwitchPort) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
-func (mr *MockLogicalSwitchPortMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
-}
-
 // SetLogicalSwitchPortNatAddresses mocks base method.
 func (m *MockLogicalSwitchPort) SetLogicalSwitchPortNatAddresses(lspName, natAddresses string) error {
 	m.ctrl.T.Helper()
@@ -1665,6 +1665,20 @@ func (m *MockLogicalSwitchPort) SetLogicalSwitchPortsSecurityGroup(sgName, op st
 func (mr *MockLogicalSwitchPortMockRecorder) SetLogicalSwitchPortsSecurityGroup(sgName, op any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortsSecurityGroup", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetLogicalSwitchPortsSecurityGroup), sgName, op)
+}
+
+// SetVirtualLogicalSwitchPortAddresses mocks base method.
+func (m *MockLogicalSwitchPort) SetVirtualLogicalSwitchPortAddresses(lspName, addresses string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetVirtualLogicalSwitchPortAddresses", lspName, addresses)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetVirtualLogicalSwitchPortAddresses indicates an expected call of SetVirtualLogicalSwitchPortAddresses.
+func (mr *MockLogicalSwitchPortMockRecorder) SetVirtualLogicalSwitchPortAddresses(lspName, addresses any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetVirtualLogicalSwitchPortAddresses", reflect.TypeOf((*MockLogicalSwitchPort)(nil).SetVirtualLogicalSwitchPortAddresses), lspName, addresses)
 }
 
 // SetVirtualLogicalSwitchPortVirtualParents mocks base method.
@@ -1871,21 +1885,6 @@ func (mr *MockLoadBalancerMockRecorder) LoadBalancerDeleteVip(lbName, vip, ignor
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDeleteVip", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerDeleteVip), lbName, vip, ignoreHealthCheck)
 }
 
-// LoadBalancerExists mocks base method.
-func (m *MockLoadBalancer) LoadBalancerExists(lbName string) (bool, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadBalancerExists", lbName)
-	ret0, _ := ret[0].(bool)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// LoadBalancerExists indicates an expected call of LoadBalancerExists.
-func (mr *MockLoadBalancerMockRecorder) LoadBalancerExists(lbName any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerExists", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerExists), lbName)
-}
-
 // LoadBalancerDetachDuplicateHealthChecks mocks base method.
 func (m *MockLoadBalancer) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
 	m.ctrl.T.Helper()
@@ -1899,6 +1898,21 @@ func (m *MockLoadBalancer) LoadBalancerDetachDuplicateHealthChecks(lbName string
 func (mr *MockLoadBalancerMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
+}
+
+// LoadBalancerExists mocks base method.
+func (m *MockLoadBalancer) LoadBalancerExists(lbName string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerExists", lbName)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerExists indicates an expected call of LoadBalancerExists.
+func (mr *MockLoadBalancerMockRecorder) LoadBalancerExists(lbName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerExists", reflect.TypeOf((*MockLoadBalancer)(nil).LoadBalancerExists), lbName)
 }
 
 // LoadBalancerReleaseVip mocks base method.
@@ -2433,6 +2447,20 @@ func (m *MockACL) MigrateACLTier() error {
 func (mr *MockACLMockRecorder) MigrateACLTier() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateACLTier", reflect.TypeOf((*MockACL)(nil).MigrateACLTier))
+}
+
+// MigrateSgBaseACLPriority mocks base method.
+func (m *MockACL) MigrateSgBaseACLPriority() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MigrateSgBaseACLPriority")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MigrateSgBaseACLPriority indicates an expected call of MigrateSgBaseACLPriority.
+func (mr *MockACLMockRecorder) MigrateSgBaseACLPriority() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateSgBaseACLPriority", reflect.TypeOf((*MockACL)(nil).MigrateSgBaseACLPriority))
 }
 
 // SGLostACL mocks base method.
@@ -5350,6 +5378,21 @@ func (mr *MockNbClientMockRecorder) LoadBalancerDeleteVip(lbName, vip, ignoreHea
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDeleteVip", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerDeleteVip), lbName, vip, ignoreHealthCheck)
 }
 
+// LoadBalancerDetachDuplicateHealthChecks mocks base method.
+func (m *MockNbClient) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LoadBalancerDetachDuplicateHealthChecks", lbName)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LoadBalancerDetachDuplicateHealthChecks indicates an expected call of LoadBalancerDetachDuplicateHealthChecks.
+func (mr *MockNbClientMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
+}
+
 // LoadBalancerExists mocks base method.
 func (m *MockNbClient) LoadBalancerExists(lbName string) (bool, error) {
 	m.ctrl.T.Helper()
@@ -5378,21 +5421,6 @@ func (m *MockNbClient) LoadBalancerHealthCheckExists(lbName, vip string) (bool, 
 func (mr *MockNbClientMockRecorder) LoadBalancerHealthCheckExists(lbName, vip any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerHealthCheckExists", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerHealthCheckExists), lbName, vip)
-}
-
-// LoadBalancerDetachDuplicateHealthChecks mocks base method.
-func (m *MockNbClient) LoadBalancerDetachDuplicateHealthChecks(lbName string) (int, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LoadBalancerDetachDuplicateHealthChecks", lbName)
-	ret0, _ := ret[0].(int)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// LoadBalancerDetachDuplicateHealthChecks indicates an expected call of LoadBalancerDetachDuplicateHealthChecks.
-func (mr *MockNbClientMockRecorder) LoadBalancerDetachDuplicateHealthChecks(lbName any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadBalancerDetachDuplicateHealthChecks", reflect.TypeOf((*MockNbClient)(nil).LoadBalancerDetachDuplicateHealthChecks), lbName)
 }
 
 // LoadBalancerReleaseVip mocks base method.
@@ -5592,6 +5620,20 @@ func (m *MockNbClient) MigrateACLTier() error {
 func (mr *MockNbClientMockRecorder) MigrateACLTier() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateACLTier", reflect.TypeOf((*MockNbClient)(nil).MigrateACLTier))
+}
+
+// MigrateSgBaseACLPriority mocks base method.
+func (m *MockNbClient) MigrateSgBaseACLPriority() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MigrateSgBaseACLPriority")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MigrateSgBaseACLPriority indicates an expected call of MigrateSgBaseACLPriority.
+func (mr *MockNbClientMockRecorder) MigrateSgBaseACLPriority() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigrateSgBaseACLPriority", reflect.TypeOf((*MockNbClient)(nil).MigrateSgBaseACLPriority))
 }
 
 // MigrateVendorExternalIDs mocks base method.
@@ -5794,6 +5836,20 @@ func (mr *MockNbClientMockRecorder) SetAzName(azName any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAzName", reflect.TypeOf((*MockNbClient)(nil).SetAzName), azName)
 }
 
+// SetGatewayLogicalSwitchPortGarp mocks base method.
+func (m *MockNbClient) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
+func (mr *MockNbClientMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockNbClient)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
+}
+
 // SetICAutoRoute mocks base method.
 func (m *MockNbClient) SetICAutoRoute(enable bool, blackList []string) error {
 	m.ctrl.T.Helper()
@@ -5974,20 +6030,6 @@ func (m *MockNbClient) SetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, 
 func (mr *MockNbClientMockRecorder) SetLogicalSwitchPortMigrateOptions(lspName, srcNodeName, targetNodeName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalSwitchPortMigrateOptions", reflect.TypeOf((*MockNbClient)(nil).SetLogicalSwitchPortMigrateOptions), lspName, srcNodeName, targetNodeName)
-}
-
-// SetGatewayLogicalSwitchPortGarp mocks base method.
-func (m *MockNbClient) SetGatewayLogicalSwitchPortGarp(lspName string, announce bool) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetGatewayLogicalSwitchPortGarp", lspName, announce)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// SetGatewayLogicalSwitchPortGarp indicates an expected call of SetGatewayLogicalSwitchPortGarp.
-func (mr *MockNbClientMockRecorder) SetGatewayLogicalSwitchPortGarp(lspName, announce any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetGatewayLogicalSwitchPortGarp", reflect.TypeOf((*MockNbClient)(nil).SetGatewayLogicalSwitchPortGarp), lspName, announce)
 }
 
 // SetLogicalSwitchPortNatAddresses mocks base method.
@@ -6189,6 +6231,20 @@ func (m *MockNbClient) SetUseCtInvMatch() error {
 func (mr *MockNbClientMockRecorder) SetUseCtInvMatch() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetUseCtInvMatch", reflect.TypeOf((*MockNbClient)(nil).SetUseCtInvMatch))
+}
+
+// SetVirtualLogicalSwitchPortAddresses mocks base method.
+func (m *MockNbClient) SetVirtualLogicalSwitchPortAddresses(lspName, addresses string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetVirtualLogicalSwitchPortAddresses", lspName, addresses)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetVirtualLogicalSwitchPortAddresses indicates an expected call of SetVirtualLogicalSwitchPortAddresses.
+func (mr *MockNbClientMockRecorder) SetVirtualLogicalSwitchPortAddresses(lspName, addresses any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetVirtualLogicalSwitchPortAddresses", reflect.TypeOf((*MockNbClient)(nil).SetVirtualLogicalSwitchPortAddresses), lspName, addresses)
 }
 
 // SetVirtualLogicalSwitchPortVirtualParents mocks base method.

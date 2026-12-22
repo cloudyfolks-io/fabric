@@ -518,16 +518,19 @@ func Test_checkEipPortConflict(t *testing.T) {
 		},
 	}
 	existingDnat := &fabricv1.OvnDnatRule{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "existing-dnat",
-			Labels: map[string]string{util.VpcDnatEPortLabel: "443"},
-		},
-		Spec: fabricv1.OvnDnatRuleSpec{OvnEip: "eip1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "existing-dnat"},
+		Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "443", Protocol: "tcp"},
+		Status:     fabricv1.OvnDnatRuleStatus{V4Eip: "10.0.0.1"},
+	}
+	paddedDnat := &fabricv1.OvnDnatRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "padded-dnat"},
+		Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip3", ExternalPort: "080", Protocol: "tcp"},
+		Status:     fabricv1.OvnDnatRuleStatus{V4Eip: "10.0.0.2"},
 	}
 
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		RouterLBRules: []*fabricv1.RouterLBRule{existingRlr},
-		OvnDnatRules:  []*fabricv1.OvnDnatRule{existingDnat},
+		OvnDnatRules:  []*fabricv1.OvnDnatRule{existingDnat, paddedDnat},
 	})
 	require.NoError(t, err)
 	ctrl := fc.fakeController
@@ -536,8 +539,9 @@ func Test_checkEipPortConflict(t *testing.T) {
 		name        string
 		eip         string
 		port        string
+		protocol    string
 		excludeRlr  string
-		excludeDnat string
+		excludeDnat *fabricv1.OvnDnatRule
 		wantErr     bool
 	}{
 		{
@@ -569,8 +573,28 @@ func Test_checkEipPortConflict(t *testing.T) {
 			name:        "DNAT exclusion skips own DNAT",
 			eip:         "eip1",
 			port:        "443",
-			excludeDnat: "existing-dnat",
+			excludeDnat: existingDnat,
 			wantErr:     false,
+		},
+		{
+			name:     "protocol comparison ignores case",
+			eip:      "eip1",
+			port:     "443",
+			protocol: "TCP",
+			wantErr:  true,
+		},
+		{
+			name:     "another protocol does not conflict with OvnDnatRule",
+			eip:      "eip1",
+			port:     "443",
+			protocol: "UDP",
+			wantErr:  false,
+		},
+		{
+			name:    "OvnDnatRule port is compared as a number",
+			eip:     "eip3",
+			port:    "80",
+			wantErr: true,
 		},
 		{
 			name:    "different port no conflict",
@@ -588,7 +612,7 @@ func Test_checkEipPortConflict(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ctrl.checkEipPortConflict(tt.eip, tt.port, tt.excludeRlr, tt.excludeDnat)
+			err := ctrl.checkEipPortConflict(tt.eip, tt.port, tt.protocol, tt.excludeRlr, tt.excludeDnat)
 			if tt.wantErr {
 				assert.Error(t, err)
 			} else {
@@ -596,6 +620,22 @@ func Test_checkEipPortConflict(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_checkEipPortConflictBetweenPendingOvnDnatRules(t *testing.T) {
+	rule := func(name string) *fabricv1.OvnDnatRule {
+		return &fabricv1.OvnDnatRule{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "80", InternalPort: "80", Protocol: "tcp", Vpc: "vpc", V4Ip: "10.0.0.2"},
+		}
+	}
+	first, second := rule("dnat-a"), rule("dnat-b")
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{OvnDnatRules: []*fabricv1.OvnDnatRule{first, second}})
+	require.NoError(t, err)
+
+	require.NoError(t, fc.fakeController.checkEipPortConflict("eip1", "80", "tcp", "", first))
+	require.ErrorContains(t, fc.fakeController.checkEipPortConflict("eip1", "80", "tcp", "", second), "dnat-a")
+	require.NoError(t, fc.fakeController.checkEipPortConflict("eip1", "80", "tcp", "", nil))
 }
 
 func Test_handleAddOrUpdateRouterLBRule(t *testing.T) {
@@ -825,11 +865,9 @@ func Test_handleAddOrUpdateRouterLBRule(t *testing.T) {
 
 	t.Run("port conflict with OvnDnatRule returns error", func(t *testing.T) {
 		dnat := &fabricv1.OvnDnatRule{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "existing-dnat",
-				Labels: map[string]string{util.VpcDnatEPortLabel: "443"},
-			},
-			Spec: fabricv1.OvnDnatRuleSpec{OvnEip: "eip1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "existing-dnat"},
+			Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "443", Protocol: "tcp"},
+			Status:     fabricv1.OvnDnatRuleStatus{V4Eip: "10.0.0.1"},
 		}
 		rlr := makeRlr("rlr1", "eip1", "vpc1", []fabricv1.RouterLBRulePort{{Port: 443}})
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
@@ -1086,4 +1124,42 @@ func Test_enqueueUpdateRouterLBRule_isRecreate(t *testing.T) {
 			assert.Equal(t, tt.wantIsRecreate, info.IsRecreate)
 		})
 	}
+}
+
+func Test_ovnDnatHoldsPort(t *testing.T) {
+	rule := func(name string, age int, mutate ...func(*fabricv1.OvnDnatRule)) *fabricv1.OvnDnatRule {
+		r := &fabricv1.OvnDnatRule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.Unix(int64(100-age), 0)},
+			Spec:       fabricv1.OvnDnatRuleSpec{OvnEip: "eip1", ExternalPort: "80", InternalPort: "80", Protocol: "tcp", Vpc: "vpc", V4Ip: "10.0.0.2"},
+		}
+		for _, m := range mutate {
+			m(r)
+		}
+		return r
+	}
+	started := func(r *fabricv1.OvnDnatRule) { r.Status.V4Eip = "192.0.2.1" }
+	ready := func(r *fabricv1.OvnDnatRule) { started(r); r.Status.Ready = true }
+
+	// exactly one of two half programmed rules gets the port
+	old, young := rule("old", 2, started), rule("young", 1, started)
+	require.True(t, ovnDnatHoldsPort(old, young))
+	require.False(t, ovnDnatHoldsPort(young, old))
+
+	// a ready rule wins over an older half programmed one
+	old, young = rule("old", 2, started), rule("young", 1, ready)
+	require.True(t, ovnDnatHoldsPort(young, old))
+	require.False(t, ovnDnatHoldsPort(old, young))
+
+	// an older rule which its spec can never program does not block
+	for _, broken := range []func(*fabricv1.OvnDnatRule){
+		func(r *fabricv1.OvnDnatRule) { r.Spec.Protocol = "" },
+		func(r *fabricv1.OvnDnatRule) { r.Spec.InternalPort = "" },
+		func(r *fabricv1.OvnDnatRule) { r.Spec.V4Ip = "" },
+		func(r *fabricv1.OvnDnatRule) { r.Spec.Vpc = "" },
+	} {
+		require.False(t, ovnDnatHoldsPort(rule("old", 2, broken), rule("young", 1)))
+	}
+	// one that takes its address from an IP can be programmed later
+	byIPName := rule("old", 2, func(r *fabricv1.OvnDnatRule) { r.Spec.V4Ip, r.Spec.Vpc, r.Spec.IPName = "", "", "web.default" })
+	require.True(t, ovnDnatHoldsPort(byIPName, rule("young", 1)))
 }

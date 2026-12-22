@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -512,30 +513,9 @@ func (csh cniServerHandler) configureContainerNic(podName, podNamespace, nicName
 			}
 		}
 
-		for _, r := range routes {
-			var dst *net.IPNet
-			if r.Destination != "" {
-				if _, dst, err = net.ParseCIDR(r.Destination); err != nil {
-					klog.Errorf("invalid route destination %s: %v", r.Destination, err)
-					continue
-				}
-			}
-
-			var gw net.IP
-			if r.Gateway != "" {
-				if gw = net.ParseIP(r.Gateway); gw == nil {
-					klog.Errorf("invalid route gateway %s", r.Gateway)
-					continue
-				}
-			}
-
-			route := &netlink.Route{
-				Dst:       dst,
-				Gw:        gw,
-				LinkIndex: containerLink.Attrs().Index,
-			}
-			if err = netlink.RouteReplace(route); err != nil {
-				klog.Errorf("failed to add route %+v: %v", r, err)
+		for _, route := range podNicRoutes(routes, containerLink.Attrs().Index) {
+			if err = netlink.RouteReplace(&route); err != nil {
+				klog.Errorf("failed to add route %+v: %v", route, err)
 			}
 		}
 
@@ -2375,4 +2355,34 @@ func (c *Controller) removeProviderVlanInterface(internalPortName string, ctx pr
 	klog.Infof("VLAN internal port %s has been removed from bridge %s", internalPortName, ctx.bridge)
 
 	return nil
+}
+
+// podNicRoutes returns the routes to install on a pod interface, on-link ones first: the kernel
+// accepts a gateway only if a route to it exists already.
+func podNicRoutes(routes []request.Route, linkIndex int) []netlink.Route {
+	result := make([]netlink.Route, 0, len(routes))
+	for _, r := range routes {
+		route := netlink.Route{LinkIndex: linkIndex}
+		var err error
+		if r.Destination != "" {
+			if _, route.Dst, err = net.ParseCIDR(r.Destination); err != nil {
+				klog.Errorf("invalid route destination %s: %v", r.Destination, err)
+				continue
+			}
+		}
+		if r.Gateway != "" {
+			if route.Gw = net.ParseIP(r.Gateway); route.Gw == nil {
+				klog.Errorf("invalid route gateway %s", r.Gateway)
+				continue
+			}
+		} else {
+			// a gateway lookup ignores routes of the default, universe scope
+			route.Scope = netlink.SCOPE_LINK
+		}
+		result = append(result, route)
+	}
+	slices.SortStableFunc(result, func(a, b netlink.Route) int {
+		return cmp.Compare(min(len(a.Gw), 1), min(len(b.Gw), 1))
+	})
+	return result
 }

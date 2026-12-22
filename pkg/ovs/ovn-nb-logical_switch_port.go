@@ -12,6 +12,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/scylladb/go-set/strset"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	ovsclient "github.com/cloudyfolks-io/fabric/pkg/ovsdb/client"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
@@ -139,19 +140,26 @@ func (c *OVNNbClient) CreateLocalnetLogicalSwitchPort(lsName, lspName, provider,
 		}
 	}
 
+	var vlanTag *int
+	if vlanID > 0 && vlanID < 4096 {
+		vlanTag = &vlanID
+	}
+
 	if lsp != nil {
 		externalIDs[LogicalSwitchKey] = lsName
 		externalIDs["vendor"] = util.VendorTag
 		options := map[string]string{
 			"network_name": provider,
 		}
-		if maps.Equal(lsp.ExternalIDs, externalIDs) && maps.Equal(lsp.Options, options) {
+		if maps.Equal(lsp.ExternalIDs, externalIDs) && maps.Equal(lsp.Options, options) &&
+			ptr.Equal(lsp.Tag, vlanTag) && ptr.Equal(lsp.TagRequest, vlanTag) {
 			return nil
 		}
 
 		lsp.ExternalIDs = externalIDs
 		lsp.Options = options
-		if err = c.UpdateLogicalSwitchPort(lsp, &lsp.ExternalIDs, &lsp.Options); err != nil {
+		lsp.Tag, lsp.TagRequest = vlanTag, vlanTag
+		if err = c.UpdateLogicalSwitchPort(lsp, &lsp.ExternalIDs, &lsp.Options, &lsp.Tag, &lsp.TagRequest); err != nil {
 			klog.Error(err)
 			return fmt.Errorf("failed to update localnet logical switch port %s: %w", lspName, err)
 		}
@@ -168,10 +176,9 @@ func (c *OVNNbClient) CreateLocalnetLogicalSwitchPort(lsName, lspName, provider,
 			"network_name": provider,
 		},
 		ExternalIDs: externalIDs,
-	}
-
-	if vlanID > 0 && vlanID < 4096 {
-		lsp.Tag = &vlanID
+		// northd derives the tag from tag_request; a stale request would win.
+		Tag:        vlanTag,
+		TagRequest: vlanTag,
 	}
 
 	ops, err := c.CreateLogicalSwitchPortOp(lsp, lsName)
@@ -231,13 +238,25 @@ func (c *OVNNbClient) CreateVirtualLogicalSwitchPorts(lsName string, ips ...stri
 }
 
 func (c *OVNNbClient) CreateVirtualLogicalSwitchPort(lspName, lsName, ip string) error {
-	exist, err := c.LogicalSwitchPortExists(lspName)
+	existing, err := c.GetLogicalSwitchPort(lspName, true)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
 
-	if exist {
+	if existing != nil {
+		// ports of dual stack Vips used to carry both addresses, which OVN does not take
+		if existing.Type != "virtual" || existing.Options["virtual-ip"] == ip {
+			return nil
+		}
+		if existing.Options == nil {
+			existing.Options = make(map[string]string)
+		}
+		existing.Options["virtual-ip"] = ip
+		if err := c.UpdateLogicalSwitchPort(existing, &existing.Options); err != nil {
+			klog.Error(err)
+			return fmt.Errorf("update virtual logical switch port %s: %w", lspName, err)
+		}
 		return nil
 	}
 
@@ -365,6 +384,26 @@ func (c *OVNNbClient) SetVirtualLogicalSwitchPortVirtualParents(lspName, parents
 	if err := c.Transact("lsp-update", op); err != nil {
 		klog.Error(err)
 		return fmt.Errorf("set logical switch port virtual-parents %w", err)
+	}
+	return nil
+}
+
+// SetVirtualLogicalSwitchPortAddresses gives a virtual port its addresses, which is what puts
+// them into the address sets of its port groups.
+func (c *OVNNbClient) SetVirtualLogicalSwitchPortAddresses(lspName, addresses string) error {
+	lsp, err := c.GetLogicalSwitchPort(lspName, false)
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("get logical switch port %s: %w", lspName, err)
+	}
+	if lsp.Type != "virtual" || (len(lsp.Addresses) == 1 && lsp.Addresses[0] == addresses) {
+		return nil
+	}
+
+	lsp.Addresses = []string{addresses}
+	if err := c.UpdateLogicalSwitchPort(lsp, &lsp.Addresses); err != nil {
+		klog.Error(err)
+		return fmt.Errorf("set logical switch port %s addresses: %w", lspName, err)
 	}
 	return nil
 }
@@ -732,16 +771,16 @@ func (c *OVNNbClient) SetLogicalSwitchPortVlanTag(lspName string, vlanID int) er
 		return err
 	}
 
-	if lsp.Tag != nil && *lsp.Tag == vlanID {
+	var vlanTag *int
+	if vlanID != 0 {
+		vlanTag = &vlanID
+	}
+	if ptr.Equal(lsp.Tag, vlanTag) && ptr.Equal(lsp.TagRequest, vlanTag) {
 		return nil
 	}
 
-	lsp.Tag = &vlanID
-	if vlanID == 0 {
-		lsp.Tag = nil
-	}
-
-	if err := c.UpdateLogicalSwitchPort(lsp, &lsp.Tag); err != nil {
+	lsp.Tag, lsp.TagRequest = vlanTag, vlanTag
+	if err := c.UpdateLogicalSwitchPort(lsp, &lsp.Tag, &lsp.TagRequest); err != nil {
 		klog.Error(err)
 		return fmt.Errorf("set logical switch port %s tag %d: %w", lspName, vlanID, err)
 	}
@@ -1245,8 +1284,20 @@ func (c *OVNNbClient) ResetLogicalSwitchPortMigrateOptions(lspName, srcNodeName,
 		klog.Infof("logical switch port %s has no options", lspName)
 		return nil
 	}
-	if _, ok := lsp.Options["requested-chassis"]; !ok {
+	requestedChassis, ok := lsp.Options["requested-chassis"]
+	if !ok {
 		klog.Infof("logical switch port %s has no migrator options", lspName)
+		return nil
+	}
+	// A pair naming other nodes was set by another migration; an empty node name is unknown.
+	// After a failed migration the VM still runs on the source node, so a pair that starts at
+	// another node is left over from an earlier migration and is reset.
+	src, target, isPair := strings.Cut(requestedChassis, ",")
+	otherSource := isPair && srcNodeName != "" && src != srcNodeName
+	otherTarget := isPair && targetNodeName != "" && target != targetNodeName
+	if otherSource && !migratedFail || otherTarget && !otherSource {
+		klog.Infof("skip resetting migrator port %s: requested-chassis %q is not of the migration from %q to %q",
+			lspName, requestedChassis, srcNodeName, targetNodeName)
 		return nil
 	}
 	if migratedFail {

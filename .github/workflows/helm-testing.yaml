@@ -77,10 +77,22 @@ jobs:
           install_only: true
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           check-latest: false
+
+      # A release publishes the base image, so a new BASE_VERSION has none until then.
+      - name: Build the base image if it is not published
+        env:
+          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
+        run: |
+          image="$(make -s print-base-image):$(cat BASE_VERSION)"
+          if ! docker manifest inspect "$image" >/dev/null 2>&1; then
+            docker buildx build --platform linux/amd64 --build-arg ARCH=amd64 --build-arg GO_VERSION \
+              -t "$image" -o type=docker -f dist/images/Dockerfile.base dist/images/
+          fi
 
       - name: Build the candidate image
         run: make image-fabric-amd64

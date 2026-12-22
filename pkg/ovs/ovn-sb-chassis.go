@@ -44,6 +44,13 @@ func (c *OVNSbClient) DeleteChassis(chassisName string) error {
 		klog.Error(err)
 		return fmt.Errorf("failed to generate delete chassis operations for node %s: %w", chassis.Hostname, err)
 	}
+	// Chassis_Private only refers weakly to its chassis. It is not monitored, so delete it by its indexed name.
+	privateOps, err := c.ovsDbClient.Where(&ovnsb.ChassisPrivate{Name: chassisName}).Delete()
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("failed to generate delete chassis_private operations for node %s: %w", chassis.Hostname, err)
+	}
+	ops = append(ops, privateOps...)
 	if err = c.Transact("chassis-del", ops); err != nil {
 		klog.Error(err)
 		return fmt.Errorf("failed to delete chassis for node %s: %w", chassis.Hostname, err)

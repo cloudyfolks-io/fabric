@@ -29,6 +29,10 @@ func (c *Controller) enqueueUpdateVlan(oldObj, newObj any) {
 	klog.V(3).Infof("enqueue update vlan %s", key)
 	c.updateVlanQueue.Add(key)
 
+	if oldVlan.Spec.ID != newVlan.Spec.ID || oldVlan.Spec.Provider != newVlan.Spec.Provider {
+		c.enqueueRelatedVlans(oldVlan, newVlan)
+	}
+
 	if oldVlan.Spec.Provider == newVlan.Spec.Provider {
 		return
 	}
@@ -67,6 +71,25 @@ func (c *Controller) enqueueDelVlan(obj any) {
 	key := cache.MetaObjectToName(vlan).String()
 	klog.V(3).Infof("enqueue delete vlan %s", key)
 	c.delVlanQueue.Add(key)
+	c.enqueueRelatedVlans(vlan)
+}
+
+// enqueueRelatedVlans rechecks the VLANs that shared the provider and ID of a changed or deleted
+// one. The add handler also registers a VLAN whose conflict kept it out of the provider network.
+func (c *Controller) enqueueRelatedVlans(changed ...*fabricv1.Vlan) {
+	vlans, err := c.vlansLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list vlans: %v", err)
+		return
+	}
+	for _, vlan := range vlans {
+		if slices.ContainsFunc(changed, func(other *fabricv1.Vlan) bool {
+			return other.Spec.ID != 0 && other.Name != vlan.Name &&
+				other.Spec.ID == vlan.Spec.ID && other.Spec.Provider == vlan.Spec.Provider
+		}) {
+			c.addVlanQueue.Add(vlan.Name)
+		}
+	}
 }
 
 func (c *Controller) handleAddVlan(key string) error {
@@ -151,10 +174,6 @@ func (c *Controller) handleAddVlan(key string) error {
 }
 
 func (c *Controller) checkVlanConflict(vlan *fabricv1.Vlan) error {
-	if vlan.Spec.ID == 0 {
-		return nil
-	}
-
 	vlans, err := c.vlansLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list vlans: %v", err)
@@ -164,7 +183,7 @@ func (c *Controller) checkVlanConflict(vlan *fabricv1.Vlan) error {
 	var conflict bool
 	var conflictErr error
 	for _, v := range vlans {
-		if vlan.Spec.Provider == v.Spec.Provider && vlan.Spec.ID == v.Spec.ID && vlan.Name != v.Name {
+		if vlan.Spec.ID != 0 && vlan.Spec.Provider == v.Spec.Provider && vlan.Spec.ID == v.Spec.ID && vlan.Name != v.Name {
 			conflictErr = fmt.Errorf("provider %s new vlan %s conflict with old vlan %s", vlan.Spec.Provider, vlan.Name, v.Name)
 			klog.Error(conflictErr)
 			conflict = true
@@ -203,6 +222,18 @@ func (c *Controller) handleUpdateVlan(key string) error {
 			return err
 		}
 	}
+	subnets, err := c.subnetsLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list subnets: %v", err)
+		return err
+	}
+	// also while in conflict, so that the subnets follow as soon as that changes
+	for _, subnet := range subnets {
+		if subnet.Spec.Vlan == vlan.Name {
+			c.addOrUpdateSubnetQueue.Add(subnet.Name)
+		}
+	}
+
 	newVlan := vlan.DeepCopy()
 	if err = c.checkVlanConflict(newVlan); err != nil {
 		klog.Errorf("failed to check vlan %s: %v", vlan.Name, err)
@@ -221,12 +252,6 @@ func (c *Controller) handleUpdateVlan(key string) error {
 			klog.Errorf("failed to update status of provider network %s: %v", pn.Name, err)
 			return err
 		}
-	}
-
-	subnets, err := c.subnetsLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list subnets: %v", err)
-		return err
 	}
 
 	for _, subnet := range subnets {

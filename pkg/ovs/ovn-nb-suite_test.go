@@ -743,6 +743,10 @@ func (suite *OvnClientTestSuite) Test_CreateSgBaseACL() {
 	suite.testCreateSgBaseACL()
 }
 
+func (suite *OvnClientTestSuite) Test_SgBaseACLPriority() {
+	suite.testSgBaseACLPriority()
+}
+
 func (suite *OvnClientTestSuite) Test_UpdateSgAcl() {
 	suite.testUpdateSgACL()
 }
@@ -1021,6 +1025,10 @@ func (suite *OvnClientTestSuite) Test_tBatchDeleteLogicalRouterStaticRoute() {
 
 func (suite *OvnClientTestSuite) Test_UpdateDHCPOptions() {
 	suite.testUpdateDHCPOptions()
+}
+
+func (suite *OvnClientTestSuite) Test_UpdateDHCPOptionsKeepsPortOptions() {
+	suite.testUpdateDHCPOptionsKeepsPortOptions()
 }
 
 func (suite *OvnClientTestSuite) Test_updateDHCPv4Options() {
