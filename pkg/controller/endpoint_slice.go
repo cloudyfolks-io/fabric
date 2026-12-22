@@ -22,6 +22,7 @@ import (
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -272,15 +273,20 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 				if healthCheck {
 					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
 						probeVipErr = err
-						healthCheck = false
-					} else {
-						externals = map[string]string{util.SwitchLBRuleSubnet: subnetName}
+						// Dropping a check would send traffic to dead backends: keep an existing one,
+						// probing from the address it already uses.
+						if healthCheck, checkIP, err = c.programmedHealthCheck(lb, util.JoinHostPort(lbVip, port.Port)); err != nil {
+							return err
+						}
 					}
+				}
+				if healthCheck {
+					externals = map[string]string{util.SwitchLBRuleSubnet: subnetName}
 				}
 				if isPreferLocalBackend {
 					checkIP = util.MasqueradeCheckIP
 				}
-				if healthCheck || isPreferLocalBackend {
+				if (healthCheck && checkIP != "") || isPreferLocalBackend {
 					ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
 					if err != nil {
 						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
@@ -559,30 +565,84 @@ func (c *Controller) enqueueStaticEndpointUpdateInNamespace(namespace string) {
 	}
 }
 
-// allBackendsMapped reports whether OVN has a logical port to probe for every backend.
+// allBackendsMapped reports whether OVN has a logical port to probe for every backend that stays.
+// A backend of a pod being deleted does not count: it must not take the check from the others.
 func (c *Controller) allBackendsMapped(endpointSlices []*discoveryv1.EndpointSlice, svc *v1.Service, backends []string) (bool, error) {
 	mapping, err := c.getIPPortMapping(endpointSlices, svc, "")
 	if err != nil {
 		return false, err
 	}
+	leaving := c.leavingPodAddresses(endpointSlices)
+	mapped := false
 	for _, backend := range backends {
 		ip, _, err := net.SplitHostPort(backend)
 		if err != nil {
 			return false, err
 		}
+		key := ip
 		if util.CheckProtocol(ip) == fabricv1.ProtocolIPv6 {
-			ip = fmt.Sprintf("[%s]", ip)
+			key = fmt.Sprintf("[%s]", ip)
 		}
-		lspName, _, _ := strings.Cut(mapping[ip], ":")
-		if lspName == "" {
+		var lsp *ovnnb.LogicalSwitchPort
+		if lspName, _, _ := strings.Cut(mapping[key], ":"); lspName != "" {
+			if lsp, err = c.OVNNbClient.GetLogicalSwitchPort(lspName, true); err != nil {
+				return false, err
+			}
+		}
+		switch {
+		case lsp != nil:
+			mapped = true
+		case !leaving[ip]:
 			return false, nil
 		}
-		lsp, err := c.OVNNbClient.GetLogicalSwitchPort(lspName, true)
-		if err != nil || lsp == nil {
-			return false, err
+	}
+	return mapped, nil
+}
+
+// leavingPodAddresses returns the endpoint addresses whose target pod is being deleted or gone.
+func (c *Controller) leavingPodAddresses(endpointSlices []*discoveryv1.EndpointSlice) map[string]bool {
+	leaving := make(map[string]bool)
+	for _, slice := range endpointSlices {
+		for _, endpoint := range slice.Endpoints {
+			if endpoint.TargetRef == nil || endpoint.TargetRef.Kind != util.KindPod {
+				continue
+			}
+			pod, err := c.podsLister.Pods(endpoint.TargetRef.Namespace).Get(endpoint.TargetRef.Name)
+			if errors.IsNotFound(err) || (err == nil && !pod.DeletionTimestamp.IsZero()) {
+				for _, address := range endpoint.Addresses {
+					leaving[address] = true
+				}
+			}
 		}
 	}
-	return true, nil
+	return leaving
+}
+
+// programmedHealthCheck reports whether the frontend has a health check on the load balancer, and
+// the source address that its backends are probed from.
+func (c *Controller) programmedHealthCheck(lbName, vip string) (bool, string, error) {
+	lb, err := c.OVNNbClient.GetLoadBalancer(lbName, true)
+	if err != nil || lb == nil {
+		return false, "", err
+	}
+	checks, err := c.OVNNbClient.ListLoadBalancerHealthChecks(func(check *ovnnb.LoadBalancerHealthCheck) bool {
+		return check.Vip == vip && slices.Contains(lb.HealthCheck, check.UUID)
+	})
+	if err != nil || len(checks) == 0 {
+		return false, "", err
+	}
+	for backend := range strings.SplitSeq(lb.Vips[vip], ",") {
+		ip, _, err := net.SplitHostPort(backend)
+		if err != nil {
+			continue
+		}
+		for key, value := range lb.IPPortMappings {
+			if _, source, found := strings.Cut(value, ":"); found && strings.Trim(key, "[]") == ip {
+				return true, source, nil
+			}
+		}
+	}
+	return true, "", nil
 }
 
 // serviceHealthChecksDisabled is the one place that defines Fabric's default:
