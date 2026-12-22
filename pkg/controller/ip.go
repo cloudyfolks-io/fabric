@@ -508,17 +508,18 @@ func (c *Controller) createOrUpdateIPCR(ipCRName, podName, ip, mac, subnetName, 
 		newIPCR.Spec.AttachMacs = []string{}
 		newIPCR.Spec.AttachSubnets = []string{}
 		newIPCR.Spec.PodType = podType
-		if maps.Equal(newIPCR.Labels, ipCR.Labels) && reflect.DeepEqual(newIPCR.Spec, ipCR.Spec) {
-			return nil
-		}
-		controllerutil.AddFinalizer(newIPCR, util.FabricControllerFinalizer)
+		if !maps.Equal(newIPCR.Labels, ipCR.Labels) || !reflect.DeepEqual(newIPCR.Spec, ipCR.Spec) {
+			controllerutil.AddFinalizer(newIPCR, util.FabricControllerFinalizer)
 
-		if _, err = c.config.FabricClient.FabricV1().IPs().Update(context.Background(), newIPCR, metav1.UpdateOptions{}); err != nil {
-			err := fmt.Errorf("failed to update ip CR %s: %w", ipName, err)
-			klog.Error(err)
-			return err
+			if _, err = c.config.FabricClient.FabricV1().IPs().Update(context.Background(), newIPCR, metav1.UpdateOptions{}); err != nil {
+				err := fmt.Errorf("failed to update ip CR %s: %w", ipName, err)
+				klog.Error(err)
+				return err
+			}
 		}
 	}
+	// the statistics follow IP CR events, which an unchanged CR does not send
+	c.updateSubnetStatusQueue.Add(subnetName)
 	return nil
 }
 
