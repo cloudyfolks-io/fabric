@@ -53,14 +53,15 @@ func (c *Controller) syncFlows() {
 
 		preserved := filterUnmanagedFlows(existing)
 		cachedFlows := flowCacheByBridge[bridgeName]
+		// Do not write when nothing is managed here: a replace would remove flows
+		// added since the dump, such as the NORMAL flow restored by start-ovs.sh.
+		if len(cachedFlows) == 0 && len(preserved) == len(existing) {
+			continue
+		}
 		finalFlows := append(preserved, cachedFlows...)
 
 		if err := ovs.ReplaceFlows(bridgeName, finalFlows); err != nil {
 			klog.Errorf("failed to replace flows for bridge %s: %v", bridgeName, err)
-			continue
-		}
-		if len(cachedFlows) == 0 {
-			klog.V(5).Infof("no cached flows for bridge %s", bridgeName)
 			continue
 		}
 		klog.V(3).Infof("synced %d cached flows on bridge %s", len(cachedFlows), bridgeName)
@@ -68,14 +69,39 @@ func (c *Controller) syncFlows() {
 }
 
 func (c *Controller) storeFlowCache() map[string][]string {
-	snapshot := make(map[string][]string)
+	rulesByBridge := make(map[string][]LbServiceRules)
 
 	c.flowCacheMutex.RLock()
-	defer c.flowCacheMutex.RUnlock()
-
 	for bridgeName, entries := range c.flowCache {
-		for _, flows := range entries {
-			snapshot[bridgeName] = append(snapshot[bridgeName], flows...)
+		for _, rule := range entries {
+			rulesByBridge[bridgeName] = append(rulesByBridge[bridgeName], rule)
+		}
+	}
+	c.flowCacheMutex.RUnlock()
+
+	type lookup struct {
+		id  int
+		err error
+	}
+	lookups := make(map[string]lookup)
+	getPortID := func(name string) (int, error) {
+		result, ok := lookups[name]
+		if !ok {
+			result.id, result.err = c.getPortID(name)
+			lookups[name] = result
+		}
+		return result.id, result.err
+	}
+
+	snapshot := make(map[string][]string, len(rulesByBridge))
+	for bridgeName, rules := range rulesByBridge {
+		for _, rule := range rules {
+			flow, err := rule.flow(getPortID)
+			if err != nil {
+				klog.Warningf("skip underlay service flow: %v", err)
+				continue
+			}
+			snapshot[bridgeName] = append(snapshot[bridgeName], flow)
 		}
 	}
 
@@ -121,17 +147,17 @@ func (c *Controller) runFlowSync(stopCh <-chan struct{}) {
 	}
 }
 
-func (c *Controller) setFlowCache(cache map[string]map[string][]string, bridgeName, key string, flows []string) {
+func (c *Controller) setFlowCache(cache map[string]map[string]LbServiceRules, bridgeName, key string, rule LbServiceRules) {
 	c.flowCacheMutex.Lock()
 	defer c.flowCacheMutex.Unlock()
 
 	if cache[bridgeName] == nil {
-		cache[bridgeName] = make(map[string][]string)
+		cache[bridgeName] = make(map[string]LbServiceRules)
 	}
-	cache[bridgeName][key] = flows
+	cache[bridgeName][key] = rule
 }
 
-func (c *Controller) deleteFlowCache(cache map[string]map[string][]string, bridgeName, key string) {
+func (c *Controller) deleteFlowCache(cache map[string]map[string]LbServiceRules, bridgeName, key string) {
 	c.flowCacheMutex.Lock()
 	defer c.flowCacheMutex.Unlock()
 	delete(cache[bridgeName], key)

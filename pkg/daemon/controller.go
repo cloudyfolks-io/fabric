@@ -46,6 +46,9 @@ type Controller struct {
 	providerNetworksSynced          cache.InformerSynced
 	addOrUpdateProviderNetworkQueue workqueue.TypedRateLimitingInterface[string]
 	deleteProviderNetworkQueue      workqueue.TypedRateLimitingInterface[*fabricv1.ProviderNetwork]
+	// providerNetworkMutex serializes both queues: setup, teardown and the
+	// shared ovn mappings must not interleave.
+	providerNetworkMutex sync.Mutex
 
 	vlansLister fabriclister.VlanLister
 	vlansSynced cache.InformerSynced
@@ -396,6 +399,9 @@ func (c *Controller) processNextDeleteProviderNetworkWorkItem() bool {
 }
 
 func (c *Controller) handleAddOrUpdateProviderNetwork(key string) error {
+	c.providerNetworkMutex.Lock()
+	defer c.providerNetworkMutex.Unlock()
+
 	klog.V(3).Infof("handle update provider network %s", key)
 	node, err := c.nodesLister.Get(c.config.NodeName)
 	if err != nil {
@@ -600,6 +606,19 @@ func (c *Controller) cleanProviderNetwork(pn *fabricv1.ProviderNetwork, node *v1
 }
 
 func (c *Controller) handleDeleteProviderNetwork(pn *fabricv1.ProviderNetwork) error {
+	c.providerNetworkMutex.Lock()
+	defer c.providerNetworkMutex.Unlock()
+
+	current, err := c.providerNetworksLister.Get(pn.Name)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		klog.Error(err)
+		return err
+	}
+	if err == nil && current.UID != pn.UID {
+		klog.Infof("provider network %s has been created again, skip the delete of the old one", pn.Name)
+		return nil
+	}
+
 	if err := c.ovsCleanProviderNetwork(pn.Name, providerNetworkNic(pn, c.config.NodeName), pn.Spec.VlanInterfaces); err != nil {
 		klog.Error(err)
 		return err

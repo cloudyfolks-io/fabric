@@ -268,3 +268,26 @@ func TestGatewayForCNIIPFamily(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateNicName(t *testing.T) {
+	const containerID = "0123456789abcdef0123456789abcdef"
+	// existing interfaces keep their names
+	for ifName, want := range map[string]string{
+		"eth0":           "0123456789ab_h",
+		"net1":           "01234567_net1_h",
+		"abcdefghijkl":   "_abcdefghijkl_h",
+		"pod1234567abcd": "01234_1234567_h",
+	} {
+		host, _ := generateNicName(containerID, ifName)
+		require.Equal(t, want, host, ifName)
+	}
+
+	var host, container string
+	require.NotPanics(t, func() { host, container = generateNicName(containerID, "abcdefghijklm") })
+	require.LessOrEqual(t, len(host), 15)
+	require.LessOrEqual(t, len(container), 15)
+	require.NotEqual(t, host, container)
+	other, _ := generateNicName(containerID, "abcdefghijkln")
+	require.NotEqual(t, host, other)
+	require.Contains(t, cniEventInterfaceNames(containerID, "abcdefghijklm"), host)
+}

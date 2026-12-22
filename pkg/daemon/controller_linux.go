@@ -56,7 +56,7 @@ type ControllerRuntime struct {
 	nmSyncer  *networkManagerSyncer
 	ovsClient *ovsutil.Client
 
-	flowCache      map[string]map[string][]string
+	flowCache      map[string]map[string]LbServiceRules
 	flowCacheMutex sync.RWMutex
 	flowChan       chan struct{}
 }
@@ -113,7 +113,7 @@ func (c *Controller) initRuntime() error {
 	c.k8sipsets = k8sipset.New()
 	c.ovsClient = ovsutil.New()
 
-	c.flowCache = make(map[string]map[string][]string)
+	c.flowCache = make(map[string]map[string]LbServiceRules)
 	c.flowChan = make(chan struct{}, 1)
 
 	if c.protocol == fabricv1.ProtocolIPv4 || c.protocol == fabricv1.ProtocolDual {
@@ -558,7 +558,7 @@ func (c *Controller) reconcileServices(event *serviceEvent) error {
 	if len(lbServiceRulesToAdd) > 0 {
 		for _, rule := range lbServiceRulesToAdd {
 			klog.Infof("Adding LB service rule: %+v", rule)
-			if err := c.AddOrUpdateUnderlaySubnetSvcLocalFlowCache(rule.IP, rule.Port, rule.Protocol, rule.DstMac, rule.UnderlayNic, rule.BridgeName, rule.SubnetName); err != nil {
+			if err := c.AddOrUpdateUnderlaySubnetSvcLocalFlowCache(rule); err != nil {
 				klog.Errorf("failed to update underlay subnet svc local openflow cache: %v", err)
 				return err
 			}
