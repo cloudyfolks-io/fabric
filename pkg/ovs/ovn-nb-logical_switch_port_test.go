@@ -393,6 +393,18 @@ func (suite *OvnClientTestSuite) testCreateVirtualLogicalSwitchPort() {
 		require.NoError(t, err)
 	})
 
+	t.Run("replace the virtual ip of a port and set its addresses", func(t *testing.T) {
+		name := "test-update-one-virtual-port-lsp"
+		require.NoError(t, nbClient.CreateVirtualLogicalSwitchPort(name, lsName, vip+",fd00::10"))
+		require.NoError(t, nbClient.CreateVirtualLogicalSwitchPort(name, lsName, vip))
+		require.NoError(t, nbClient.SetVirtualLogicalSwitchPortAddresses(name, "02:00:00:00:00:10 "+vip))
+
+		lsp, err := nbClient.GetLogicalSwitchPort(name, false)
+		require.NoError(t, err)
+		require.Equal(t, vip, lsp.Options["virtual-ip"])
+		require.Equal(t, []string{"02:00:00:00:00:10 " + vip}, lsp.Addresses)
+	})
+
 	t.Run("should print err log when logical switch port does not exist", func(t *testing.T) {
 		err = nbClient.CreateVirtualLogicalSwitchPort("", "", "")
 		require.Error(t, err)
