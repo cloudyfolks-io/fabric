@@ -199,21 +199,16 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 			rulePorts = *banpr.Ports
 		}
 
-		if len(v4Addrs) != 0 {
-			aclName := fmt.Sprintf("banp/%s/ingress/%s/%d", banpName, fabricv1.ProtocolIPv4, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, ingressAsV4Name, fabricv1.ProtocolIPv4, aclName, aclPriority, aclAction, logActions, rulePorts, true, true)
+		// The ACL exists even without peers: a later label change only fills
+		// the address set.
+		for _, set := range []struct{ name, protocol string }{
+			{ingressAsV4Name, fabricv1.ProtocolIPv4},
+			{ingressAsV6Name, fabricv1.ProtocolIPv6},
+		} {
+			aclName := fmt.Sprintf("banp/%s/ingress/%s/%d", banpName, set.protocol, index)
+			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, set.name, set.protocol, aclName, aclPriority, aclAction, logActions, rulePorts, true, true)
 			if err != nil {
-				klog.Errorf("failed to add v4 ingress acls for banp %s: %v", key, err)
-				return err
-			}
-			ingressACLOps = append(ingressACLOps, ops...)
-		}
-
-		if len(v6Addrs) != 0 {
-			aclName := fmt.Sprintf("banp/%s/ingress/%s/%d", banpName, fabricv1.ProtocolIPv6, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, ingressAsV6Name, fabricv1.ProtocolIPv6, aclName, aclPriority, aclAction, logActions, rulePorts, true, true)
-			if err != nil {
-				klog.Errorf("failed to add v6 ingress acls for banp %s: %v", key, err)
+				klog.Errorf("failed to add %s ingress acls for banp %s: %v", set.protocol, key, err)
 				return err
 			}
 			ingressACLOps = append(ingressACLOps, ops...)
@@ -265,21 +260,16 @@ func (c *Controller) handleAddBanp(key string) (err error) {
 			rulePorts = *banpr.Ports
 		}
 
-		if len(v4Addrs) != 0 {
-			aclName := fmt.Sprintf("banp/%s/egress/%s/%d", banpName, fabricv1.ProtocolIPv4, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, egressAsV4Name, fabricv1.ProtocolIPv4, aclName, aclPriority, aclAction, logActions, rulePorts, false, true)
+		// The ACL exists even without peers: a later label change only fills
+		// the address set.
+		for _, set := range []struct{ name, protocol string }{
+			{egressAsV4Name, fabricv1.ProtocolIPv4},
+			{egressAsV6Name, fabricv1.ProtocolIPv6},
+		} {
+			aclName := fmt.Sprintf("banp/%s/egress/%s/%d", banpName, set.protocol, index)
+			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, set.name, set.protocol, aclName, aclPriority, aclAction, logActions, rulePorts, false, true)
 			if err != nil {
-				klog.Errorf("failed to add v4 egress acls for banp %s: %v", key, err)
-				return err
-			}
-			egressACLOps = append(egressACLOps, ops...)
-		}
-
-		if len(v6Addrs) != 0 {
-			aclName := fmt.Sprintf("banp/%s/egress/%s/%d", banpName, fabricv1.ProtocolIPv6, index)
-			ops, err := c.OVNNbClient.UpdateAnpRuleACLOps(pgName, egressAsV6Name, fabricv1.ProtocolIPv6, aclName, aclPriority, aclAction, logActions, rulePorts, false, true)
-			if err != nil {
-				klog.Errorf("failed to add v6 egress acls for banp %s: %v", key, err)
+				klog.Errorf("failed to add %s egress acls for banp %s: %v", set.protocol, key, err)
 				return err
 			}
 			egressACLOps = append(egressACLOps, ops...)
