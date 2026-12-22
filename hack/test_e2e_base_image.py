@@ -39,7 +39,7 @@ class BaseImageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
-            names = subprocess.check_output(["git", "ls-files", "dist/images", "go.mod", "hack/base-image-tag.sh"], cwd=ROOT, text=True)
+            names = subprocess.check_output(["git", "ls-files", "dist/images", "go.mod", "makefiles/build.mk", "hack/base-image-tag.sh"], cwd=ROOT, text=True)
             for name in {*names.split(), "hack/base-image-tag.sh"}:
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes((ROOT / name).read_bytes())
@@ -47,7 +47,7 @@ class BaseImageTest(unittest.TestCase):
             def commit():
                 subprocess.run(["git", "init", "-q"], cwd=root, check=True)
                 subprocess.run(["git", "add", "-A"], cwd=root, check=True)
-                subprocess.run([*git, "commit", "-qm", "x"], cwd=root, check=True)
+                subprocess.run([*git, "commit", "--allow-empty", "-qm", "x"], cwd=root, check=True)
                 return self.tag("base", root), self.tag("dpdk", root)
 
             base, dpdk = commit()
@@ -58,12 +58,33 @@ class BaseImageTest(unittest.TestCase):
             self.assertNotEqual(changed[0], base)
             self.assertEqual(changed[1], dpdk)
 
+            def edit(name, old, new):
+                text = (root / name).read_text()
+                self.assertIn(old, text)
+                (root / name).write_text(text.replace(old, new, 1))
+
+            # A change to the test, the recipe or the toolchain needs a new image, or nothing would test it.
+            for name, old, new in (
+                ("dist/images/tests/ovsdb-raft-rejoin.py", "\n", "\n# changed\n"),
+                ("makefiles/build.mk", "--build-arg ARCH=amd64", "--build-arg ARCH=amd64 --build-arg NEW=1"),
+                ("go.mod", "\ngo ", "\ntoolchain go1.99.0\ngo "),
+            ):
+                with self.subTest(change=name):
+                    before = commit()
+                    edit(name, old, new)
+                    after = commit()
+                    self.assertNotEqual(after[0], before[0])
+                    if name != "makefiles/build.mk":
+                        self.assertNotEqual(after[1], before[1])
+
     def test_only_merged_code_publishes(self):
         workflow = (ROOT / ".github/workflows/base-image.yaml").read_text()
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.M), ["push", "schedule", "workflow_dispatch"])
         self.assertIn("    branches:\n      - main\n      - release-*\n    paths:\n", triggers)
         self.assertNotIn("tags:", triggers)
+        # A manual run can name any branch.
+        self.assertIn("    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-')\n", workflow)
         build = (ROOT / ".github/workflows/build-x86-image.yaml").read_text()
         self.assertEqual(re.findall(r"^\s*packages: .*$", build, re.M), ["  packages: read"])
 

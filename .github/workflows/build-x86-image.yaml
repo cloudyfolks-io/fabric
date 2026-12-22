@@ -461,7 +461,7 @@ jobs:
           tmp_dir=`mktemp -d`
           cat > "$tmp_dir/on_changes.txt" <<EOF
           dist/images/Dockerfile.base
-          dist/images/OpenBFDD-compile.patch
+          dist/images/OpenBFDD-
           dist/images/patches/
           dist/images/tests/ovsdb-raft-rejoin.py
           dist/images/go-deps/download-go-deps.sh
@@ -934,26 +934,27 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
+          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
           restore-keys: |
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
+            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.ref_name }}-
+            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-main-
 
       - name: Free disk space
         if: steps.lookup-go-cache.outputs.cache-hit != 'true'
         run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
 
+      # Only the scheduled run on main saves it. Dispatched runs can read the caches of main.
       - name: Go cache
-        if: steps.lookup-go-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
+        if: steps.lookup-go-cache.outputs.cache-hit != 'true' && github.event_name == 'schedule'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
+          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
           restore-keys: |
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
+            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.ref_name }}-
+            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-main-
 
       - name: Build and package source-bound binaries
         id: source

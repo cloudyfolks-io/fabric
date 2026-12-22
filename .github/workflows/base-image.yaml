@@ -16,6 +16,7 @@ on:
       - dist/images/patches/**
       - dist/images/go-deps/**
       - dist/images/tests/ovsdb-raft-rejoin.py
+      - makefiles/build.mk
       - go.mod
   schedule:
     # The Dockerfiles follow OVS and OVN branches and Ubuntu packages.
@@ -32,6 +33,7 @@ concurrency:
 jobs:
   publish:
     name: Publish (${{ matrix.kind }})
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
