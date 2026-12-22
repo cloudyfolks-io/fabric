@@ -174,10 +174,6 @@ prevents this state.
 An LB affinity session can move to another backend once, when northd is
 upgraded.
 
-Uninstall can leave `genev_sys_6081` on the nodes. `uninstall.sh` sets
-`ovn-encap-type=stt` so that ovn-controller removes the tunnels, and OVN 26.03
-does not know `stt`.
-
 ### Way back
 
 If the upgrade fails before ovn-central is resumed, `helm rollback` is enough.
