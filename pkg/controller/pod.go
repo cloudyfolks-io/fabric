@@ -1849,6 +1849,10 @@ func (c *Controller) getPodDefaultSubnet(pod *v1.Pod) (*fabricv1.Subnet, error) 
 	}
 
 	subnetNames := ns.Annotations[util.LogicalSwitchAnnotation]
+	retained, err := c.retainedPodSubnet(pod, subnetNames)
+	if err != nil || retained != nil {
+		return retained, err
+	}
 	for subnetName := range strings.SplitSeq(subnetNames, ",") {
 		if subnetName == "" {
 			err = fmt.Errorf("namespace %s default logical switch is not found", ns.Name)
@@ -1889,6 +1893,34 @@ func (c *Controller) getPodDefaultSubnet(pod *v1.Pod) (*fabricv1.Subnet, error) 
 		return subnet, nil
 	}
 	return nil, ipam.ErrNoAvailable
+}
+
+// retainedPodSubnet returns the subnet of the IP that a StatefulSet or VM pod
+// kept over its restart, if the namespace still has that subnet. Otherwise the
+// choice by free addresses would move the pod, also when its own subnet is full
+// only because it holds that address.
+func (c *Controller) retainedPodSubnet(pod *v1.Pod, subnetNames string) (*fabricv1.Subnet, error) {
+	isSts, _, _ := isStatefulSetPod(pod)
+	isVM, _ := isVMPod(pod)
+	if !isSts && (!isVM || !c.config.EnableKeepVMIP) {
+		return nil, nil
+	}
+
+	ip, err := c.ipsLister.Get(ovs.PodNameToPortName(c.getNameByPod(pod), pod.Namespace, util.OvnProvider))
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get the retained IP of pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	if !ip.DeletionTimestamp.IsZero() || !slices.Contains(strings.Split(subnetNames, ","), ip.Spec.Subnet) {
+		return nil, nil
+	}
+	subnet, err := c.subnetsLister.Get(ip.Spec.Subnet)
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	return subnet, err
 }
 
 func (c *Controller) podCanUseExcludeIPs(pod *v1.Pod, subnet *fabricv1.Subnet) bool {

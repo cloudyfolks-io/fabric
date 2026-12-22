@@ -2421,3 +2421,82 @@ func TestReconcileAllocateSubnetsSyncsSecurityGroupsOfReusedPort(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartedWorkloadKeepsTheSubnetOfItsRetainedIP(t *testing.T) {
+	controller := true
+	vmPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "virt-launcher-vm-x", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+		APIVersion: kubevirtv1.SchemeGroupVersion.String(), Kind: util.KindVirtualMachineInstance, Name: "vm", Controller: &controller,
+	}}}}
+	stsPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: util.KindStatefulSet, Name: "web", Controller: &controller,
+	}}}}
+	subnet := func(name string, free int) *fabricv1.Subnet {
+		return &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       fabricv1.SubnetSpec{Protocol: fabricv1.ProtocolIPv4},
+			Status:     fabricv1.SubnetStatus{V4AvailableIPs: internal.NewBigInt(int64(free))},
+		}
+	}
+
+	for _, tc := range []struct {
+		name, ipName, ipSubnet, want string
+		pod                          *corev1.Pod
+	}{
+		{name: "VM on a full subnet", pod: vmPod, ipName: "vm.default", ipSubnet: "second", want: "second"},
+		{name: "StatefulSet on a full subnet", pod: stsPod, ipName: "web-0.default", ipSubnet: "second", want: "second"},
+		{name: "namespace left the subnet", pod: stsPod, ipName: "web-0.default", ipSubnet: "gone", want: "first"},
+		{name: "no retained IP", pod: stsPod, ipName: "other.default", ipSubnet: "second", want: "first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default", Annotations: map[string]string{util.LogicalSwitchAnnotation: "first,second"}}}},
+				Subnets:    []*fabricv1.Subnet{subnet("first", 10), subnet("second", 0)},
+				IPs:        []*fabricv1.IP{{ObjectMeta: metav1.ObjectMeta{Name: tc.ipName}, Spec: fabricv1.IPSpec{Subnet: tc.ipSubnet}}},
+			})
+			require.NoError(t, err)
+			fc.fakeController.config.EnableKeepVMIP = true
+
+			got, err := fc.fakeController.getPodDefaultSubnet(tc.pod)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Name)
+		})
+	}
+}
+
+// The restored IPAM holds the address of the stopped workload, so its subnet is
+// full: the restart must still get that address.
+func TestRestartedStatefulSetKeepsItsAddressAfterIPAMRestore(t *testing.T) {
+	controller := true
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: util.KindStatefulSet, Name: "web", Controller: &controller,
+	}}}}
+	subnet := func(name, cidr, gateway string, free int) *fabricv1.Subnet {
+		return &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       fabricv1.SubnetSpec{Protocol: fabricv1.ProtocolIPv4, CIDRBlock: cidr, Gateway: gateway, Provider: util.OvnProvider, ExcludeIps: []string{gateway}},
+			Status:     fabricv1.SubnetStatus{V4AvailableIPs: internal.NewBigInt(int64(free))},
+		}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods:       []*corev1.Pod{pod},
+		Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default", Annotations: map[string]string{util.LogicalSwitchAnnotation: "first,second"}}}},
+		Subnets:    []*fabricv1.Subnet{subnet("first", "10.0.0.0/24", "10.0.0.1", 253), subnet("second", "10.1.0.0/30", "10.1.0.1", 0)},
+		IPs: []*fabricv1.IP{{
+			ObjectMeta: metav1.ObjectMeta{Name: "web-0.default"},
+			Spec:       fabricv1.IPSpec{Subnet: "second", PodName: "web-0", Namespace: "default", PodType: util.KindStatefulSet, IPAddress: "10.1.0.2", V4IPAddress: "10.1.0.2", MacAddress: "00:00:00:00:00:02"},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	require.NoError(t, c.InitIPAM())
+	expectNoPortHoldsAddress(fc)
+
+	podNets, err := c.getPodFabricNets(pod)
+	require.NoError(t, err)
+	v4, _, mac, got, err := c.acquireUnownedAddress(pod, podNets[0])
+
+	require.NoError(t, err)
+	require.Equal(t, "second", got.Name)
+	require.Equal(t, "10.1.0.2", v4)
+	require.Equal(t, "00:00:00:00:00:02", mac)
+}
