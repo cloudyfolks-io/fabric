@@ -310,5 +310,6 @@ func TestLegacyVIPDeletionStillDeletesVirtualPort(t *testing.T) {
 	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
 
 	fixture.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(subnet).Return(nil)
+	fixture.mockOvnClient.EXPECT().DeleteLogicalSwitchPort("vip:" + subnet + ":ipv6").Return(nil)
 	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
 }

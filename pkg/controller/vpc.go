@@ -133,7 +133,7 @@ func (c *Controller) handleDelVpc(vpc *fabricv1.Vpc) error {
 		return err
 	}
 
-	return nil
+	return c.deleteOrphanedU2OOverlayCIDRsAddressSets(vpc.Name)
 }
 
 func (c *Controller) handleUpdateVpcStatus(key string) error {

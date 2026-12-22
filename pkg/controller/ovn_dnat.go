@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -17,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -179,7 +182,7 @@ func (c *Controller) handleAddOvnDnatRule(key string) error {
 		klog.Error(err)
 		return err
 	}
-	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, "", key); err != nil {
+	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, cachedDnat.Spec.Protocol, "", cachedDnat); err != nil {
 		klog.Errorf("failed to create dnat %s, %v", cachedDnat.Name, err)
 		return err
 	}
@@ -404,7 +407,7 @@ func (c *Controller) handleUpdateOvnDnatRule(key string) error {
 		klog.Error(err)
 		return err
 	}
-	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, "", key); err != nil {
+	if err := c.checkEipPortConflict(eipName, cachedDnat.Spec.ExternalPort, cachedDnat.Spec.Protocol, "", cachedDnat); err != nil {
 		klog.Errorf("failed to update dnat %s, %v", cachedDnat.Name, err)
 		return err
 	}
@@ -630,7 +633,29 @@ func (c *Controller) delOvnDnatVips(dnat *fabricv1.OvnDnatRule) error {
 			return err
 		}
 	}
-	return nil
+	return c.deleteEmptyDnatLoadBalancer(dnat.Name)
+}
+
+// deleteEmptyDnatLoadBalancer removes the row of a deleted rule, which a later rule of the same
+// name would otherwise reuse with its old protocol.
+func (c *Controller) deleteEmptyDnatLoadBalancer(name string) error {
+	vpcs, err := c.vpcsLister.List(labels.Everything())
+	if err != nil {
+		return err
+	}
+	// a rule may be named like a VPC load balancer, which is often empty and has to stay
+	for _, vpc := range vpcs {
+		lbs := c.GenVpcLoadBalancer(vpc.Name)
+		if slices.Contains([]string{
+			lbs.TCPLoadBalancer, lbs.TCPSessLoadBalancer, lbs.UDPLoadBalancer,
+			lbs.UDPSessLoadBalancer, lbs.SctpLoadBalancer, lbs.SctpSessLoadBalancer,
+		}, name) {
+			return nil
+		}
+	}
+	return c.OVNNbClient.DeleteLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
+		return lb.Name == name && lb.ExternalIDs["vendor"] == util.VendorTag && len(lb.Vips) == 0
+	})
 }
 
 func (c *Controller) syncOvnDnatFinalizer(cl client.Client) error {

@@ -238,13 +238,25 @@ func (c *OVNNbClient) CreateVirtualLogicalSwitchPorts(lsName string, ips ...stri
 }
 
 func (c *OVNNbClient) CreateVirtualLogicalSwitchPort(lspName, lsName, ip string) error {
-	exist, err := c.LogicalSwitchPortExists(lspName)
+	existing, err := c.GetLogicalSwitchPort(lspName, true)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
 
-	if exist {
+	if existing != nil {
+		// ports of dual stack Vips used to carry both addresses, which OVN does not take
+		if existing.Type != "virtual" || existing.Options["virtual-ip"] == ip {
+			return nil
+		}
+		if existing.Options == nil {
+			existing.Options = make(map[string]string)
+		}
+		existing.Options["virtual-ip"] = ip
+		if err := c.UpdateLogicalSwitchPort(existing, &existing.Options); err != nil {
+			klog.Error(err)
+			return fmt.Errorf("update virtual logical switch port %s: %w", lspName, err)
+		}
 		return nil
 	}
 
@@ -372,6 +384,26 @@ func (c *OVNNbClient) SetVirtualLogicalSwitchPortVirtualParents(lspName, parents
 	if err := c.Transact("lsp-update", op); err != nil {
 		klog.Error(err)
 		return fmt.Errorf("set logical switch port virtual-parents %w", err)
+	}
+	return nil
+}
+
+// SetVirtualLogicalSwitchPortAddresses gives a virtual port its addresses, which is what puts
+// them into the address sets of its port groups.
+func (c *OVNNbClient) SetVirtualLogicalSwitchPortAddresses(lspName, addresses string) error {
+	lsp, err := c.GetLogicalSwitchPort(lspName, false)
+	if err != nil {
+		klog.Error(err)
+		return fmt.Errorf("get logical switch port %s: %w", lspName, err)
+	}
+	if lsp.Type != "virtual" || (len(lsp.Addresses) == 1 && lsp.Addresses[0] == addresses) {
+		return nil
+	}
+
+	lsp.Addresses = []string{addresses}
+	if err := c.UpdateLogicalSwitchPort(lsp, &lsp.Addresses); err != nil {
+		klog.Error(err)
+		return fmt.Errorf("set logical switch port %s addresses: %w", lspName, err)
 	}
 	return nil
 }

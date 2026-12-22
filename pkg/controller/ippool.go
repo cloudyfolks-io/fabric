@@ -22,7 +22,13 @@ import (
 )
 
 func (c *Controller) enqueueAddIPPool(obj any) {
-	key := cache.MetaObjectToName(obj.(*fabricv1.IPPool)).String()
+	ippool := obj.(*fabricv1.IPPool)
+	// after a restart, an ippool that is already terminating only shows up here
+	if !ippool.DeletionTimestamp.IsZero() {
+		c.deleteIPPoolQueue.Add(ippool)
+		return
+	}
+	key := cache.MetaObjectToName(ippool).String()
 	klog.V(3).Infof("enqueue add ippool %s", key)
 	c.addOrUpdateIPPoolQueue.Add(key)
 }

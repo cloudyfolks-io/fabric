@@ -112,6 +112,7 @@ type LogicalSwitchPort interface {
 
 	CreateVirtualLogicalSwitchPort(lspName, lsName, ip string) error
 
+	SetVirtualLogicalSwitchPortAddresses(lspName, addresses string) error
 	SetVirtualLogicalSwitchPortVirtualParents(lsName, parents string) error
 	SetLogicalSwitchPortDHCPOptions(portName string, dhcpOptions *DHCPOptionsUUIDs) error
 	ReconcilePortDHCPOptions(lsName, portName string, subnetDHCP *DHCPOptionsUUIDs, cidrBlock, gateway, v4Options, v6Options string, mtu int) (*DHCPOptionsUUIDs, bool, error)

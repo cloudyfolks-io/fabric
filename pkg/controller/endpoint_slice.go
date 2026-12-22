@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -235,6 +236,8 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		}
 	}
 
+	// returned at the end, so that a probe VIP that is not ready does not hold back forwarding
+	var probeVipErr error
 	for _, lbVip := range lbVips {
 		skipHealthCheck := ignoreHealthCheck || !slices.Contains(annotationVips, lbVip)
 		for _, port := range svc.Spec.Ports {
@@ -259,16 +262,25 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 
 			backends = c.getEndpointBackend(endpointSlices, port, lbVip)
 			if len(backends) != 0 {
-				if !skipHealthCheck {
-					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
+				healthCheck := !skipHealthCheck
+				if healthCheck {
+					// OVN forwards only to mapped backends once a frontend is checked.
+					if healthCheck, err = c.allBackendsMapped(endpointSlices, svc, backends); err != nil {
 						return err
 					}
-					externals = map[string]string{util.SwitchLBRuleSubnet: subnetName}
+				}
+				if healthCheck {
+					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
+						probeVipErr = err
+						healthCheck = false
+					} else {
+						externals = map[string]string{util.SwitchLBRuleSubnet: subnetName}
+					}
 				}
 				if isPreferLocalBackend {
 					checkIP = util.MasqueradeCheckIP
 				}
-				if !skipHealthCheck || isPreferLocalBackend {
+				if healthCheck || isPreferLocalBackend {
 					ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
 					if err != nil {
 						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
@@ -283,7 +295,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					Owner:                  key,
 					UID:                    string(svc.UID),
 					Backends:               backends,
-					HealthCheck:            !skipHealthCheck,
+					HealthCheck:            healthCheck,
 					IPPortMappings:         ipPortMapping,
 					HealthCheckExternalIDs: externals,
 				}); err != nil {
@@ -320,7 +332,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	}
 
 	if svc.Annotations[util.VpcAnnotation] == vpcName {
-		return nil
+		return probeVipErr
 	}
 
 	patch, err := json.Marshal(map[string]any{
@@ -334,10 +346,10 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		return err
 	}
 	_, err = c.config.KubeClient.CoreV1().Services(namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
-	if errors.IsNotFound(err) {
-		return nil
+	if err != nil && !errors.IsNotFound(err) {
+		return err
 	}
-	return err
+	return probeVipErr
 }
 
 func (c *Controller) replaceEndpointAddressesWithSecondaryIPs(endpointSlices []*discoveryv1.EndpointSlice, pods []*v1.Pod) error {
@@ -547,6 +559,32 @@ func (c *Controller) enqueueStaticEndpointUpdateInNamespace(namespace string) {
 	}
 }
 
+// allBackendsMapped reports whether OVN has a logical port to probe for every backend.
+func (c *Controller) allBackendsMapped(endpointSlices []*discoveryv1.EndpointSlice, svc *v1.Service, backends []string) (bool, error) {
+	mapping, err := c.getIPPortMapping(endpointSlices, svc, "")
+	if err != nil {
+		return false, err
+	}
+	for _, backend := range backends {
+		ip, _, err := net.SplitHostPort(backend)
+		if err != nil {
+			return false, err
+		}
+		if util.CheckProtocol(ip) == fabricv1.ProtocolIPv6 {
+			ip = fmt.Sprintf("[%s]", ip)
+		}
+		lspName, _, _ := strings.Cut(mapping[ip], ":")
+		if lspName == "" {
+			return false, nil
+		}
+		lsp, err := c.OVNNbClient.GetLogicalSwitchPort(lspName, true)
+		if err != nil || lsp == nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // serviceHealthChecksDisabled is the one place that defines Fabric's default:
 // checks are off only for the literal "false". A missing, empty or any other
 // value leaves them on, and they are then programmed for the IPv4 addresses of
@@ -739,6 +777,7 @@ func (c *Controller) findVpcAndSubnetWithNoTargets(endpointSlices []*discoveryv1
 
 func (c *Controller) getEndpointBackend(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) (backends []string) {
 	protocol := util.CheckProtocol(serviceIP)
+	var terminating []string
 
 	for _, endpointSlice := range endpointSlices {
 		var targetPort int32
@@ -753,19 +792,34 @@ func (c *Controller) getEndpointBackend(endpointSlices []*discoveryv1.EndpointSl
 		}
 
 		for _, endpoint := range endpointSlice.Endpoints {
-			if !endpointReady(endpoint) {
+			ready := endpointReady(endpoint)
+			if !ready && !endpointServingAndTerminating(endpoint) {
 				continue
 			}
 
 			for _, address := range endpoint.Addresses {
-				if util.CheckProtocol(address) == protocol {
+				if util.CheckProtocol(address) != protocol {
+					continue
+				}
+				if ready {
 					backends = append(backends, util.JoinHostPort(address, targetPort))
+				} else {
+					terminating = append(terminating, util.JoinHostPort(address, targetPort))
 				}
 			}
 		}
 	}
 
+	// As kube-proxy does: with no ready endpoint left, terminating ones that still serve keep the traffic.
+	if len(backends) == 0 {
+		return terminating
+	}
 	return backends
+}
+
+func endpointServingAndTerminating(endpoint discoveryv1.Endpoint) bool {
+	return endpoint.Conditions.Serving != nil && *endpoint.Conditions.Serving &&
+		endpoint.Conditions.Terminating != nil && *endpoint.Conditions.Terminating
 }
 
 func endpointReady(endpoint discoveryv1.Endpoint) bool {

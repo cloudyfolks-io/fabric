@@ -251,6 +251,7 @@ rules:
       - "get"
       - "list"
       - "watch"
+{{- if .Values.features.enableOvnIpsec }}
   - apiGroups:
       - certificates.k8s.io
     resources:
@@ -258,6 +259,7 @@ rules:
       - certificatesigningrequests/approval
     verbs:
       - update
+{{- end }}
   - apiGroups:
       - ""
     resources:
@@ -273,6 +275,7 @@ rules:
       - fabric-tls
     verbs:
       - update
+{{- if .Values.features.enableOvnIpsec }}
   - apiGroups:
       - certificates.k8s.io
     resourceNames:
@@ -282,6 +285,7 @@ rules:
     verbs:
       - approve
       - sign
+{{- end }}
   - apiGroups:
       - kubevirt.io
     resources:

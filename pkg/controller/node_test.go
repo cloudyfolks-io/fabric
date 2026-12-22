@@ -596,12 +596,19 @@ func TestFetchPodsOnNodeSkipsSecondaryPortsOutsideClusterRouter(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 
+	// The primary NIC is in a custom VPC, the secondary one in the default VPC.
+	customPrimary := newPod("custom-primary", util.DefaultVpc)
+	customPrimary.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, util.OvnProvider)] = "customer"
+	customPrimary.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, util.OvnProvider)] = "tenant-vpc"
+	customPrimary.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)] = util.DefaultSubnet
+
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Pods: []*corev1.Pod{
 			plainPod,
 			newPod("tenant", "tenant-vpc"),
 			newPod("same-router", util.DefaultVpc),
 			newPod("no-router", ""),
+			customPrimary,
 		},
 		NetworkAttachments: []*nadv1.NetworkAttachmentDefinition{{
 			ObjectMeta: metav1.ObjectMeta{Name: "vpc", Namespace: "kube-system"},
@@ -635,5 +642,6 @@ func TestFetchPodsOnNodeSkipsSecondaryPortsOutsideClusterRouter(t *testing.T) {
 		port("same-router", provider),
 		port("no-router", util.OvnProvider),
 		port("no-router", provider),
+		port("custom-primary", provider),
 	}, ports)
 }

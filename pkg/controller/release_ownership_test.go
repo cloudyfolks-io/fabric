@@ -39,6 +39,26 @@ func TestMarkAndCleanLSP_ReleasesOnlyTheDeletedNic(t *testing.T) {
 	require.Equal(t, "10.0.0.12", addresses[0].IP)
 }
 
+func TestMarkAndCleanLSP_EnqueuesANodeWhoseLSPIsMissing(t *testing.T) {
+	allocated := func(name string) *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{util.AllocatedAnnotation: "true"}}}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Nodes: []*corev1.Node{
+		allocated("lost"), allocated("present"), {ObjectMeta: metav1.ObjectMeta{Name: "joining"}},
+	}})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.addNodeQueue = newTypedRateLimitingQueue[string]("AddNode", nil)
+	t.Cleanup(c.addNodeQueue.ShutDown)
+	fc.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{{Name: util.NodeLspName("present")}}, nil)
+
+	require.NoError(t, c.markAndCleanLSP())
+
+	require.Equal(t, 1, c.addNodeQueue.Len())
+	key, _ := c.addNodeQueue.Get()
+	require.Equal(t, "lost", key)
+}
+
 func TestHandleDeletePod_ReleasesAllocationWithoutIPCR(t *testing.T) {
 	pod, subnet := podEventFixture()
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*fabricv1.Subnet{subnet}})
