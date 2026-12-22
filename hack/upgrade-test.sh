@@ -8,9 +8,12 @@
 #     --to-ref REF         chart of the upgrade (default: from-ref)
 #     --to-image IMAGE     image of the upgrade (default: from-image)
 #     --upgrade FILE       file which defines upgrade(), or a name in hack/upgrade-test/
-#                          (restart, helm; default: helm)
+#                          (helm, nodes-first, restart, rollback; default: helm)
 #     --out DIR            logs and report.md (default: ./upgrade-test-out)
 #     --keep               leave the cluster and the containers
+#
+# NODE_PAUSE=SECONDS holds the ovs-ovn rollout that long after each node, to
+# stand for a region with many nodes.
 #
 # upgrade() runs under traffic. It marks its phases with "step NAME" and uses
 # "helm_upgrade REF IMAGE [helm arguments]", so a rollback or another order of
@@ -79,7 +82,7 @@ export KUBECONFIG=$OUT/kubeconfig
 cat >"$OUT/args.txt" <<EOF
 from $FROM_REF $FROM_IMAGE
 to $TO_REF $TO_IMAGE
-upgrade $(basename "$UPGRADE")
+upgrade $(basename "$UPGRADE")${NODE_PAUSE:+, node pause $NODE_PAUSE s}
 EOF
 
 now() { date +%s.%3N; }
@@ -689,6 +692,9 @@ CHANGES+=($!)
 policy_changes &
 CHANGES+=($!)
 sleep "$BASELINE"
+
+[ -z "${NODE_PAUSE:-}" ] ||
+    kubectl -n kube-system patch ds ovs-ovn -p "{\"spec\":{\"minReadySeconds\":$NODE_PAUSE}}"
 
 step upgrade
 # a subshell outside of any "||", so that a failed command still ends upgrade() there
