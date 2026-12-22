@@ -159,7 +159,13 @@ else
 fi
 ovs-vsctl set open . external-ids:ovn-remote-probe-interval="${OVN_REMOTE_PROBE_INTERVAL}"
 ovs-vsctl set open . external-ids:ovn-openflow-probe-interval="${OVN_REMOTE_OPENFLOW_INTERVAL}"
-ovs-vsctl set open . external-ids:ovn-match-northd-version="true"
+# An upgrade sets the hold on every node until northd runs the version of this
+# ovn-controller. With the match on, ovn-controller applies nothing until then.
+if [[ -n "$(ovs-vsctl --if-exists get open . external-ids:fabric-hold-northd-match)" ]]; then
+  ovs-vsctl set open . external-ids:ovn-match-northd-version="false"
+else
+  ovs-vsctl set open . external-ids:ovn-match-northd-version="true"
+fi
 ovs-vsctl set open . external-ids:ovn-encap-type="${TUNNEL_TYPE}"
 
 # Start ovn-controller

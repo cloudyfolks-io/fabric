@@ -23,6 +23,9 @@ spec:
     whenScaled: Delete
   {{- end }}
   {{- if not .Values.central.hcp.enabled }}
+  {{- if include "fabric.pauseForUpgrade" . }}
+  paused: true
+  {{- end }}
   strategy:
     rollingUpdate:
       maxSurge: 0

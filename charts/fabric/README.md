@@ -2595,7 +2595,7 @@ false
 true
 </pre>
 </td>
-			<td>Enable the pre-upgrade and post-upgrade hooks that run the OVS/OVN upgrade logic.</td>
+			<td>Upgrade the node agents before ovn-central and fabric-controller: pause both Deployments in an upgrade and run the pre-upgrade and post-upgrade hooks that resume them.</td>
 		</tr>
 		<tr>
 			<td>ovsOvn.upgrade.versionCompatibility</td>

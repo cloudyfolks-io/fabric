@@ -1,0 +1,24 @@
+suite: upgrade order
+templates:
+  - central/central-deployment.yaml
+  - controller/controller-deployment.yaml
+tests:
+  - it: pauses ovn-central and fabric-controller in an upgrade
+    release:
+      upgrade: true
+    asserts:
+      - equal:
+          path: spec.paused
+          value: true
+  - it: does not pause them at install
+    asserts:
+      - notExists:
+          path: spec.paused
+  - it: does not pause them without the upgrade hooks
+    release:
+      upgrade: true
+    set:
+      ovsOvn.upgrade.enabled: false
+    asserts:
+      - notExists:
+          path: spec.paused

@@ -211,6 +211,17 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/*
+An upgrade holds back ovn-central and fabric-controller until every node runs the
+new ovn-controller. The post-upgrade hook resumes them, so this follows the
+condition of the hooks.
+*/}}
+{{- define "fabric.pauseForUpgrade" -}}
+{{- if and .Release.IsUpgrade .Values.ovsOvn.upgrade.enabled (include "fabric.renderFullOnly" .) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "fabric.k8sNodeCount" -}}
 {{- $nodes := lookup "v1" "Node" "" "" -}}
 {{- if and $nodes $nodes.items -}}
