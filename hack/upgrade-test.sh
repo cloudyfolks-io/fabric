@@ -167,7 +167,12 @@ helm_upgrade() {
 wait_rollouts() {
     local object
     for object in deploy/ovn-central ds/ovs-ovn deploy/fabric-controller ds/fabric-cni deploy/fabric-monitor ds/fabric-pinger; do
-        kubectl -n kube-system rollout status "$object" --timeout=900s || return
+        # "rollout status" knows no OnDelete
+        if [ "$(kubectl -n kube-system get "$object" -o jsonpath='{.spec.updateStrategy.type}')" = OnDelete ]; then
+            kubectl -n kube-system wait pod -l app=ovs --for=condition=Ready --timeout=900s || return
+        else
+            kubectl -n kube-system rollout status "$object" --timeout=900s || return
+        fi
     done
 }
 
