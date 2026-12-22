@@ -247,8 +247,10 @@ func (c *Controller) releaseUnmarkedProbeVIP(subnet string) error {
 	if err != nil {
 		return err
 	}
-	if isManagedProbeVIP(vip) || !isProbeVIPShaped(vip) || vip.Labels[util.IPReservedLabel] != "" ||
-		!vip.DeletionTimestamp.IsZero() {
+	// only a VIP with exactly these labels counts as used, and so can be the last user
+	reservedBy, reserved := vip.Labels[util.IPReservedLabel]
+	if !reserved || reservedBy != "" || vip.Labels[util.SubnetNameLabel] != subnet ||
+		isManagedProbeVIP(vip) || !isProbeVIPShaped(vip) || !vip.DeletionTimestamp.IsZero() {
 		return nil
 	}
 	inUse, err := c.subnetHasHealthChecks(subnet)

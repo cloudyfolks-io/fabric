@@ -98,11 +98,12 @@ func TestDeletingSubnetRemovesItsUnmarkedProbeVIP(t *testing.T) {
 
 func TestDeletingSubnetKeepsVipsThatAreNotProbeVIPs(t *testing.T) {
 	for name, mutate := range map[string]func(*fabricv1.Vip){
-		"namespace":         func(vip *fabricv1.Vip) { vip.Spec.Namespace = "default" },
-		"type":              func(vip *fabricv1.Vip) { vip.Spec.Type = util.SwitchLBRuleVip },
-		"other name":        func(vip *fabricv1.Vip) { vip.Name = "reserved" },
-		"selector":          func(vip *fabricv1.Vip) { vip.Spec.Selector = []string{"app: x"} },
-		"reserved by a pod": func(vip *fabricv1.Vip) { vip.Labels[util.IPReservedLabel] = "web.default" },
+		"namespace":           func(vip *fabricv1.Vip) { vip.Spec.Namespace = "default" },
+		"type":                func(vip *fabricv1.Vip) { vip.Spec.Type = util.SwitchLBRuleVip },
+		"other name":          func(vip *fabricv1.Vip) { vip.Name = "reserved" },
+		"selector":            func(vip *fabricv1.Vip) { vip.Spec.Selector = []string{"app: x"} },
+		"reserved by a pod":   func(vip *fabricv1.Vip) { vip.Labels[util.IPReservedLabel] = "web.default" },
+		"not counted as used": func(vip *fabricv1.Vip) { delete(vip.Labels, util.IPReservedLabel) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			fc, _, deletes := hangingSubnetFixture(t, mutate)
