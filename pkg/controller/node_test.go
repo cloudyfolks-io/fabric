@@ -646,21 +646,28 @@ func TestFetchPodsOnNodeSkipsSecondaryPortsOutsideClusterRouter(t *testing.T) {
 	}, ports)
 }
 
-func TestFetchPodsOnNodeSkipsAPodWhoseNetworksCannotBeResolved(t *testing.T) {
-	newPod := func(name, subnet string) *corev1.Pod {
-		return &corev1.Pod{
+func TestFetchPodsOnNodeKeepsThePortsOfAPodWhoseNetworksCannotBeResolved(t *testing.T) {
+	const provider = "gone.default." + util.OvnProvider
+	const custom = "custom.default." + util.OvnProvider
+	newPod := func(name string, routers map[string]string) *corev1.Pod {
+		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceDefault, Annotations: map[string]string{
-				util.LogicalSwitchAnnotation:                                        subnet,
-				fmt.Sprintf(util.AllocatedAnnotationTemplate, util.OvnProvider):     "true",
-				fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, util.OvnProvider): subnet,
-				fmt.Sprintf(util.LogicalRouterAnnotationTemplate, util.OvnProvider): util.DefaultVpc,
+				util.LogicalSwitchAnnotation: util.DefaultSubnet,
 			}},
 			Spec:   corev1.PodSpec{NodeName: "node-a"},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
+		for provider, router := range routers {
+			pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] = "true"
+			pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, provider)] = router
+		}
+		return pod
 	}
+	broken := newPod("broken", map[string]string{util.OvnProvider: util.DefaultVpc, provider: util.DefaultVpc, custom: "tenant", "macvlan.default": ""})
+	// this attachment no longer exists
+	broken.Annotations[nadv1.NetworkAttachmentAnnot] = "default/gone"
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-		Pods: []*corev1.Pod{newPod("broken", "deleted-subnet"), newPod("healthy", util.DefaultSubnet)},
+		Pods: []*corev1.Pod{broken, newPod("healthy", map[string]string{util.OvnProvider: util.DefaultVpc})},
 		Subnets: []*fabricv1.Subnet{{
 			ObjectMeta: metav1.ObjectMeta{Name: util.DefaultSubnet},
 			Spec:       fabricv1.SubnetSpec{Provider: util.OvnProvider, Vpc: util.DefaultVpc},
@@ -670,5 +677,9 @@ func TestFetchPodsOnNodeSkipsAPodWhoseNetworksCannotBeResolved(t *testing.T) {
 
 	ports, err := fc.fakeController.fetchPodsOnNode("node-a")
 	require.NoError(t, err)
-	require.Equal(t, []string{"healthy.default"}, ports)
+	require.ElementsMatch(t, []string{
+		"healthy.default",
+		"broken.default",
+		ovs.PodNameToPortName("broken", metav1.NamespaceDefault, provider),
+	}, ports)
 }

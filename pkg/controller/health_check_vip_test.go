@@ -241,7 +241,8 @@ func TestHealthCheckVIPInformerAddOnRestart(t *testing.T) {
 	legacy := terminating.DeepCopy()
 	legacy.Name, legacy.Spec.Subnet, legacy.Annotations = "legacy", "legacy", nil
 	controller.enqueueAddVirtualIP(legacy)
-	require.Equal(t, 2, controller.addVirtualIPQueue.Len(), "legacy ADD behavior remains unchanged")
+	require.Equal(t, 1, controller.addVirtualIPQueue.Len())
+	require.Equal(t, 1, controller.updateVirtualIPQueue.Len(), "no other event follows for a VIP without the annotation")
 }
 
 func TestHealthCheckVIPDeletionReleasesOnlyItsIPAMReservation(t *testing.T) {

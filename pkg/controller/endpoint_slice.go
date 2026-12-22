@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -264,9 +265,10 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 			backends = c.getEndpointBackend(endpointSlices, port, lbVip)
 			if len(backends) != 0 {
 				healthCheck := !skipHealthCheck
+				var stopped map[string]string
 				if healthCheck {
 					// OVN forwards only to mapped backends once a frontend is checked.
-					if healthCheck, err = c.allBackendsMapped(endpointSlices, svc, backends); err != nil {
+					if healthCheck, stopped, err = c.allBackendsMapped(lb, endpointSlices, svc, backends); err != nil {
 						return err
 					}
 				}
@@ -291,6 +293,12 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					if err != nil {
 						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
 					}
+				}
+				if healthCheck && len(stopped) != 0 {
+					// the claim removes the mappings that it does not name
+					merged := maps.Clone(stopped)
+					maps.Copy(merged, ipPortMapping)
+					ipPortMapping = merged
 				}
 				vip = util.JoinHostPort(lbVip, port.Port)
 				klog.Infof("claim vip endpoint %s with backends %v on LB %s for service %s", vip, backends, lb, key)
@@ -566,18 +574,22 @@ func (c *Controller) enqueueStaticEndpointUpdateInNamespace(namespace string) {
 }
 
 // allBackendsMapped reports whether OVN has a logical port to probe for every backend that stays.
-// A backend of a pod being deleted does not count: it must not take the check from the others.
-func (c *Controller) allBackendsMapped(endpointSlices []*discoveryv1.EndpointSlice, svc *v1.Service, backends []string) (bool, error) {
+// A backend of a pod being deleted does not count: it must not take the check from the others. A
+// backend that only has a mapping from earlier, such as a stopped VM in a static list, does count:
+// OVN sends it nothing until its port is back. Those mappings are returned.
+func (c *Controller) allBackendsMapped(lbName string, endpointSlices []*discoveryv1.EndpointSlice, svc *v1.Service, backends []string) (bool, map[string]string, error) {
 	mapping, err := c.getIPPortMapping(endpointSlices, svc, "")
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	leaving := c.leavingPodAddresses(endpointSlices)
 	mapped := false
+	stopped := make(map[string]string)
+	var lb *ovnnb.LoadBalancer
 	for _, backend := range backends {
 		ip, _, err := net.SplitHostPort(backend)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		key := ip
 		if util.CheckProtocol(ip) == fabricv1.ProtocolIPv6 {
@@ -586,17 +598,26 @@ func (c *Controller) allBackendsMapped(endpointSlices []*discoveryv1.EndpointSli
 		var lsp *ovnnb.LogicalSwitchPort
 		if lspName, _, _ := strings.Cut(mapping[key], ":"); lspName != "" {
 			if lsp, err = c.OVNNbClient.GetLogicalSwitchPort(lspName, true); err != nil {
-				return false, err
+				return false, nil, err
 			}
 		}
 		switch {
 		case lsp != nil:
 			mapped = true
 		case !leaving[ip]:
-			return false, nil
+			if lb == nil {
+				if lb, err = c.OVNNbClient.GetLoadBalancer(lbName, true); err != nil || lb == nil {
+					return false, nil, err
+				}
+			}
+			if lb.IPPortMappings[key] == "" {
+				return false, nil, nil
+			}
+			mapped = true
+			stopped[key] = lb.IPPortMappings[key]
 		}
 	}
-	return mapped, nil
+	return mapped, stopped, nil
 }
 
 // leavingPodAddresses returns the endpoint addresses whose target pod is being deleted or gone.
