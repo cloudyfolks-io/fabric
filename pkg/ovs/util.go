@@ -154,6 +154,31 @@ func formatDHCPOptions(options map[string]string) string {
 	return sb.String()
 }
 
+// splitDHCPOptions splits on the commas outside braces: a list value such as
+// classless_static_route={10.0.0.0/24,10.0.0.1} keeps its commas.
+func splitDHCPOptions(raw string) []string {
+	var options []string
+	depth, start := 0, 0
+	for i, r := range raw {
+		switch r {
+		case '{':
+			depth++
+		case '}':
+			depth = max(depth-1, 0)
+		case ',':
+			if depth == 0 {
+				options = append(options, raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	// A brace that is never closed must not swallow the options after it.
+	if depth != 0 {
+		return strings.Split(raw, ",")
+	}
+	return append(options, raw[start:])
+}
+
 func parseDHCPOptions(raw string) map[string]string {
 	if len(raw) == 0 {
 		return nil
@@ -162,8 +187,7 @@ func parseDHCPOptions(raw string) map[string]string {
 	dhcpOpt := make(map[string]string)
 
 	raw = strings.ReplaceAll(raw, " ", "")
-	options := strings.SplitSeq(raw, ",")
-	for option := range options {
+	for _, option := range splitDHCPOptions(raw) {
 		kv := strings.Split(option, "=")
 
 		if len(kv) != 2 || len(kv[0]) == 0 || len(kv[1]) == 0 {

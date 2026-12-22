@@ -510,3 +510,18 @@ func TestFormatDHCPOptions(t *testing.T) {
 		})
 	}
 }
+
+func Test_parseDHCPOptionsListValues(t *testing.T) {
+	t.Parallel()
+
+	options := map[string]string{
+		"classless_static_route": "{10.0.0.0/24,10.0.0.1,0.0.0.0/0,10.0.0.254}",
+		"ntp_server":             "{10.0.0.2,10.0.0.3}",
+		"lease_time":             "60",
+	}
+	parsed := parseDHCPOptions("classless_static_route={10.0.0.0/24,10.0.0.1,0.0.0.0/0,10.0.0.254},ntp_server={10.0.0.2, 10.0.0.3},lease_time=60")
+	require.Equal(t, options, parsed)
+	require.Equal(t, options, parseDHCPOptions(formatDHCPOptions(parsed)))
+
+	require.Equal(t, map[string]string{"router": "{10.0.0.1", "mtu": "1400"}, parseDHCPOptions("router={10.0.0.1,mtu=1400"))
+}
