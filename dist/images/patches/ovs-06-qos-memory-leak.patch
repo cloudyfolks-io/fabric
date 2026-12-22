@@ -1,0 +1,125 @@
+From 113f86217bde72c37b8f2f72851a7cb9b5e12284 Mon Sep 17 00:00:00 2001
+From: zhangzujian <zhangzujian.7@gmail.com>
+Date: Sun, 30 Mar 2025 06:16:46 +0000
+Subject: [PATCH 06/13] fix memory leak in qos
+
+---
+ lib/netdev-linux.c | 56 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/lib/netdev-linux.c b/lib/netdev-linux.c
+index 68c0b7d15..288a6bdd9 100644
+--- a/lib/netdev-linux.c
++++ b/lib/netdev-linux.c
+@@ -4041,6 +4041,13 @@ codel_install__(struct netdev *netdev_, uint32_t target, uint32_t limit,
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     struct codel *codel;
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     codel = xmalloc(sizeof *codel);
+     tc_init(&codel->tc, &tc_ops_codel);
+     codel->target = target;
+@@ -4252,6 +4259,13 @@ fqcodel_install__(struct netdev *netdev_, uint32_t target, uint32_t limit,
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     struct fqcodel *fqcodel;
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     fqcodel = xmalloc(sizeof *fqcodel);
+     tc_init(&fqcodel->tc, &tc_ops_fqcodel);
+     fqcodel->target = target;
+@@ -4474,6 +4488,13 @@ sfq_install__(struct netdev *netdev_, uint32_t quantum, uint32_t perturb)
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     struct sfq *sfq;
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     sfq = xmalloc(sizeof *sfq);
+     tc_init(&sfq->tc, &tc_ops_sfq);
+     sfq->perturb = perturb;
+@@ -4649,6 +4670,13 @@ netem_install__(struct netdev *netdev_, uint32_t latency,
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     struct netem *netem;
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     netem = xmalloc(sizeof *netem);
+     tc_init(&netem->tc, &tc_ops_netem);
+     netem->latency = latency;
+@@ -4839,6 +4867,13 @@ htb_install__(struct netdev *netdev_, uint64_t max_rate)
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     struct htb *htb;
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     htb = xmalloc(sizeof *htb);
+     tc_init(&htb->tc, &tc_ops_htb);
+     htb->max_rate = max_rate;
+@@ -5347,6 +5382,13 @@ hfsc_install__(struct netdev *netdev_, uint32_t max_rate)
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     struct hfsc *hfsc;
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     hfsc = xmalloc(sizeof *hfsc);
+     tc_init(&hfsc->tc, &tc_ops_hfsc);
+     hfsc->max_rate = max_rate;
+@@ -5818,6 +5860,13 @@ noop_install__(struct netdev *netdev_)
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     static const struct tc tc = TC_INITIALIZER(&tc, &tc_ops_default);
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     netdev->tc = CONST_CAST(struct tc *, &tc);
+ }
+ 
+@@ -5853,6 +5902,13 @@ default_install__(struct netdev *netdev_)
+     struct netdev_linux *netdev = netdev_linux_cast(netdev_);
+     static const struct tc tc = TC_INITIALIZER(&tc, &tc_ops_default);
+ 
++    if (netdev->tc) {
++        if (netdev->tc->ops->tc_destroy) {
++            netdev->tc->ops->tc_destroy(netdev->tc);
++        }
++        netdev->tc = NULL;
++    }
++
+     /* Nothing but a tc class implementation is allowed to write to a tc.  This
+      * class never does that, so we can legitimately use a const tc object. */
+     netdev->tc = CONST_CAST(struct tc *, &tc);

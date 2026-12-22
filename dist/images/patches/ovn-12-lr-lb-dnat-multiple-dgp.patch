@@ -1,0 +1,41 @@
+From e5916eb53abc3b7d28c407c3c47566c46116090a Mon Sep 17 00:00:00 2001
+From: zhangzujian <zhangzujian.7@gmail.com>
+Date: Thu, 10 Apr 2025 01:31:33 +0000
+Subject: [PATCH] fix lr-lb dnat with multiple distributed gateway ports
+
+Signed-off-by: zcq98 <zhaocongqi_yewu@cmss.chinamobile.com>
+Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
+---
+ northd/northd.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/northd/northd.c b/northd/northd.c
+index 5ab7fd58c..119d0d831 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -13943,8 +13943,20 @@ build_distr_lrouter_nat_flows_for_lb(struct lrouter_nat_lb_flows_ctx *ctx,
+     if (lb_is_centralized &&
+         (!vector_is_empty(&ctx->lb_vip->backends) ||
+         !ctx->lb_vip->empty_backend_rej)) {
+-        ds_put_format(ctx->new_match, " && is_chassis_resident(%s)",
+-                      dgp->cr_port->json_key);
++        if (vector_len(&od->l3dgw_ports) > 1) {
++            struct ovn_port *vip_dgp;
++            VECTOR_FOR_EACH (&od->l3dgw_ports, vip_dgp) {
++                if (lrp_find_member_ip(vip_dgp, ctx->lb_vip->vip_str)) {
++                    ds_put_format(ctx->new_match,
++                                  " && is_chassis_resident(%s)",
++                                  vip_dgp->cr_port->json_key);
++                    break;
++                }
++            }
++        } else {
++            ds_put_format(ctx->new_match, " && is_chassis_resident(%s)",
++                          dgp->cr_port->json_key);
++        }
+     }
+ 
+     ovn_lflow_add(ctx->lflows, od, S_ROUTER_IN_DNAT, ctx->prio,
+-- 
+2.0
+

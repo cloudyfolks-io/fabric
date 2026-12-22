@@ -3,71 +3,76 @@ FROM ubuntu:24.04 AS ovs-builder
 
 ARG ARCH
 # Available DPDK versions: http://core.dpdk.org/download/
-ARG DPDK_VERSION=24.11.2
+ARG DPDK_VERSION=25.11.2
 ARG DEBIAN_FRONTEND=noninteractive
 ARG SRC_DIR='/usr/src'
 ARG PIP_BREAK_SYSTEM_PACKAGES=1
 
-ADD patches/4228eab1d722087ba795e310eadc9e25c4513ec1.patch $SRC_DIR
-ADD patches/54056ea65dc28aa1c4c721a2a34d7913f79f8376.patch $SRC_DIR
-ADD patches/6b4dcb311f171d81a5d40ea51a273fc356c123db.patch $SRC_DIR
-ADD patches/f627b7721ec282f2edaf798913b1559b939687f0.patch $SRC_DIR
-ADD patches/3f3e3a436ff5eb2eaafbeeae8ea9dc0c514fe8a3.patch $SRC_DIR
-ADD patches/a6cb8215a80635129e4fada4c0d25c25fb746bf7.patch $SRC_DIR
-ADD patches/d4d76ddb2e12cdd9e73bb5e008ebb9fd1b4d6ca6.patch $SRC_DIR
-ADD patches/ovsdb-raft-delay-join-completion.patch $SRC_DIR
-ADD patches/ffd2328d4a55271569e2b89e54a2c18f4e186af8.patch $SRC_DIR
-ADD patches/d088c5d8c263552c5a31d87813991aee30ab74de.patch $SRC_DIR
-ADD patches/1b31f07dc60c016153fa35d936cdda0e02e58492.patch $SRC_DIR
-ADD patches/9ee66bd91be65605cffb9a490b4dba3bc13358e9.patch $SRC_DIR
-ADD patches/e889d46924085ca0fe38a2847da973dfe6ea100e.patch $SRC_DIR
-ADD patches/f9e97031b56ab5747b5d73629198331a6daacdfd.patch $SRC_DIR
-ADD patches/pinctrl-adapt-ovs-compose-nd-ns.patch $SRC_DIR
-ADD patches/physical-refresh-localnet-on-gateway-move.patch $SRC_DIR
+ADD patches/ovs-01-trim-memory-ofport-usage.patch $SRC_DIR
+ADD patches/ovs-02-election-timer-5s.patch $SRC_DIR
+ADD patches/ovs-03-fdb-update-log.patch $SRC_DIR
+ADD patches/ovs-04-fdb-hairpin-mac-learning.patch $SRC_DIR
+ADD patches/ovs-05-join-cluster-sid.patch $SRC_DIR
+ADD patches/ovs-06-qos-memory-leak.patch $SRC_DIR
+ADD patches/ovs-07-ovsdb-tool-fix-cluster.patch $SRC_DIR
+ADD patches/ovs-08-ovsdb-tool-rejoin-cluster.patch $SRC_DIR
+ADD patches/ovs-09-raft-delay-join-completion.patch $SRC_DIR
+ADD patches/ovs-10-netdev-get-addrs-netlink.patch $SRC_DIR
+ADD patches/ovs-11-skip-kube-ipvs0-source-address.patch $SRC_DIR
+ADD patches/ovs-12-default-probe-60s.patch $SRC_DIR
+ADD patches/ovn-02-src-route-priority.patch $SRC_DIR
+ADD patches/ovn-03-bcast-arp-req-flood-option.patch $SRC_DIR
+ADD patches/ovn-04-no-garp-for-fabric-ports.patch $SRC_DIR
+ADD patches/ovn-19-physical-refresh-localnet-on-gateway-move.patch $SRC_DIR
 
 RUN apt update && apt install -y git curl
 
 # The support for AVX-512 depends on your build machine's CPU. judge it support the avx512 use the command 'cat /proc/cpuinfo | grep avx512'
-RUN cd /usr/src/ && \
-    git clone -b branch-3.5 --depth=1 https://github.com/openvswitch/ovs.git && \
-    cd ovs && \
-    # fix memory leak by ofport_usage and trim memory periodically
-    git apply $SRC_DIR/4228eab1d722087ba795e310eadc9e25c4513ec1.patch && \
-    # increase election timer
-    git apply $SRC_DIR/54056ea65dc28aa1c4c721a2a34d7913f79f8376.patch && \
-    # add fdb update logging
-    git apply $SRC_DIR/6b4dcb311f171d81a5d40ea51a273fc356c123db.patch && \
-    # fdb: fix mac learning in environments with hairpin enabled
-    git apply $SRC_DIR/f627b7721ec282f2edaf798913b1559b939687f0.patch && \
-    # ovsdb-tool: add optional server id parameter for "join-cluster" command
-    git apply $SRC_DIR/3f3e3a436ff5eb2eaafbeeae8ea9dc0c514fe8a3.patch && \
-    # fix memory leak in qos
-    git apply $SRC_DIR/a6cb8215a80635129e4fada4c0d25c25fb746bf7.patch && \
+# branch-3.7
+ARG OVS_COMMIT=948ef606fa99872703e5b054cb91849d650675ff
+RUN git init -q /usr/src/ovs && cd /usr/src/ovs && \
+    git fetch -q --depth=1 https://github.com/openvswitch/ovs.git $OVS_COMMIT && \
+    git checkout -q FETCH_HEAD && \
+    # free ofport_usage entries and trim memory periodically
+    git apply $SRC_DIR/ovs-01-trim-memory-ofport-usage.patch && \
+    # raise the default raft election timer to 5s
+    git apply $SRC_DIR/ovs-02-election-timer-5s.patch && \
+    # log fdb updates
+    git apply $SRC_DIR/ovs-03-fdb-update-log.patch && \
+    # fdb: keep hairpinned frames from moving a learned MAC
+    git apply $SRC_DIR/ovs-04-fdb-hairpin-mac-learning.patch && \
+    # ovsdb-tool: add an optional server id to "join-cluster"
+    git apply $SRC_DIR/ovs-05-join-cluster-sid.patch && \
+    # fix a memory leak in qos
+    git apply $SRC_DIR/ovs-06-qos-memory-leak.patch && \
     # ovsdb-tool: add command fix-cluster
-    git apply $SRC_DIR/d4d76ddb2e12cdd9e73bb5e008ebb9fd1b4d6ca6.patch && \
+    git apply $SRC_DIR/ovs-07-ovsdb-tool-fix-cluster.patch && \
+    # ovsdb-tool: add commands db-raft-header/rejoin-cluster
+    git apply $SRC_DIR/ovs-08-ovsdb-tool-rejoin-cluster.patch && \
     # keep a rejoining server from electing itself with a singleton view
-    git apply $SRC_DIR/ovsdb-raft-delay-join-completion.patch && \
+    git apply $SRC_DIR/ovs-09-raft-delay-join-completion.patch && \
     # netdev: reduce cpu utilization for getting device addresses
-    git apply $SRC_DIR/ffd2328d4a55271569e2b89e54a2c18f4e186af8.patch && \
-    # ovs-router: skip getting source address for kube-ipvs0
-    git apply $SRC_DIR/d088c5d8c263552c5a31d87813991aee30ab74de.patch && \
-    # increase the default probe interval for large cluster
-    git apply $SRC_DIR/1b31f07dc60c016153fa35d936cdda0e02e58492.patch && \
+    git apply $SRC_DIR/ovs-10-netdev-get-addrs-netlink.patch && \
+    # ovs-router: skip getting the source address for kube-ipvs0
+    git apply $SRC_DIR/ovs-11-skip-kube-ipvs0-source-address.patch && \
+    # raise the default probe interval to 60s for large clusters
+    git apply $SRC_DIR/ovs-12-default-probe-60s.patch && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
-RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-org/ovn.git && \
-    cd ovn && \
-    # modify src route priority
-    git apply $SRC_DIR/9ee66bd91be65605cffb9a490b4dba3bc13358e9.patch && \
-    # fix reaching resubmit limit in underlay
-    git apply $SRC_DIR/e889d46924085ca0fe38a2847da973dfe6ea100e.patch && \
+# branch-26.03
+ARG OVN_COMMIT=b588d7da8c3050dc657225fb33e768f444f7074c
+RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
+    git fetch -q --depth=1 https://github.com/ovn-org/ovn.git $OVN_COMMIT && \
+    git checkout -q FETCH_HEAD && \
+    # lower the priority of src-ip routes
+    git apply $SRC_DIR/ovn-02-src-route-priority.patch && \
+    # northd: add nb option bcast_arp_req_flood
+    git apply $SRC_DIR/ovn-03-bcast-arp-req-flood-option.patch && \
     # ovn-controller: do not send GARP on localnet for fabric ports
-    git apply $SRC_DIR/f9e97031b56ab5747b5d73629198331a6daacdfd.patch && \
-    # adapt to the compose_nd_ns() signature change in ovs branch-3.5 commit 33825c273
-    git apply $SRC_DIR/pinctrl-adapt-ovs-compose-nd-ns.patch && \
+    git apply $SRC_DIR/ovn-04-no-garp-for-fabric-ports.patch && \
     # refresh localnet chassis-MAC rewrites when a distributed gateway moves
-    git apply $SRC_DIR/physical-refresh-localnet-on-gateway-move.patch && \
+    git apply $SRC_DIR/ovn-19-physical-refresh-localnet-on-gateway-move.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 
@@ -140,7 +145,7 @@ RUN mkdir -p /var/run/openvswitch && \
     mkdir -p /etc/cni/net.d && \
     mkdir -p /opt/cni/bin
 
-ARG DPDK_VERSION=24.11.2
+ARG DPDK_VERSION=25.11.2
 COPY --from=ovs-builder /usr/src/dpdk-stable-${DPDK_VERSION} /usr/src/dpdk-stable-${DPDK_VERSION}
 
 RUN cd /usr/src/dpdk-stable-${DPDK_VERSION} && \

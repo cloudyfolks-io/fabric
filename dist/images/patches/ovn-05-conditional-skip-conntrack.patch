@@ -1,0 +1,301 @@
+From 78cade01874292e2c101c39b975290ef6c812a50 Mon Sep 17 00:00:00 2001
+From: zhangzujian <zhangzujian.7@gmail.com>
+Date: Thu, 10 Apr 2025 01:31:32 +0000
+Subject: [PATCH] add support for conditionally skipping conntrack
+
+Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
+---
+ controller/lflow.c          | 11 +++++++++++
+ controller/ovn-controller.c | 27 ++++++++++++++++++++++++++-
+ controller/ovn-controller.h |  3 +++
+ lib/ovn-util.h              |  2 ++
+ northd/lflow-mgr.c          | 34 ++++++++++++++++++++++++++--------
+ northd/lflow-mgr.h          |  9 +++++++++
+ 6 files changed, 77 insertions(+), 9 deletions(-)
+
+diff --git a/controller/lflow.c b/controller/lflow.c
+index 1c2fb9276..000d337ad 100644
+--- a/controller/lflow.c
++++ b/controller/lflow.c
+@@ -33,6 +33,7 @@
+ #include "lib/lb.h"
+ #include "lib/ovn-l7.h"
+ #include "lib/ovn-sb-idl.h"
++#include "lib/ovn-util.h"
+ #include "lib/extend-table.h"
+ #include "lib/uuidset.h"
+ #include "neighbor-of.h"
+@@ -1092,6 +1093,16 @@ consider_logical_flow__(const struct sbrec_logical_flow *lflow,
+         return;
+     }
+ 
++    if (!lflow_kube_ovn_skip_ct) {
++        const char *hint = smap_get(&lflow->external_ids, "kube-ovn-hint");
++        if (hint && !strcmp(hint, OVN_LFLOW_HINT_KUBE_OVN_SKIP_CT)) {
++            VLOG_DBG("lflow "UUID_FMT
++                      " is not compatible with current kernel version, skip",
++                      UUID_ARGS(&lflow->header_.uuid));
++            return;
++        }
++    }
++
+     const char *io_port = smap_get(&lflow->tags, "in_out_port");
+     if (io_port) {
+         objdep_mgr_add(l_ctx_out->lflow_deps_mgr, OBJDEP_TYPE_PORTBINDING,
+diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
+index bfed8ebdb..d193896dd 100644
+--- a/controller/ovn-controller.c
++++ b/controller/ovn-controller.c
+@@ -23,6 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/utsname.h>
+ 
+ #include "bfd.h"
+ #include "binding.h"
+@@ -105,6 +106,8 @@
+ 
+ VLOG_DEFINE_THIS_MODULE(main);
+ 
++bool lflow_kube_ovn_skip_ct = false;
++
+ static unixctl_cb_func ct_zone_list;
+ static unixctl_cb_func extend_table_list;
+ static unixctl_cb_func inject_pkt;
+@@ -7406,6 +7409,25 @@ main(int argc, char *argv[])
+     char *ovs_remote = parse_options(argc, argv);
+     fatal_ignore_sigpipe();
+ 
++    errno = 0;
++    struct utsname info;
++    if (uname(&info)) {
++        perror("could not get kernel information");
++        exit(EXIT_FAILURE);
++    }
++
++    if (!strstr(info.release, "el8")) {
++        lflow_kube_ovn_skip_ct = true;
++    } else {
++        int kernel, major, minor, patch;
++        int n = sscanf(info.release, "%d.%d.%d-%d",
++                       &kernel, &major, &minor, &patch);
++        // RHEL 8.6 with kernel version 4.18.0-372 is not supported
++        if (n != 4 || kernel != 4 || major != 18 || minor != 0 || patch != 372) {
++            lflow_kube_ovn_skip_ct = true;
++        }
++    }
++
+     daemonize_start(true, false);
+ 
+     char *abs_unixctl_path = get_abs_unix_ctl_path(unixctl_path);
+@@ -7419,6 +7441,10 @@ main(int argc, char *argv[])
+ 
+     daemonize_complete();
+ 
++    VLOG_INFO("kernel version is %s", info.release);
++    VLOG_INFO("lflow_kube_ovn_skip_ct is %ssupported",
++              lflow_kube_ovn_skip_ct ? "" : "not ");
++
+     /* Register ofctrl seqno types. */
+     ofctrl_seq_type_nb_cfg = ofctrl_seqno_add_type();
+ 
+@@ -7522,7 +7548,6 @@ main(int argc, char *argv[])
+      * */
+ 
+     ovsdb_idl_omit(ovnsb_idl_loop.idl, &sbrec_sb_global_col_external_ids);
+-    ovsdb_idl_omit(ovnsb_idl_loop.idl, &sbrec_logical_flow_col_external_ids);
+     ovsdb_idl_omit(ovnsb_idl_loop.idl, &sbrec_port_binding_col_external_ids);
+     ovsdb_idl_omit(ovnsb_idl_loop.idl, &sbrec_ssl_col_external_ids);
+     ovsdb_idl_omit(ovnsb_idl_loop.idl,
+diff --git a/controller/ovn-controller.h b/controller/ovn-controller.h
+index 57d5577bc..cb255e7a2 100644
+--- a/controller/ovn-controller.h
++++ b/controller/ovn-controller.h
+@@ -18,6 +18,7 @@
+ #define OVN_CONTROLLER_H 1
+ 
+ #include <stdint.h>
++#include <stdbool.h>
+ 
+ struct ovsrec_bridge_table;
+ 
+@@ -26,4 +27,6 @@ const struct ovsrec_bridge *get_bridge(const struct ovsrec_bridge_table *,
+ 
+ enum chassis_tunnel_type get_tunnel_type(const char *name);
+ 
++extern bool lflow_kube_ovn_skip_ct;
++
+ #endif /* controller/ovn-controller.h */
+diff --git a/lib/ovn-util.h b/lib/ovn-util.h
+index dc6edf2d9..3c9b51368 100644
+--- a/lib/ovn-util.h
++++ b/lib/ovn-util.h
+@@ -34,6 +34,8 @@
+ #define ROUTE_ORIGIN_STATIC "static"
+ #define ROUTE_ORIGIN_LB "loadbalancer"
+ 
++#define OVN_LFLOW_HINT_KUBE_OVN_SKIP_CT "kube-ovn: skip conntrack"
++
+ #define ETH_CRC_LENGTH 4
+ #define ETHERNET_OVERHEAD (ETH_HEADER_LEN + ETH_CRC_LENGTH)
+ 
+diff --git a/northd/lflow-mgr.c b/northd/lflow-mgr.c
+index 7e7d0b1bd..6e4251da9 100644
+--- a/northd/lflow-mgr.c
++++ b/northd/lflow-mgr.c
+@@ -39,7 +39,8 @@ static void ovn_lflow_init(struct ovn_lflow *,
+                            uint16_t priority, char *match,
+                            char *actions, char *io_port,
+                            char *ctrl_meter, char *stage_hint,
+-                           bool acl_ct_translation, const char *where,
++                           bool acl_ct_translation,
++                           const char *kube_ovn_hint, const char *where,
+                            const char *flow_desc, struct uuid sbuuid);
+ static struct ovn_lflow *ovn_lflow_find(const struct hmap *lflows,
+                                         const struct ovn_stage *stage,
+@@ -59,7 +60,8 @@ static struct ovn_lflow *do_ovn_lflow_add(
+     const char *ctrl_meter,
+     const struct ovsdb_idl_row *stage_hint,
+     const char *where, const char *flow_desc,
+-    bool acl_ct_translation);
++    bool acl_ct_translation,
++    const char *kube_ovn_hint);
+ 
+ 
+ static struct ovs_mutex *lflow_hash_lock(const struct hmap *lflow_table,
+@@ -183,6 +185,7 @@ struct ovn_lflow {
+     char *actions;
+     char *io_port;
+     char *stage_hint;
++    const char *kube_ovn_hint;
+     char *ctrl_meter;
+     struct ovn_dp_group *dpg;    /* Link to unique Sb datapath group. */
+     const char *where;
+@@ -740,6 +743,7 @@ lflow_table_add_lflow__(struct lflow_table *lflow_table,
+                         const char *io_port, const char *ctrl_meter,
+                         bool acl_ct_translation,
+                         const struct ovsdb_idl_row *stage_hint,
++                        const char *kube_ovn_hint,
+                         const char *where, const char *flow_desc,
+                         struct lflow_ref *lflow_ref)
+     OVS_EXCLUDED(fake_hash_mutex)
+@@ -763,7 +767,7 @@ lflow_table_add_lflow__(struct lflow_table *lflow_table,
+                              : dp_bitmap_len,
+                          hash, stage, priority, match, actions,
+                          io_port, ctrl_meter, stage_hint, where, flow_desc,
+-                         acl_ct_translation);
++                         acl_ct_translation, kube_ovn_hint);
+ 
+     if (lflow_ref) {
+         struct lflow_ref_node *lrn =
+@@ -823,8 +827,8 @@ lflow_table_add_lflow(struct lflow_table_add_args *args)
+                             args->dp_bitmap_len, args->stage, args->priority,
+                             args->match, args->actions, args->io_port,
+                             args->ctrl_meter, args->acl_ct_translation,
+-                            args->stage_hint, args->where, args->flow_desc,
+-                            args->lflow_ref);
++                            args->stage_hint, args->kube_ovn_hint,
++                            args->where, args->flow_desc, args->lflow_ref);
+ }
+ 
+ struct ovn_dp_group *
+@@ -942,7 +946,8 @@ ovn_lflow_init(struct ovn_lflow *lflow,
+                size_t dp_bitmap_len, const struct ovn_stage *stage,
+                uint16_t priority, char *match, char *actions, char *io_port,
+                char *ctrl_meter, char *stage_hint, bool acl_ct_translation,
+-               const char *where, const char *flow_desc, struct uuid sbuuid)
++               const char *kube_ovn_hint, const char *where,
++               const char *flow_desc, struct uuid sbuuid)
+ {
+     dynamic_bitmap_alloc(&lflow->dpg_bitmap, dp_bitmap_len);
+     lflow->dp = dp;
+@@ -952,6 +957,7 @@ ovn_lflow_init(struct ovn_lflow *lflow,
+     lflow->actions = actions;
+     lflow->io_port = io_port;
+     lflow->stage_hint = stage_hint;
++    lflow->kube_ovn_hint = kube_ovn_hint;
+     lflow->ctrl_meter = ctrl_meter;
+     lflow->flow_desc = flow_desc;
+     lflow->dpg = NULL;
+@@ -1053,7 +1059,8 @@ do_ovn_lflow_add(struct lflow_table *lflow_table, size_t dp_bitmap_len,
+                  const char *io_port, const char *ctrl_meter,
+                  const struct ovsdb_idl_row *stage_hint,
+                  const char *where, const char *flow_desc,
+-                 bool acl_ct_translation)
++                 bool acl_ct_translation,
++                 const char *kube_ovn_hint)
+     OVS_REQUIRES(fake_hash_mutex)
+ {
+     struct ovn_lflow *old_lflow;
+@@ -1083,7 +1090,7 @@ do_ovn_lflow_add(struct lflow_table *lflow_table, size_t dp_bitmap_len,
+                    io_port ? xstrdup(io_port) : NULL,
+                    nullable_xstrdup(ctrl_meter),
+                    ovn_lflow_hint(stage_hint),
+-                   acl_ct_translation, where,
++                   acl_ct_translation, kube_ovn_hint, where,
+                    flow_desc, sbuuid);
+ 
+     if (parallelization_state != STATE_USE_PARALLELIZATION) {
+@@ -1174,6 +1181,9 @@ sync_lflow_to_sb(struct ovn_lflow *lflow,
+         if (lflow->stage_hint) {
+             smap_add(&ids, "stage-hint", lflow->stage_hint);
+         }
++        if (lflow->kube_ovn_hint) {
++            smap_add(&ids, "kube-ovn-hint", lflow->kube_ovn_hint);
++        }
+         sbrec_logical_flow_set_external_ids(sbflow, &ids);
+         smap_destroy(&ids);
+ 
+@@ -1186,6 +1196,8 @@ sync_lflow_to_sb(struct ovn_lflow *lflow,
+                                                   "stage-name", "");
+             const char *stage_hint = smap_get_def(&sbflow->external_ids,
+                                                   "stage-hint", "");
++            const char *kube_ovn_hint = smap_get_def(&sbflow->external_ids,
++                                                     "kube-ovn-hint", "");
+             const char *source = smap_get_def(&sbflow->external_ids,
+                                               "source", "");
+ 
+@@ -1199,6 +1211,12 @@ sync_lflow_to_sb(struct ovn_lflow *lflow,
+                         sbflow, "stage-hint", lflow->stage_hint);
+                 }
+             }
++            if (lflow->kube_ovn_hint) {
++                if (strcmp(kube_ovn_hint, lflow->kube_ovn_hint)) {
++                    sbrec_logical_flow_update_external_ids_setkey(
++                        sbflow, "kube-ovn-hint", lflow->kube_ovn_hint);
++                }
++            }
+             if (lflow->where) {
+ 
+                 /* Trim the source locator lflow->where, which looks something
+diff --git a/northd/lflow-mgr.h b/northd/lflow-mgr.h
+index 84d0b3e67..d7bb52629 100644
+--- a/northd/lflow-mgr.h
++++ b/northd/lflow-mgr.h
+@@ -89,6 +89,7 @@ struct lflow_table_add_args {
+     struct lflow_ref *lflow_ref;
+     const char *where;
+     bool acl_ct_translation;
++    const char *kube_ovn_hint;
+ };
+ 
+ void lflow_table_add_lflow(struct lflow_table_add_args *args);
+@@ -130,6 +131,14 @@ void lflow_table_add_lflow(struct lflow_table_add_args *args);
+         } \
+     )
+ 
++/* A flow that ovn-controller drops if the kernel cannot skip conntrack. */
++#define ovn_lflow_add_with_kube_ovn_hint(LFLOW_TABLE, OD, STAGE, PRIORITY, \
++                                         MATCH, ACTIONS, STAGE_HINT, \
++                                         LFLOW_REF) \
++    ovn_lflow_add(LFLOW_TABLE, OD, STAGE, PRIORITY, MATCH, ACTIONS, \
++                  LFLOW_REF, WITH_HINT(STAGE_HINT), \
++                  .kube_ovn_hint = OVN_LFLOW_HINT_KUBE_OVN_SKIP_CT)
++
+ #define ovn_lflow_add_with_dp_group(LFLOW_TABLE, DP_BITMAP, DP_BITMAP_LEN, \
+                                     STAGE, PRIORITY, MATCH, ACTIONS, \
+                                     LFLOW_REF, ...) \
+-- 
+2.0
+

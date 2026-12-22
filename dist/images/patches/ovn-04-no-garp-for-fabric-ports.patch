@@ -1,0 +1,97 @@
+From f9e97031b56ab5747b5d73629198331a6daacdfd Mon Sep 17 00:00:00 2001
+From: zhangzujian <zhangzujian.7@gmail.com>
+Date: Thu, 10 Apr 2025 01:29:00 +0000
+Subject: [PATCH] ovn-controller: do not send GARP on localnet for Kube-OVN
+ ports
+---
+ controller/garp_rarp.c      | 17 ++++++++++++++++-
+ controller/garp_rarp.h      |  1 +
+ controller/ovn-controller.c |  3 +++
+ 3 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/controller/garp_rarp.c b/controller/garp_rarp.c
+index 9de8345c7..f46a82d90 100644
+--- a/controller/garp_rarp.c
++++ b/controller/garp_rarp.c
+@@ -45,9 +45,21 @@ get_localnet_vifs_l3gwports(
+     struct ovsdb_idl_index *sbrec_port_binding_by_datapath,
+     const struct sbrec_chassis *chassis,
+     const struct hmap *local_datapaths,
++    const struct ovsrec_interface_table *iface_table,
+     struct sset *localnet_vifs,
+     struct sset *local_l3gw_ports)
+ {
++    /* The CNI announces the addresses of the interfaces that it creates. */
++    struct sset kube_ovn_vifs = SSET_INITIALIZER(&kube_ovn_vifs);
++    const struct ovsrec_interface *iface_rec;
++    OVSREC_INTERFACE_TABLE_FOR_EACH (iface_rec, iface_table) {
++        const char *iface_id = smap_get(&iface_rec->external_ids, "iface-id");
++        const char *vendor = smap_get(&iface_rec->external_ids, "vendor");
++        if (iface_id && vendor && !strcmp(vendor, "kube-ovn")) {
++            sset_add(&kube_ovn_vifs, iface_id);
++        }
++    }
++
+     struct sbrec_port_binding *target = sbrec_port_binding_index_init_row(
+         sbrec_port_binding_by_datapath);
+ 
+@@ -72,12 +84,14 @@ get_localnet_vifs_l3gwports(
+             }
+ 
+             /* Get all vifs that are directly connected to a localnet port. */
+-            if (!strcmp(pb->type, "") && pb->chassis == chassis) {
++            if (!strcmp(pb->type, "") && pb->chassis == chassis
++                && !sset_contains(&kube_ovn_vifs, pb->logical_port)) {
+                 sset_add(localnet_vifs, pb->logical_port);
+             }
+         }
+     }
+     sbrec_port_binding_index_destroy_row(target);
++    sset_destroy(&kube_ovn_vifs);
+ }
+ 
+ /* Extracts the mac, IPv4 and IPv6 addresses, and logical port from
+@@ -485,6 +499,7 @@ garp_rarp_run(struct garp_rarp_ctx_in *r_ctx_in)
+     get_localnet_vifs_l3gwports(r_ctx_in->sbrec_port_binding_by_datapath,
+                                 r_ctx_in->chassis,
+                                 r_ctx_in->local_datapaths,
++                                r_ctx_in->iface_table,
+                                 &localnet_vifs, &local_l3gw_ports);
+ 
+     get_nat_addresses_and_keys(r_ctx_in->sbrec_port_binding_by_name,
+diff --git a/controller/garp_rarp.h b/controller/garp_rarp.h
+index f52262b99..2483ff823 100644
+--- a/controller/garp_rarp.h
++++ b/controller/garp_rarp.h
+@@ -56,6 +56,7 @@ struct garp_rarp_ctx_in {
+     struct ovsdb_idl_index *sbrec_mac_binding_by_lport_ip;
+     const struct sbrec_chassis *chassis;
+     const struct hmap *local_datapaths;
++    const struct ovsrec_interface_table *iface_table;
+     const struct sset *active_tunnels;
+     struct ed_type_garp_rarp *data;
+     struct if_status_mgr *mgr;
+diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
+index 45f7b9784..bfed8ebdb 100644
+--- a/controller/ovn-controller.c
++++ b/controller/ovn-controller.c
+@@ -5675,6 +5675,7 @@ en_garp_rarp_run(struct engine_node *node, void *data_)
+         .chassis = chassis,
+         .active_tunnels = &rt_data->active_tunnels,
+         .local_datapaths = &rt_data->local_datapaths,
++        .iface_table = EN_OVSDB_GET(engine_get_input("OVS_interface", node)),
+         .data = data,
+         .mgr = ctrl_ctx->if_mgr,
+     };
+@@ -7123,6 +7124,8 @@ inc_proc_ovn_controller_init(
+ 
+     engine_add_input(&en_garp_rarp, &en_ovs_open_vswitch, NULL);
+     engine_add_input(&en_garp_rarp, &en_sb_chassis, NULL);
++    /* A new or removed VIF also changes runtime_data. */
++    engine_add_input(&en_garp_rarp, &en_ovs_interface, engine_noop_handler);
+     engine_add_input(&en_garp_rarp, &en_sb_port_binding,
+                      garp_rarp_sb_port_binding_handler);
+     engine_add_input(&en_garp_rarp, &en_sb_datapath_binding,
+-- 
+2.0
+
