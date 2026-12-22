@@ -22,7 +22,7 @@ const hangingSubnet = "tenant-subnet"
 
 // The state found on a live cluster: a terminating subnet whose only user is a probe VIP from
 // before the user annotation.
-func hangingSubnetFixture(t *testing.T, mutate func(*fabricv1.Vip)) (*fakeController, *fabricv1.Vip, *[]metav1.DeleteOptions) {
+func hangingSubnetFixture(t *testing.T, mutate func(*fabricv1.Vip), ips ...*fabricv1.IP) (*fakeController, *fabricv1.Vip, *[]metav1.DeleteOptions) {
 	t.Helper()
 	now := metav1.Now()
 	subnet := &fabricv1.Subnet{
@@ -40,7 +40,7 @@ func hangingSubnetFixture(t *testing.T, mutate func(*fabricv1.Vip)) (*fakeContro
 		Status: fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"},
 	}
 	mutate(vip)
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{subnet}})
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{subnet}, IPs: ips})
 	require.NoError(t, err)
 	c := fc.fakeController
 	c.virtualIpsLister = newVipLister(t, vip)
@@ -98,12 +98,11 @@ func TestDeletingSubnetRemovesItsUnmarkedProbeVIP(t *testing.T) {
 
 func TestDeletingSubnetKeepsVipsThatAreNotProbeVIPs(t *testing.T) {
 	for name, mutate := range map[string]func(*fabricv1.Vip){
-		"namespace":           func(vip *fabricv1.Vip) { vip.Spec.Namespace = "default" },
-		"type":                func(vip *fabricv1.Vip) { vip.Spec.Type = util.SwitchLBRuleVip },
-		"other name":          func(vip *fabricv1.Vip) { vip.Name = "reserved" },
-		"selector":            func(vip *fabricv1.Vip) { vip.Spec.Selector = []string{"app: x"} },
-		"reserved by a pod":   func(vip *fabricv1.Vip) { vip.Labels[util.IPReservedLabel] = "web.default" },
-		"not counted as used": func(vip *fabricv1.Vip) { delete(vip.Labels, util.IPReservedLabel) },
+		"namespace":         func(vip *fabricv1.Vip) { vip.Spec.Namespace = "default" },
+		"type":              func(vip *fabricv1.Vip) { vip.Spec.Type = util.SwitchLBRuleVip },
+		"other name":        func(vip *fabricv1.Vip) { vip.Name = "reserved" },
+		"selector":          func(vip *fabricv1.Vip) { vip.Spec.Selector = []string{"app: x"} },
+		"reserved by a pod": func(vip *fabricv1.Vip) { vip.Labels[util.IPReservedLabel] = "web.default" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			fc, _, deletes := hangingSubnetFixture(t, mutate)
@@ -111,6 +110,13 @@ func TestDeletingSubnetKeepsVipsThatAreNotProbeVIPs(t *testing.T) {
 			require.Empty(t, *deletes)
 		})
 	}
+
+	t.Run("a workload is the one user and the VIP is not counted", func(t *testing.T) {
+		fc, _, deletes := hangingSubnetFixture(t, func(vip *fabricv1.Vip) { delete(vip.Labels, util.IPReservedLabel) },
+			&fabricv1.IP{ObjectMeta: metav1.ObjectMeta{Name: "web.default"}, Spec: fabricv1.IPSpec{Subnet: hangingSubnet}})
+		require.NoError(t, fc.fakeController.handleAddOrUpdateSubnet(hangingSubnet))
+		require.Empty(t, *deletes)
+	})
 
 	t.Run("a health check still refers to the subnet", func(t *testing.T) {
 		fc, _, deletes := hangingSubnetFixture(t, func(*fabricv1.Vip) {})
