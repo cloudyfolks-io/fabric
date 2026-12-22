@@ -198,9 +198,13 @@ function is_valid_uuid {
 
 function get_live_cluster_id {
     local db_type="$1"
+    local require_quorum="${2:-false}"
     local live_cid=""
+    local total_nodes=0
+    local live_nodes=0
     local node_ip
     for node_ip in ${NODE_IPS//,/ }; do
+        ((total_nodes += 1))
         if [[ "$node_ip" == "$DB_CLUSTER_ADDR" ]]; then
             continue
         fi
@@ -210,6 +214,7 @@ function get_live_cluster_id {
         if ! is_valid_uuid "$cid"; then
             continue
         fi
+        ((live_nodes += 1))
         cid="${cid,,}"
         if [[ -n "$live_cid" && "$live_cid" != "$cid" ]]; then
             echo "conflicting live cluster IDs $live_cid and $cid for $db_type" >&2
@@ -221,12 +226,27 @@ function get_live_cluster_id {
     if [[ -z "$live_cid" ]]; then
         return 1
     fi
+    if [[ "$require_quorum" == "true" ]] && ((live_nodes < total_nodes / 2 + 1)); then
+        echo "only $live_nodes of $((total_nodes / 2 + 1)) required $db_type peers are reachable" >&2
+        return 1
+    fi
     echo "$live_cid"
 }
 
+function has_live_leader {
+    local node_ip
+    for node_ip in ${NODE_IPS//,/ }; do
+        if [[ "$node_ip" != "$DB_CLUSTER_ADDR" ]] && [[ $(ovndb_query_leader "$1" "$node_ip" 2>/dev/null) =~ "true" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 function quit {
-    /usr/share/ovn/scripts/ovn-ctl stop_northd
-    exit 0
+    local status=$?
+    /usr/share/ovn/scripts/ovn-ctl stop_northd || echo "failed to stop northd during cleanup" >&2
+    exit "$status"
 }
 
 function is_clustered {
@@ -237,6 +257,22 @@ function is_clustered {
       fi
     done
   return 1
+}
+
+# is_clustered looks for a northbound leader only, and the members of a cluster
+# can be up and between two leaders. Without a database, the first node would
+# then create a second cluster beside them.
+function refuse_second_cluster {
+    local db_type
+    for db_type in nb sb; do
+        [[ ! -e "/etc/ovn/ovn${db_type}_db.db" ]] || continue
+        local live_status=0
+        get_live_cluster_id "$db_type" >/dev/null || live_status=$?
+        if [[ $live_status -ne 1 ]]; then
+            echo "ERROR! other masters run a $db_type cluster and this node has no $db_type database; not creating a second cluster, waiting for a leader to join" >&2
+            return 1
+        fi
+    done
 }
 
 function set_nb_version_compatibility() {
@@ -281,6 +317,16 @@ function archive_recovery_file {
     mv "$source_file" "$backup_file"
 }
 
+# Without its raft header and a live cluster, the first node creates a new
+# cluster. Another node can only join one.
+function may_discard_raft_header {
+    if [[ "$(get_leader_addr)" != "$DB_CLUSTER_ADDR" ]] || get_live_cluster_id "$1" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "ERROR! $2 is unusable, no live cluster is reachable and this node would create a new cluster; keeping it, remove it by hand only if no cluster exists" >&2
+    return 1
+}
+
 function rejoin_db_from_raft_header() {
     local db_file="$1"
     local hdr_file="$2"
@@ -292,6 +338,7 @@ function rejoin_db_from_raft_header() {
 
     if [[ ${#remote_addr[@]} -eq 0 ]]; then
         echo "cannot rejoin cluster from raft header file $hdr_file without a remote address"
+        may_discard_raft_header "$db_type" "$hdr_file" || return 2
         archive_recovery_file "$hdr_file" "$hdr_file" invalid "unusable raft header file" || return 2
         return 1
     fi
@@ -304,6 +351,7 @@ function rejoin_db_from_raft_header() {
     server_id="${server_id,,}"
     if ! is_valid_uuid "$server_id"; then
         echo "raft header file $hdr_file has a missing or zero server ID"
+        may_discard_raft_header "$db_type" "$hdr_file" || return 2
         archive_recovery_file "$hdr_file" "$hdr_file" invalid "unusable raft header file" || return 2
         return 1
     fi
@@ -337,6 +385,7 @@ function rejoin_db_from_raft_header() {
     fi
 
     if [[ $lookup_status -eq 1 ]]; then
+        may_discard_raft_header "$db_type" "$hdr_file" || return 2
         echo "no reachable $db_name cluster found; continue with clean bootstrap"
         archive_recovery_file "$hdr_file" "$hdr_file" invalid "unusable raft header file" || return 2
         return 1
@@ -356,6 +405,125 @@ function rejoin_db_from_raft_header() {
     return 0
 }
 
+# A crash can leave the last write unfinished: zeros, a part of a header line,
+# or a record whose body is short or ends in zeros. That record was never
+# synced, so no member has counted on it, and ovsdb-server overwrites it. Only
+# the records before it have to pass check-cluster.
+function check_interrupted_tail {
+    local prefix
+    local status=0
+    prefix=$(mktemp) || return 1
+    python3 -I - "$1" "$prefix" <<'PY' || status=$?
+import hashlib, re, sys
+
+with open(sys.argv[1], "rb") as source, open(sys.argv[2], "wb") as prefix:
+    records = 0
+    while True:
+        header = source.readline(128)
+        match = re.fullmatch(rb"OVSDB CLUSTER ([1-9][0-9]*) ([0-9a-f]{40})\n", header)
+        body = source.read(int(match[1])) if match else b""
+        if not match or len(body) != int(match[1]) or hashlib.sha1(body).hexdigest().encode() != match[2]:
+            break
+        prefix.write(header + body)
+        records += 1
+    if match:
+        body += source.read()
+        # With a wrong length in its header, a record swallows the ones after it.
+        unfinished = len(body.rstrip(b"\0")) < int(match[1]) and b"\nOVSDB CLUSTER " not in body
+    else:
+        tail = (header + source.read()).rstrip(b"\0")
+        unfinished = b"OVSDB CLUSTER ".startswith(tail) or re.fullmatch(rb"OVSDB CLUSTER [1-9][0-9]*( [0-9a-f]{0,40})?", tail)
+    sys.exit(0 if records and unfinished else 1)
+PY
+    if [[ $status -eq 0 ]]; then
+        ovsdb-tool check-cluster "$prefix" >&2 || status=$?
+    fi
+    rm -f "$prefix"
+    return $status
+}
+
+# check-cluster rejects a database that create-cluster wrote and no server has
+# opened, as after a restore from backup: one snapshot record at index 1.
+function is_unstarted_cluster_database {
+    python3 -I - "$1" <<'PY'
+import hashlib, json, re, sys
+
+with open(sys.argv[1], "rb") as source:
+    match = re.fullmatch(rb"OVSDB CLUSTER ([1-9][0-9]*) ([0-9a-f]{40})\n", source.readline(128))
+    if not match:
+        sys.exit(1)
+    body = source.read(int(match[1]) + 1)
+if len(body) != int(match[1]) or hashlib.sha1(body).hexdigest().encode() != match[2]:
+    sys.exit(1)
+header = json.loads(body)
+sys.exit(0 if header.get("prev_index") == 1 and header.get("prev_term") == 1 else 1)
+PY
+}
+
+function rebuild_clustered_database_from_raft_header {
+    local db_file="$1"
+    local hdr_file="$2"
+    local db_name="$3"
+    local db_type="$4"
+    local local_addr="$5"
+    shift 5
+    local remote_addr=("$@")
+
+    if [[ ! -s "$hdr_file" || ${#remote_addr[@]} -eq 0 ]]; then
+        echo "ERROR! cannot rebuild $db_name without a raft header and peers; keeping $db_file unchanged" >&2
+        return 1
+    fi
+
+    local header_cid=""
+    local server_id=""
+    header_cid=$(sed -nE 's/.*"cluster_id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$hdr_file" | head -n 1)
+    server_id=$(sed -nE 's/.*"server_id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$hdr_file" | head -n 1)
+    header_cid="${header_cid,,}"
+    server_id="${server_id,,}"
+    if ! is_valid_uuid "$header_cid" || ! is_valid_uuid "$server_id"; then
+        echo "ERROR! raft header $hdr_file has an invalid cluster or server ID; keeping $db_file unchanged" >&2
+        return 1
+    fi
+
+    # A damaged file may not yield its IDs. When it does, they must agree.
+    local file_cid=""
+    local file_sid=""
+    file_cid=$(ovsdb-tool db-cid "$db_file" 2>/dev/null || true)
+    file_sid=$(ovsdb-tool db-sid "$db_file" 2>/dev/null || true)
+    if { is_valid_uuid "$file_cid" && [[ "${file_cid,,}" != "$header_cid" ]]; } || \
+        { is_valid_uuid "$file_sid" && [[ "${file_sid,,}" != "$server_id" ]]; }; then
+        echo "ERROR! raft header $hdr_file does not belong to $db_file; keeping both unchanged" >&2
+        return 1
+    fi
+
+    local live_cid=""
+    if ! live_cid=$(get_live_cluster_id "$db_type" true) || ! has_live_leader "$db_type"; then
+        echo "ERROR! no live $db_type cluster with quorum is reachable; keeping $db_file unchanged" >&2
+        return 1
+    fi
+    if [[ "$header_cid" != "$live_cid" ]]; then
+        echo "ERROR! raft header cluster ID $header_cid does not match live cluster ID $live_cid; keeping $db_file unchanged" >&2
+        return 1
+    fi
+
+    local db_new="$db_file.rejoin-$(date +%s)-$(random_str)"
+    echo "rebuilding $db_name from raft header $hdr_file with server ID $server_id"
+    if ! ovsdb-tool rejoin-cluster "$db_new" "$hdr_file" "$local_addr" "${remote_addr[@]}" || [[ ! -s "$db_new" ]]; then
+        echo "ERROR! failed to create a clean $db_name member; keeping $db_file unchanged" >&2
+        rm -f "$db_new"
+        return 1
+    fi
+
+    # Link, then rename over: the database path is never empty.
+    local db_backup="$db_file.backup-$(date +%s)-$(random_str)"
+    echo "backup $db_file to $db_backup"
+    if ! ln "$db_file" "$db_backup" || ! mv "$db_new" "$db_file"; then
+        echo "ERROR! failed to install the rebuilt database $db_file; the original is kept" >&2
+        rm -f "$db_new"
+        return 1
+    fi
+}
+
 function recover_clustered_database {
     local db_file="$1"
     local hdr_file="$2"
@@ -366,51 +534,37 @@ function recover_clustered_database {
     local remote_addr=("$@")
 
     local message
-    message=$(ovsdb-tool check-cluster "$db_file" 2>&1) || true
-    if grep -q 'has not joined the cluster' <<< "$message"; then
+    local status=0
+    message=$(ovsdb-tool check-cluster "$db_file" 2>&1) || status=$?
+    if grep -Fxq "$db_file has not joined the cluster, omitting" <<< "$message"; then
         local birth_time
         birth_time=$(stat --format=%W "$db_file")
         local now
         now=$(date +%s)
-        if ((now - birth_time >= 120)); then
+        # Without a leader to join, ovsdb-server resumes the pending join.
+        if ((now - birth_time >= 120)) && has_live_leader "$db_type"; then
             echo "ovn db file $db_file exists for more than 120s, archive it."
             archive_recovery_file "$db_file" "$db_file" failed-join "database file" || return 1
             archive_recovery_file "$hdr_file" "$hdr_file" invalid "stale raft header file" || return 1
         fi
-        return 0
+    elif [[ $status -ne 0 ]]; then
+        echo "$message" >&2
+        if [[ "$message" == *"all logs are empty"* ]] && is_unstarted_cluster_database "$db_file"; then
+            local live_status=0
+            get_live_cluster_id "$db_type" >/dev/null || live_status=$?
+            if [[ $live_status -ne 1 ]]; then
+                echo "ERROR! $db_file is a new cluster that was never started, but another master already runs a $db_type cluster; keeping it unchanged" >&2
+                return 1
+            fi
+            echo "$db_file is new and was never started" >&2
+            return 0
+        fi
+        if check_interrupted_tail "$db_file"; then
+            echo "the last write to $db_file was cut off, ovsdb-server recovers it" >&2
+            return 0
+        fi
+        rebuild_clustered_database_from_raft_header "$db_file" "$hdr_file" "$db_name" "$db_type" "$local_addr" "${remote_addr[@]}" || return 1
     fi
-    if ovsdb-tool check-cluster "$db_file"; then
-        return 0
-    fi
-
-    local db_backup="$db_file.backup-$(date +%s)-$(random_str)"
-    echo "backup $db_file to $db_backup"
-    cp "$db_file" "$db_backup" || return 1
-    echo "detected database corruption for file $db_file, try to fix it."
-    if ovsdb-tool fix-cluster "$db_file" && ovsdb-tool check-cluster "$db_file"; then
-        return 0
-    fi
-
-    local server_id=""
-    server_id=$(ovsdb-tool db-sid "$db_file" || true)
-    if ! is_valid_uuid "$server_id"; then
-        echo "failed to get server ID from db file $db_file"
-        return 1
-    fi
-    local live_cid=""
-    live_cid=$(get_live_cluster_id "$db_type") || {
-        echo "failed to get live cluster ID for $db_name"
-        return 1
-    }
-
-    local db_new="$db_file.init-$(date +%s)-$(random_str)"
-    echo "rebuilding $db_name database with cluster ID $live_cid and server ID $server_id"
-    if ! ovsdb-tool --cid "$live_cid" --sid "$server_id" join-cluster "$db_new" "$db_name" "$local_addr" "${remote_addr[@]}"; then
-        archive_recovery_file "$db_new" "$db_file" failed-rejoin "database file left by failed join" || return 1
-        return 1
-    fi
-    mv "$db_new" "$db_file" || return 1
-    archive_recovery_file "$hdr_file" "$hdr_file" invalid "stale raft header file" || return 1
 }
 
 function create_local_config {
@@ -443,8 +597,8 @@ function create_local_config {
     done
 }
 
-# create a new db file and join it to the cluster
-# if the nb/sb db file is corrupted
+# Check the existing database before it starts. A damaged cluster member is
+# rebuilt only from its raft header and a live quorum.
 function ovn_db_pre_start() {
     local db=""
     local db_eval=""
@@ -481,10 +635,9 @@ function ovn_db_pre_start() {
     local hdr_file="/etc/ovn/ovn${1}_db.hdr"
     if [[ -e "$db_file" ]]; then
         local actual_db_name=""
-        actual_db_name=$(ovsdb-tool db-name "$db_file" || true)
-        if [[ "$actual_db_name" != "$db" ]]; then
-            echo "ovn db file $db_file is corrupted, archive it."
-            archive_recovery_file "$db_file" "$db_file" backup "database file" || return 1
+        if ! actual_db_name=$(ovsdb-tool db-name "$db_file") || [[ "$actual_db_name" != "$db" ]]; then
+            echo "ERROR! $db_file is not a readable $db database (found: ${actual_db_name:-none}); keeping it unchanged" >&2
+            return 1
         fi
     fi
 
@@ -504,8 +657,13 @@ function ovn_db_pre_start() {
         fi
     fi
 
-    if [[ -e "$db_file" ]] && ovsdb-tool db-is-clustered "$db_file"; then
-        recover_clustered_database "$db_file" "$hdr_file" "$db" "$1" "$local_addr" "${remote_addr[@]}" || return 1
+    if [[ -e "$db_file" ]]; then
+        if ovsdb-tool db-is-clustered "$db_file"; then
+            recover_clustered_database "$db_file" "$hdr_file" "$db" "$1" "$local_addr" "${remote_addr[@]}" || return 1
+        elif ! ovsdb-tool db-is-standalone "$db_file"; then
+            echo "ERROR! cannot determine the storage model of $db_file; keeping it unchanged" >&2
+            return 1
+        fi
     fi
     create_local_config "$1" "$db_eval"
 }
@@ -543,6 +701,7 @@ if [[ "$ENABLE_SSL" == "false" ]]; then
         set -eo pipefail
         # leader up only when no cluster and on the first/only node
         if [[ ${result} -eq 1 && "$nb_leader_addr" == "$DB_CLUSTER_ADDR" ]]; then
+            refuse_second_cluster
             ovn_ctl_args="$DEBUG_OPT \
                 --db-nb-create-insecure-remote=yes \
                 --db-sb-create-insecure-remote=yes \
@@ -671,6 +830,7 @@ else
         result=$?
         set -eo pipefail
         if [[ ${result} -eq 1  &&  "$nb_leader_addr" == "${DB_CLUSTER_ADDR}" ]]; then
+            refuse_second_cluster
             ovn_ctl_args="$DEBUG_OPT
                 $(ovn_db_ssl_args /var/run/tls) \
                 --db-nb-cluster-local-proto=ssl \

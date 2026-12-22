@@ -106,6 +106,8 @@ type ovsdbClient struct {
 	disconnect    chan struct{}
 	shutdown      bool
 	shutdownMutex sync.Mutex
+	// stops the reconnect loop on Close, guarded by rpcMutex
+	reconnectCancel context.CancelFunc
 
 	handlerShutdown *sync.WaitGroup
 
@@ -244,6 +246,10 @@ func (o *ovsdbClient) resetRPCClient() {
 func (o *ovsdbClient) connect(ctx context.Context, reconnect bool) error {
 	o.rpcMutex.Lock()
 	defer o.rpcMutex.Unlock()
+	// Close cancels ctx under rpcMutex, so a late reconnect stops here
+	if reconnect && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if o.rpcClient != nil {
 		return ErrAlreadyConnected
 	}
@@ -1250,15 +1256,17 @@ func (o *ovsdbClient) handleDisconnectNotification() {
 	<-o.rpcClient.DisconnectNotify()
 	// close the stopCh, which will stop the cache event processor
 	close(o.stopCh)
-	if o.trafficSeen != nil {
-		close(o.trafficSeen)
-	}
+	// trafficSeen stays open: a transaction can still send on it, and stopCh
+	// already stops its receiver
 	o.metrics.numDisconnects.Inc()
 	// wait for client related handlers to shutdown
 	o.handlerShutdown.Wait()
 	o.rpcMutex.Lock()
 	if o.options.reconnect && !o.shutdown {
 		o.rpcClient = nil
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		o.reconnectCancel = cancel
 		o.rpcMutex.Unlock()
 		suppressionCounter := 1
 		connect := func() error {
@@ -1269,7 +1277,7 @@ func (o *ovsdbClient) handleDisconnectNotification() {
 				db.deferUpdates = true
 				db.cacheMutex.Unlock()
 			}
-			err := o.connect(context.Background(), true)
+			err := o.connect(ctx, true)
 			if err != nil {
 				if suppressionCounter < 5 {
 					o.logger.V(2).Error(err, "failed to reconnect")
@@ -1283,19 +1291,22 @@ func (o *ovsdbClient) handleDisconnectNotification() {
 		}
 		o.logger.V(3).Info("connection lost, reconnecting", "endpoint", o.endpoints[0].address)
 		o.moveEndpointLast(0)
-		err := backoff.Retry(connect, o.options.backoff)
-		if err != nil {
+		err := backoff.Retry(connect, backoff.WithContext(o.options.backoff, ctx))
+		if err == nil {
+			// this goroutine finishes, and is replaced with a new one (from Connect)
+			return
+		}
+		if ctx.Err() == nil {
 			// TODO: We should look at passing this back to the
 			// caller to handle
 			panic(err)
 		}
-		// this goroutine finishes, and is replaced with a new one (from Connect)
-		return
+		// Close stopped the loop: clear the state below
+	} else {
+		// clear connection state
+		o.rpcClient = nil
+		o.rpcMutex.Unlock()
 	}
-
-	// clear connection state
-	o.rpcClient = nil
-	o.rpcMutex.Unlock()
 
 	for _, db := range o.databases {
 		db.cacheMutex.Lock()
@@ -1354,6 +1365,10 @@ func (o *ovsdbClient) Close() {
 	o.rpcMutex.Lock()
 	defer o.rpcMutex.Unlock()
 	o.connected = false
+	if o.reconnectCancel != nil {
+		o.reconnectCancel()
+		o.reconnectCancel = nil
+	}
 	if o.rpcClient == nil {
 		return
 	}
