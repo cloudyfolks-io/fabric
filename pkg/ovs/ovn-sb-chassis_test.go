@@ -8,6 +8,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnsb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,6 +84,9 @@ func (suite *OvnClientTestSuite) testDeleteChassis() {
 	require.NoError(t, err)
 	err = sbClient.Transact("chassis-add", ops)
 	require.NoError(t, err)
+	privateOps, err := sbClient.Create(&ovnsb.ChassisPrivate{Name: "chassis-name-2"})
+	require.NoError(t, err)
+	require.NoError(t, sbClient.Transact("chassis-private-add", privateOps))
 
 	t.Run("test delete chassis", func(t *testing.T) {
 		chassis, err := sbClient.GetChassis("chassis-name-2", false)
@@ -95,6 +99,13 @@ func (suite *OvnClientTestSuite) testDeleteChassis() {
 		chassis, err = sbClient.GetChassis("chassis-name-2", true)
 		require.NoError(t, err)
 		require.Nil(t, chassis)
+
+		// the wait fails if the chassis_private row is still there
+		require.NoError(t, sbClient.Transact("chassis-private-gone", []ovsdb.Operation{{
+			Op: ovsdb.OperationWait, Table: ovnsb.ChassisPrivateTable, Timeout: new(0),
+			Where:   []ovsdb.Condition{ovsdb.NewCondition("name", ovsdb.ConditionEqual, "chassis-name-2")},
+			Columns: []string{"name"}, Until: string(ovsdb.WaitConditionEqual), Rows: []ovsdb.Row{},
+		}}))
 	})
 
 	t.Run("test delete chassis with empty chassis name", func(t *testing.T) {
