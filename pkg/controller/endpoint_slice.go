@@ -777,6 +777,7 @@ func (c *Controller) findVpcAndSubnetWithNoTargets(endpointSlices []*discoveryv1
 
 func (c *Controller) getEndpointBackend(endpointSlices []*discoveryv1.EndpointSlice, servicePort v1.ServicePort, serviceIP string) (backends []string) {
 	protocol := util.CheckProtocol(serviceIP)
+	var terminating []string
 
 	for _, endpointSlice := range endpointSlices {
 		var targetPort int32
@@ -791,19 +792,34 @@ func (c *Controller) getEndpointBackend(endpointSlices []*discoveryv1.EndpointSl
 		}
 
 		for _, endpoint := range endpointSlice.Endpoints {
-			if !endpointReady(endpoint) {
+			ready := endpointReady(endpoint)
+			if !ready && !endpointServingAndTerminating(endpoint) {
 				continue
 			}
 
 			for _, address := range endpoint.Addresses {
-				if util.CheckProtocol(address) == protocol {
+				if util.CheckProtocol(address) != protocol {
+					continue
+				}
+				if ready {
 					backends = append(backends, util.JoinHostPort(address, targetPort))
+				} else {
+					terminating = append(terminating, util.JoinHostPort(address, targetPort))
 				}
 			}
 		}
 	}
 
+	// As kube-proxy does: with no ready endpoint left, terminating ones that still serve keep the traffic.
+	if len(backends) == 0 {
+		return terminating
+	}
 	return backends
+}
+
+func endpointServingAndTerminating(endpoint discoveryv1.Endpoint) bool {
+	return endpoint.Conditions.Serving != nil && *endpoint.Conditions.Serving &&
+		endpoint.Conditions.Terminating != nil && *endpoint.Conditions.Terminating
 }
 
 func endpointReady(endpoint discoveryv1.Endpoint) bool {

@@ -332,6 +332,40 @@ func TestFindServiceKey(t *testing.T) {
 	}
 }
 
+func TestEndpointBackendTerminatingFallback(t *testing.T) {
+	yes, no := true, false
+	portName, port := "http", int32(8080)
+	endpoint := func(address string, ready, serving, terminating *bool) discoveryv1.Endpoint {
+		return discoveryv1.Endpoint{
+			Addresses:  []string{address},
+			Conditions: discoveryv1.EndpointConditions{Ready: ready, Serving: serving, Terminating: terminating},
+		}
+	}
+	draining := endpoint("10.0.0.2", &no, &yes, &yes)
+	stopped := endpoint("10.0.0.3", &no, &no, &yes)
+	starting := endpoint("10.0.0.4", &no, &no, &no)
+	ready := endpoint("10.0.0.5", &yes, &yes, &no)
+
+	for _, tc := range []struct {
+		name      string
+		endpoints []discoveryv1.Endpoint
+		want      []string
+	}{
+		{name: "serving terminating endpoints keep the traffic", endpoints: []discoveryv1.Endpoint{draining, stopped, starting}, want: []string{"10.0.0.2:8080"}},
+		{name: "a ready endpoint takes over", endpoints: []discoveryv1.Endpoint{draining, ready}, want: []string{"10.0.0.5:8080"}},
+		{name: "nothing serves", endpoints: []discoveryv1.Endpoint{stopped, starting}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slices := []*discoveryv1.EndpointSlice{{
+				Ports:     []discoveryv1.EndpointPort{{Name: &portName, Port: &port}},
+				Endpoints: tc.endpoints,
+			}}
+			got := (&Controller{}).getEndpointBackend(slices, corev1.ServicePort{Name: "http"}, "192.0.2.1")
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestEndpointReady(t *testing.T) {
 	trueVal := true
 	falseVal := false
