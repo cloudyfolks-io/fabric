@@ -184,23 +184,40 @@ func portProtocol(protocol string) string {
 }
 
 // ovnDnatHoldsPort reports whether other takes precedence over current for their EIP port. A
-// programmed rule holds it; of two pending rules the older one, then the lower name, so that
-// exactly one is rejected. current is nil when the contender is not an OvnDnatRule.
+// ready rule holds it. Otherwise one that is partly programmed goes first, then the older one, then
+// the lower name, so that exactly one is rejected. current is nil when the contender is not an
+// OvnDnatRule.
 func ovnDnatHoldsPort(other, current *fabricv1.OvnDnatRule) bool {
 	if current != nil && other.Name == current.Name {
 		return false
 	}
-	if other.Status.V4Eip != "" || other.Status.V6Eip != "" {
+	if other.Status.Ready {
 		return true
 	}
-	if current == nil || !other.DeletionTimestamp.IsZero() ||
-		current.Status.V4Eip != "" || current.Status.V6Eip != "" {
+	started := other.Status.V4Eip != "" || other.Status.V6Eip != ""
+	if current == nil {
+		return started
+	}
+	if current.Status.Ready {
+		return false
+	}
+	if currentStarted := current.Status.V4Eip != "" || current.Status.V6Eip != ""; started != currentStarted {
+		return started
+	}
+	if !started && (!other.DeletionTimestamp.IsZero() || !ovnDnatSpecComplete(other)) {
 		return false
 	}
 	if !other.CreationTimestamp.Equal(&current.CreationTimestamp) {
 		return other.CreationTimestamp.Before(&current.CreationTimestamp)
 	}
 	return other.Name < current.Name
+}
+
+// ovnDnatSpecComplete reports whether the spec has all that programming the rule needs.
+func ovnDnatSpecComplete(dnat *fabricv1.OvnDnatRule) bool {
+	spec := dnat.Spec
+	return spec.Protocol != "" && spec.InternalPort != "" &&
+		(spec.IPName != "" || (spec.Vpc != "" && (spec.V4Ip != "" || spec.V6Ip != "")))
 }
 
 func backendSubnetGateway(subnets []*fabricv1.Subnet, backendIPs []string) string {
