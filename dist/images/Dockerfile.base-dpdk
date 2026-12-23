@@ -31,9 +31,11 @@ ADD patches/358b1dd53dcd9dde28f47caa21ea19e755323705.patch $SRC_DIR
 RUN apt update && apt install -y git curl
 
 # The support for AVX-512 depends on your build machine's CPU. judge it support the avx512 use the command 'cat /proc/cpuinfo | grep avx512'
-RUN cd /usr/src/ && \
-    git clone -b branch-3.5 --depth=1 https://github.com/openvswitch/ovs.git && \
-    cd ovs && \
+# branch-3.5, pinned so that a rebuild gets the same OVS
+ARG OVS_COMMIT=e14d395ec273eadd81d0e5f1dafae9ba50c7550d
+RUN git init -q /usr/src/ovs && cd /usr/src/ovs && \
+    git fetch -q --depth=1 https://github.com/openvswitch/ovs.git $OVS_COMMIT && \
+    git checkout -q FETCH_HEAD && \
     # fix memory leak by ofport_usage and trim memory periodically
     git apply $SRC_DIR/4228eab1d722087ba795e310eadc9e25c4513ec1.patch && \
     # increase election timer
@@ -61,8 +63,11 @@ RUN cd /usr/src/ && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
-RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-org/ovn.git && \
-    cd ovn && \
+# branch-25.03, pinned so that a rebuild gets the same OVN
+ARG OVN_COMMIT=6fae2c5159047ec089d25b859d86aece60e776fa
+RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
+    git fetch -q --depth=1 https://github.com/ovn-org/ovn.git $OVN_COMMIT && \
+    git checkout -q FETCH_HEAD && \
     # modify src route priority
     git apply $SRC_DIR/9ee66bd91be65605cffb9a490b4dba3bc13358e9.patch && \
     # fix reaching resubmit limit in underlay
