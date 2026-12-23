@@ -69,6 +69,7 @@ ADD patches/ovn-16-skip-conntrack-dst-cidrs.patch $SRC_DIR
 ADD patches/ovn-17-set-dl-src-router-redirect.patch $SRC_DIR
 ADD patches/ovn-18-sbrec-delete-null-check.patch $SRC_DIR
 ADD patches/ovn-19-physical-refresh-localnet-on-gateway-move.patch $SRC_DIR
+ADD patches/ovn-20-ip-port-mappings-bare-ipv6.patch $SRC_DIR
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -151,6 +152,8 @@ RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
     git apply $SRC_DIR/ovn-18-sbrec-delete-null-check.patch && \
     # refresh localnet chassis-MAC rewrites when a distributed gateway moves
     git apply $SRC_DIR/ovn-19-physical-refresh-localnet-on-gateway-move.patch && \
+    # northd: accept a bare IPv6 health check source address
+    git apply $SRC_DIR/ovn-20-ip-port-mappings-bare-ipv6.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 
@@ -178,10 +181,10 @@ RUN cd /usr/src/ovn && \
     if [ "$ARCH" = "amd64" ] && [ "$LEGACY" != "true" ]; then CONFIGURE_OPTS="--with-ovs-build=/usr/src/ovs/_debian CFLAGS='-O2 -g -msse4.2 -mpopcnt -fPIC'"; fi && \
     OVSDIR=/usr/src/ovs EXTRA_CONFIGURE_OPTS=$CONFIGURE_OPTS DEB_BUILD_OPTIONS='parallel=8 nocheck' fakeroot debian/rules binary
 
-# Run the gateway-movement regression against the exact patched OVS/OVN build.
+# Run the regression tests of the patches against the exact patched OVS/OVN build.
 # A Go-controller E2E pass alone cannot detect stale OVN physical flow rules.
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir -p /usr/src/openbfdd && \
