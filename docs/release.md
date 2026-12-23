@@ -141,10 +141,11 @@ With the nodes first:
 - With `OnDelete`, the old pod goes before the new one starts. In a run on a busy
   host, new connections of the node failed for up to 4.3 s and long ones paused
   for up to 6.8 s.
-- About one restart in three of the active gateway node of a VPC stops SNAT and
-  DNAT for 8 to 11 s for new connections and 14 to 17 s for long ones, with and
-  without a version change. The test did not move a gateway away before the
-  restart of its node.
+- In ten deletions of the ovs-ovn pod on the active gateway node of a VPC,
+  SNAT and DNAT failed for new connections for up to 1.8 s and long
+  connections paused for up to 3.6 s. The test did not move a gateway away
+  first, see
+  [Move the VPC gateways off a node before maintenance](#move-the-vpc-gateways-off-a-node-before-maintenance).
 - One SNAT connection of a custom VPC pauses for up to 3.5 s in the first
   seconds of some runs, also all at once.
 - One of the runs resets one inbound DNAT connection during the node rollout.
