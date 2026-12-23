@@ -64,6 +64,9 @@ Run the upgrade:
 - The pre-upgrade hook needs a running openvswitch container on every node. A
   retry, while ovn-central is still paused, goes on without a node which has
   none.
+- The pre-upgrade hook skips a running pod whose Open vSwitch database does not
+  answer, as behind a crash looping pod. That node gets no hold, so its new
+  ovn-controller can apply nothing until northd is upgraded.
 - A node which is down stops the pre-upgrade hook and the ovs-ovn rollout.
   Bring it back, or delete its Node object, and run `helm upgrade` again.
 
@@ -148,9 +151,10 @@ With the nodes first:
 - In some runs a fabric-cni pod restarts once, because it starts while
   ovsdb-server on its node restarts.
 
-A new ovs-ovn pod which crash loops stops the traffic of its node, and the
-rollout can reach every node. With a memory limit of 25Mi, traffic of all three
-nodes stopped for 263 s, until `helm upgrade` ran again with a correct limit.
+A new ovs-ovn pod which crash loops stops the traffic of its node. The running
+pods of v1.2.9 have a health check which lets the rollout reach every node, see
+[ovs-ovn rollout](#ovs-ovn-rollout). With a memory limit of 25Mi, traffic of all
+three nodes stopped for 263 s, until `helm upgrade` ran again with a correct limit.
 That retry finished the upgrade. A second test stopped one node before another
 `helm upgrade`: the pre-upgrade hook failed and changed nothing, and after the
 deletion of its Node object the upgrade finished.
