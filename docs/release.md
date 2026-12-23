@@ -55,13 +55,29 @@ commits, so no database schema changes.
 ### Before
 
 - `helm upgrade` waits for the ovs-ovn rollout. It took about 45 s for each
-  node and three minutes for three nodes. Give `--timeout` enough time for all
+  node and up to three minutes for three nodes. Give `--timeout` enough time for all
   nodes.
 - This rollout is not guarded against a new ovs-ovn pod which crash loops,
   because the running pods have the old health check. It can reach a second
   node. Watch the first node. `ovsOvn.updateStrategy.maxSurge=0` with
   `maxUnavailable=1` holds a bad version on one node, with a longer traffic
   stop on each node.
+- v1.2.9 can leave the old VLAN tag on a localnet port when the `vlan` of its
+  subnet changes, for example when the subnet goes back to a Vlan which it used
+  before. v1.2.10 moves such a port to the VLAN of its subnet when the new
+  fabric-controller starts, and the subnet loses its network if the switches or
+  the hosts still expect the old tag. Compare the `tag` of each
+  port `localnet.<subnet>` with the `id` of the Vlan of that subnet. An `id` of
+  0 means no tag, shown as `[]`.
+
+  ```bash
+  kubectl ko nbctl --columns=name,tag find logical_switch_port type=localnet
+  kubectl get subnet -o custom-columns=NAME:.metadata.name,VLAN:.spec.vlan
+  kubectl get vlan -o custom-columns=NAME:.metadata.name,ID:.spec.id
+  ```
+
+  Where they differ, make the network ready for the VLAN of the subnet, or set
+  the `vlan` of the subnet to a Vlan which has the tag of the port.
 - A NetworkPolicy rule with a port name opens nothing when the pods give that
   name more than one port number or protocol. Give such ports one number, or
   name the number in the policy.
@@ -76,11 +92,11 @@ commits, so no database schema changes.
 - `helm upgrade` replaces ovn-central, fabric-controller and fabric-cni at the
   same time, and ovs-ovn node by node.
 - A new pod can wait up to 40 s for its network while the controller restarts.
-- Long connections stopped for up to 3.8 s. In one of three upgrades this hit
-  every connection of one node, in another one a single connection through the
-  gateway, in the third none for more than 3 s.
+- Long connections stopped for up to 1.9 s in two upgrades from v1.2.9.
+  Upgrades from a later build of the 1.2 line reached 3.8 s, once on every
+  connection of one node.
 - A gateway which moves to a node that still runs v1.2.9 can have the long stop
-  of v1.2.9, up to 17 s. v1.2.9 also has the
+  of v1.2.9, up to 17 s in tests. v1.2.9 also has the
   [gateway hold](#move-the-vpc-gateways-off-a-node-before-maintenance), but a
   planned move can stop traffic for about 7 s there.
 
@@ -93,17 +109,29 @@ commits, so no database schema changes.
   ovn-controller runs the new version. Connections can move to another next hop
   at that time. The next hop depends on the source address only.
 - A VPC with `bfdPort` orders the nodes of `bfd@<vpc>` by name. The active node
-  can move once at the first sync, and without a node selector the three member
-  nodes can change too.
+  can move once at the first sync. Without a node selector the members are the
+  first three nodes by name which have an OVN chassis, so they can change too.
 
 ### Way back
 
 Use `helm rollback`. A `helm upgrade` to the v1.2.9 chart runs its old
 pre-upgrade hook, which fails when the daemons of a node are down. The rollback
-took 90 s on three nodes, and long connections stopped for up to 3.7 s. While
+took 90 s on three nodes, and long connections stopped for up to 1.9 s. While
 it runs and afterwards, the faults of v1.2.9 are back: a restarting
 ovn-controller can let denied connections through, a gateway restart can stop
 traffic for 17 s, and the node-local DNS and IPv6 ECMP faults above return.
+
+v1.2.10 sets `tag_request` on each localnet port with a VLAN tag, and v1.2.9
+does not change it. After a rollback, a new VLAN id of a Vlan, or a new `vlan`
+of a subnet, has no effect on the tag of these ports. Clear it on each of them:
+
+```bash
+kubectl ko nbctl --bare --columns=name find logical_switch_port type=localnet
+kubectl ko nbctl clear logical_switch_port localnet.<subnet> tag_request
+```
+
+A change which was made before that needs the tag set by hand:
+`kubectl ko nbctl set logical_switch_port localnet.<subnet> tag=<id>`.
 
 ## x86 E2E gate rollout
 
