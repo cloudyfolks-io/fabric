@@ -41,6 +41,7 @@ const (
 	dockerNetworkName         = "fabric-vlan"
 	localExternalVIPKeyPrefix = "kube-ovn.io/local-external-vip/"
 	curlListenPort            = 80
+	metallbNamespace          = "metallb-system"
 )
 
 type underlayTestEnvironment struct {
@@ -296,6 +297,9 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		ginkgo.By("Creating provider network " + providerNetworkName)
 		pn := makeProviderNetwork(providerNetworkName, false, linkMap)
 		_ = providerNetworkClient.CreateSync(pn)
+		if f.HasIPv6() {
+			waitSpeakerNDPResponders(cs, util.ExternalBridgeName(providerNetworkName), 60*time.Second)
+		}
 
 		ginkgo.By("Getting docker network " + dockerNetworkName)
 		network, err := docker.NetworkInspect(dockerNetworkName)
@@ -1264,6 +1268,40 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		})
 	}
 	return flows, nil
+}
+
+// MetalLB (v0.16.0) joins the solicited-node group of an address only on the
+// interfaces its speaker already knows, and it looks for new ones every 10s. An
+// IPv6 service created before that never answers neighbor solicitations.
+func waitSpeakerNDPResponders(cs clientset.Interface, interfaceName string, timeout time.Duration) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Waiting for the MetalLB speakers to listen for NDP on " + interfaceName)
+	framework.WaitUntil(2*time.Second, timeout, func(ctx context.Context) (bool, error) {
+		pods, err := cs.CoreV1().Pods(metallbNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=speaker"})
+		if err != nil || len(pods.Items) == 0 {
+			return false, err
+		}
+		for _, pod := range pods.Items {
+			logs, err := cs.CoreV1().Pods(metallbNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: "speaker"}).DoRaw(ctx)
+			if err != nil {
+				return false, err
+			}
+			if !hasNDPResponder(string(logs), interfaceName) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}, "every MetalLB speaker has an NDP responder on "+interfaceName)
+}
+
+func hasNDPResponder(speakerLogs, interfaceName string) bool {
+	for line := range strings.Lines(speakerLogs) {
+		if strings.Contains(line, `"event":"createNDPResponder"`) && strings.Contains(line, fmt.Sprintf(`"interface":%q`, interfaceName)) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkReachable(f *framework.Framework, containerID, sourceIPv4, sourceIPv6, targetIP, targetPort, clusterName string, expectReachable bool) {
