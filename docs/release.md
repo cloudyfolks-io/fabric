@@ -21,8 +21,14 @@ tag in `BASE_VERSION`. It pushes these tags:
 To ship a new base image, change `BASE_VERSION` in the same pull request as
 the change to the base Dockerfiles. The next tag push or `workflow_dispatch`
 run builds and pushes the new base tags before it builds the `fabric` image.
-Pull request CI builds the base image only when the base inputs change.
-Other CI runs pull the published tags with `make pull-base`.
+
+CI does not wait for a release. When a change to the base inputs is merged,
+`.github/workflows/base-image.yaml` publishes `fabric-base:ci-<hash>`, where
+`hack/base-image-tag.sh` makes the hash from the inputs. It builds the ones of
+`main` again every week, because the Dockerfiles follow the OVS and OVN branches. Releases
+never use these tags. CI pulls the tags of `BASE_VERSION`, or the `ci-` tags
+when a release has not published them yet. It builds the base image only when
+neither fits, which is the case in a pull request that changes the base inputs.
 
 The base images build OVS branch-3.7 and OVN branch-26.03. The commits are
 `OVS_COMMIT` and `OVN_COMMIT` in the base Dockerfiles, and the patches are in

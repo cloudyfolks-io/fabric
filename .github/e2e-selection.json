@@ -27,6 +27,7 @@
     "go.sum",
     "dist/images/**",
     "charts/**",
+    "hack/base-image-tag.sh",
     "hack/ci-check-crash.sh",
     "hack/gen-crd.sh",
     "hack/go-list.sh",

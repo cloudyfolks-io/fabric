@@ -1246,7 +1246,7 @@ func listLogicalFlows() ([]logicalFlow, error) {
 			return nil, fmt.Errorf("unexpected logical flow record with %d columns: %q", len(record), record)
 		}
 		var stage string
-		for _, id := range strings.Fields(record[1]) {
+		for id := range strings.FieldsSeq(record[1]) {
 			if name, ok := strings.CutPrefix(id, "stage-name="); ok {
 				stage = name
 			}

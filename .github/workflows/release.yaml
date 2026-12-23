@@ -18,9 +18,9 @@ jobs:
     name: Build and push amd64 base images
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -44,12 +44,12 @@ jobs:
         if: steps.check.outputs.build == 1
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: steps.check.outputs.build == 1
         with:
           driver-opts: env.BUILDKIT_STEP_LOG_MAX_SIZE=50000000
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: steps.check.outputs.build == 1
         id: setup-go
         with:
@@ -63,17 +63,17 @@ jobs:
           GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
         run: |
           make base-amd64 RELEASE_TAG="$BASE_TAG" DEBUG_TAG="$BASE_TAG-debug" LEGACY_TAG="$BASE_TAG-amd64-legacy"
-          docker push "$REGISTRY/fabric-base:$BASE_TAG-amd64"
-          docker push "$REGISTRY/fabric-base:$BASE_TAG-amd64-legacy"
-          docker push "$REGISTRY/fabric-base:$BASE_TAG-debug-amd64"
+          hack/push-image.sh "$REGISTRY/fabric-base:$BASE_TAG-amd64"
+          hack/push-image.sh "$REGISTRY/fabric-base:$BASE_TAG-amd64-legacy"
+          hack/push-image.sh "$REGISTRY/fabric-base:$BASE_TAG-debug-amd64"
 
   base-amd64-dpdk:
     name: Build and push amd64 dpdk base image
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -95,7 +95,7 @@ jobs:
         if: steps.check.outputs.build == 1
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: steps.check.outputs.build == 1
 
       - name: Build and push amd64 dpdk base image
@@ -103,15 +103,15 @@ jobs:
         run: |
           make base-amd64-dpdk RELEASE_TAG="$BASE_TAG"
           docker tag "$REGISTRY/fabric-base:$BASE_TAG-amd64-dpdk" "$REGISTRY/fabric-base:$BASE_TAG-dpdk"
-          docker push "$REGISTRY/fabric-base:$BASE_TAG-dpdk"
+          hack/push-image.sh "$REGISTRY/fabric-base:$BASE_TAG-dpdk"
 
   base-arm64:
     name: Build and push arm64 base images
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -135,12 +135,12 @@ jobs:
         if: steps.check.outputs.build == 1
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: steps.check.outputs.build == 1
         with:
           driver-opts: env.BUILDKIT_STEP_LOG_MAX_SIZE=50000000
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: steps.check.outputs.build == 1
         id: setup-go
         with:
@@ -154,8 +154,8 @@ jobs:
           GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
         run: |
           make base-arm64 RELEASE_TAG="$BASE_TAG" DEBUG_TAG="$BASE_TAG-debug"
-          docker push "$REGISTRY/fabric-base:$BASE_TAG-arm64"
-          docker push "$REGISTRY/fabric-base:$BASE_TAG-debug-arm64"
+          hack/push-image.sh "$REGISTRY/fabric-base:$BASE_TAG-arm64"
+          hack/push-image.sh "$REGISTRY/fabric-base:$BASE_TAG-debug-arm64"
 
   base-manifests:
     name: Publish multi-arch base manifests
@@ -164,9 +164,9 @@ jobs:
       - base-arm64
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -190,18 +190,19 @@ jobs:
       digest: ${{ steps.index.outputs.digest }}
       revision: ${{ steps.index.outputs.revision }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           check-latest: true
+          cache: false
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -287,7 +288,7 @@ jobs:
     needs: build-images
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set release tag
         run: |
@@ -326,7 +327,7 @@ jobs:
       - publish-chart
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Create release
         env:
