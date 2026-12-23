@@ -24,6 +24,28 @@ run builds and pushes the new base tags before it builds the `fabric` image.
 Pull request CI builds the base image only when the base inputs change.
 Other CI runs pull the published tags with `make pull-base`.
 
+## ovs-ovn rollout
+
+A new ovs-ovn pod takes over the daemons of its node. When it crash loops,
+that node has no traffic until a good version runs, and the rollout stops
+there: the pod it replaces reports ready while the new pod exists, and a new
+pod counts as available after 30 s.
+
+Go back first, with `helm rollback` or with `helm upgrade` to a good version.
+The pre-upgrade hook skips a pod whose database does not answer. Do not delete
+the crash looping pod and do not restart its node before that. The DaemonSet
+controller then no longer counts the node against `maxSurge` and can put the
+bad version on a second node. With `ovsOvn.updateStrategy.maxSurge=0` and
+`maxUnavailable=1` the bad version stays on one node also then, but every
+upgrade stops the traffic of a node for longer, because the old pod stops
+before the new one starts.
+
+Not covered:
+
+- The rollout which installs this health check, because the running pods still
+  have the old one. Only `maxSurge=0` with `maxUnavailable=1` holds it.
+- The `ovs-ovn-dpdk` DaemonSet. Only the 30 s apply to it.
+
 ## x86 E2E gate rollout
 
 1. Drain gate and dispatcher runs from the old revision, including queued
