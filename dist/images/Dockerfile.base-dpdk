@@ -20,6 +20,7 @@ ADD patches/ovs-09-raft-delay-join-completion.patch $SRC_DIR
 ADD patches/ovs-10-netdev-get-addrs-netlink.patch $SRC_DIR
 ADD patches/ovs-11-skip-kube-ipvs0-source-address.patch $SRC_DIR
 ADD patches/ovs-12-default-probe-60s.patch $SRC_DIR
+ADD patches/ovs-14-fdb-patch-port-takes-mac-back.patch $SRC_DIR
 ADD patches/ovn-02-src-route-priority.patch $SRC_DIR
 ADD patches/ovn-03-bcast-arp-req-flood-option.patch $SRC_DIR
 ADD patches/ovn-04-no-garp-for-fabric-ports.patch $SRC_DIR
@@ -41,6 +42,8 @@ RUN git init -q /usr/src/ovs && cd /usr/src/ovs && \
     git apply $SRC_DIR/ovs-03-fdb-update-log.patch && \
     # fdb: keep hairpinned frames from moving a learned MAC
     git apply $SRC_DIR/ovs-04-fdb-hairpin-mac-learning.patch && \
+    # fdb: a patch port takes back a MAC which the uplink learned from the other gateway chassis
+    git apply $SRC_DIR/ovs-14-fdb-patch-port-takes-mac-back.patch && \
     # ovsdb-tool: add an optional server id to "join-cluster"
     git apply $SRC_DIR/ovs-05-join-cluster-sid.patch && \
     # fix a memory leak in qos
@@ -94,6 +97,17 @@ RUN cd /usr/src/ && \
     ninja -C build && \
     ninja -C build install && \
     ldconfig
+
+# The bridge of a gateway must take its router MAC back from the uplink.
+# In a copy, because the Debian build needs an unconfigured tree.
+RUN cp -a /usr/src/ovs /tmp/ovs-test && \
+    cd /tmp/ovs-test && \
+    ./boot.sh && \
+    ./configure && \
+    make -j8 && \
+    (make check TESTSUITEFLAGS="-k 'hairpin guard and patch ports'" || \
+     { cat tests/testsuite.log; exit 1; }) && \
+    rm -rf /tmp/ovs-test
 
 RUN cd /usr/src/ovs && \
     ./boot.sh && \
