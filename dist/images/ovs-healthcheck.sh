@@ -2,6 +2,21 @@
 set -euo pipefail
 shopt -s expand_aliases
 
+# A newer pod of this node has taken over the daemons. The DaemonSet rollout goes on
+# to the next node when an old pod turns unready, also while the newer pod crash
+# loops, so report healthy for as long as that pod exists.
+if [ -f /tmp/ovs-ovn-owner ]; then
+  owner=$(cat /var/run/openvswitch/ovs-ovn-owner 2>/dev/null || true)
+  if [ -n "$owner" ] && [ "$owner" != "$(cat /tmp/ovs-ovn-owner)" ]; then
+    # --request-timeout would make kubectl ignore the in-cluster config
+    state=$(timeout 10 kubectl -n "$POD_NAMESPACE" get pod "$owner" -o jsonpath='alive{.metadata.deletionTimestamp}' 2>/dev/null || true)
+    if [ "$state" = alive ]; then
+      echo "superseded by pod $owner"
+      exit 0
+    fi
+  fi
+fi
+
 OVN_DB_IPS=${OVN_DB_IPS:-}
 ENABLE_SSL=${ENABLE_SSL:-false}
 
