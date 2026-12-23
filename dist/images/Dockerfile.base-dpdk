@@ -129,7 +129,7 @@ RUN cd /usr/src/ovn && \
     OVSDIR=/usr/src/ovs EXTRA_CONFIGURE_OPTS=$CONFIGURE_OPTS DEB_BUILD_OPTIONS='parallel=8 nocheck' fakeroot debian/rules binary
 
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'ofctrl delay until all monitored updates come'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir /packages/ && \

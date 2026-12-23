@@ -195,7 +195,7 @@ RUN cd /usr/src/ovn && \
 # Run the regression tests of the patches against the exact patched OVS/OVN build.
 # A Go-controller E2E pass alone cannot detect stale OVN physical flow rules.
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets' -k 'Node local DNS stays tracked' -k 'select without hash fields'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets' -k 'Node local DNS stays tracked' -k 'select without hash fields' -k 'ofctrl delay until all monitored updates come'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir -p /usr/src/openbfdd && \
