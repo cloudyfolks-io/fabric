@@ -74,6 +74,10 @@ trap quit EXIT
 # update links to point to the iptables binaries
 iptables -V
 
+# From here on this pod owns the daemons of the node. The pod it replaces has to stay
+# ready meanwhile, see ovs-healthcheck.sh.
+echo "${POD_NAME}" | tee /tmp/ovs-ovn-owner >/var/run/openvswitch/ovs-ovn-owner
+
 # Start ovsdb
 /usr/share/openvswitch/scripts/ovs-ctl restart --no-ovs-vswitchd --system-id=random --ovsdb-server-wrapper="${DEBUG_WRAPPER}"
 # Restrict the number of pthreads ovs-vswitchd creates to reduce the
