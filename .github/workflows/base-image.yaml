@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/base-image.yaml
       - hack/base-image-tag.sh
+      - hack/push-image.sh
       - dist/images/Dockerfile.base*
       - dist/images/OpenBFDD-*.patch
       - dist/images/patches/**
@@ -107,7 +108,7 @@ jobs:
           IMAGE: ${{ steps.check.outputs.image }}
         run: |
           docker tag "$IMAGE-amd64-dpdk" "$IMAGE-dpdk"
-          docker push "$IMAGE-dpdk"
+          hack/push-image.sh "$IMAGE-dpdk"
 
       - name: Push the images
         if: steps.check.outputs.build == 1 && matrix.kind == 'base'
@@ -116,6 +117,6 @@ jobs:
         run: |
           docker tag "$IMAGE-amd64" "$IMAGE"
           docker tag "$IMAGE-debug-amd64" "$IMAGE-debug"
-          docker push "$IMAGE-amd64-legacy"
-          docker push "$IMAGE-debug"
-          docker push "$IMAGE"
+          hack/push-image.sh "$IMAGE-amd64-legacy"
+          hack/push-image.sh "$IMAGE-debug"
+          hack/push-image.sh "$IMAGE"
