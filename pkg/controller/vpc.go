@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -687,6 +688,9 @@ func (c *Controller) reconcileVpcBfdLRP(vpc *fabricv1.Vpc) (string, []string, er
 	if len(nodes) == 0 {
 		klog.Warningf("no nodes found by selector %q for BFD LRP %s, clearing HA chassis group", selector.String(), portName)
 	}
+
+	// the lister has no order, and the order here is the priority of the chassis
+	slices.SortFunc(nodes, func(a, b *v1.Node) int { return cmp.Compare(a.Name, b.Name) })
 
 	nodeNames := make([]string, 0, len(nodes))
 	chassisCount = min(chassisCount, len(nodes))
