@@ -113,7 +113,7 @@ ARG OVN_COMMIT=b588d7da8c3050dc657225fb33e768f444f7074c
 RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
     git fetch -q --depth=1 https://github.com/ovn-org/ovn.git $OVN_COMMIT && \
     git checkout -q FETCH_HEAD && \
-    # hash select groups on src_ip by default
+    # hash select groups on the source address by default
     git apply $SRC_DIR/ovn-01-hash-src-ip-default.patch && \
     # lower the priority of src-ip routes
     git apply $SRC_DIR/ovn-02-src-route-priority.patch && \
@@ -181,7 +181,7 @@ RUN cd /usr/src/ovn && \
 # Run the regression tests of the patches against the exact patched OVS/OVN build.
 # A Go-controller E2E pass alone cannot detect stale OVN physical flow rules.
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets' -k 'Node local DNS stays tracked'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets' -k 'Node local DNS stays tracked' -k 'select without hash fields'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir -p /usr/src/openbfdd && \

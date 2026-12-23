@@ -178,6 +178,9 @@ With a node-local DNS address set, DNS traffic of a subnet which has a network
 policy or another ACL goes through conntrack. Without conntrack the policy
 drops the DNS replies.
 
+An IPv6 ECMP route or policy route takes all its next hops once ovn-controller
+runs the new version. Connections can move to another next hop at that time.
+
 ### Way back
 
 If the upgrade fails before ovn-central is resumed, `helm rollback` is enough.
