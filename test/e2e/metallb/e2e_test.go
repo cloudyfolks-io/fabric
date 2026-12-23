@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -69,9 +70,10 @@ const (
 	internalVIPClientOnNonBackendNode    internalVIPClientTopology = "node without a local backend"
 )
 
+// the table number of a stage differs between OVN versions, its name does not
 type logicalFlow struct {
 	pipeline string
-	tableID  int
+	stage    string
 	priority int
 	match    string
 	actions  string
@@ -1062,10 +1064,8 @@ func getLoadBalancerVIPBackends(lbName, vipKey string) (string, error) {
 func waitUnderlayVIPBypassLFlow(vip string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf("ct.new && ip4.dst == %s && tcp.dst == %d", vip, port)
 	waitLogicalFlowCount(1, timeout, "exactly one VIP bypass lflow should exist", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 139 &&
-			flow.match == match && flow.actions == "next;"
+		return isUnderlayVIPBypassLFlow(flow, vip, port)
 	})
 }
 
@@ -1078,39 +1078,50 @@ func expectNoUnderlayVIPBypassLFlow(vip string, port int32) {
 func waitUnderlayVIPBypassLFlowCleaned(vip string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf("ct.new && ip4.dst == %s && tcp.dst == %d", vip, port)
 	waitLogicalFlowCount(0, timeout, "VIP bypass lflow should be absent", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 139 &&
-			flow.match == match && flow.actions == "next;"
+		return isUnderlayVIPBypassLFlow(flow, vip, port)
 	})
+}
+
+func isUnderlayVIPBypassLFlow(flow logicalFlow, vip string, port int32) bool {
+	return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 139 &&
+		slices.Contains(underlayVIPMatches(vip, port), flow.match) && flow.actions == "next;"
+}
+
+// OVN 26.03 matches the protocol and port which ls_in_ct_extract saves in reg1,
+// older releases match the packet.
+func underlayVIPMatches(vip string, port int32) []string {
+	return []string{
+		fmt.Sprintf("ct.new && ip4.dst == %s && tcp.dst == %d", vip, port),
+		fmt.Sprintf("ct.new && ip4.dst == %s && reg1[16..23] == 6 && reg1[0..15] == %d", vip, port),
+	}
+}
+
+func underlayVIPNodeMatches(vip, vipNodeLSP string, port int32) []string {
+	matches := underlayVIPMatches(vip, port)
+	for i := range matches {
+		matches[i] += fmt.Sprintf(" && is_chassis_resident(\"%s\")", vipNodeLSP)
+	}
+	return matches
 }
 
 func waitUnderlayVIPNodeLFlow(vip, vipNodeLSP string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf(
-		"ct.new && ip4.dst == %s && tcp.dst == %d && is_chassis_resident(\"%s\")",
-		vip,
-		port,
-		vipNodeLSP,
-	)
+	matches := underlayVIPNodeMatches(vip, vipNodeLSP, port)
 	waitLogicalFlowCount(1, timeout, "exactly one VIP DNAT lflow should be resident on the announcing node", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 140 &&
-			flow.match == match && strings.Contains(flow.actions, "ct_lb_mark")
+		return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 140 &&
+			slices.Contains(matches, flow.match) && strings.Contains(flow.actions, "ct_lb_mark")
 	})
 }
 
 func waitUnderlayVIPNodeLFlowCleaned(vip, vipNodeLSP string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf(
-		"ct.new && ip4.dst == %s && tcp.dst == %d && is_chassis_resident(\"%s\")",
-		vip,
-		port,
-		vipNodeLSP,
-	)
+	matches := underlayVIPNodeMatches(vip, vipNodeLSP, port)
 	waitLogicalFlowCount(0, timeout, "VIP DNAT lflow should be absent from the old announcing node", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 140 && flow.match == match
+		return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 140 &&
+			slices.Contains(matches, flow.match)
 	})
 }
 
@@ -1154,7 +1165,7 @@ func waitUnderlayVIPBackendLFlow(backendPod corev1.Pod, vipNode string, expected
 	actions := fmt.Sprintf("eth.dst = %s; outport = \"%s\"; output;", backendMAC, backendLSP)
 	description := fmt.Sprintf("targeted backend lflow count for Pod %s on VIP node %s should be %d", backendPod.Name, vipNode, expectedCount)
 	waitLogicalFlowCount(expectedCount, timeout, description, func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 28 && flow.priority == 55 &&
+		return flow.pipeline == "ingress" && flow.stage == "ls_in_l2_lkup" && flow.priority == 55 &&
 			flow.match == match && flow.actions == actions
 	})
 }
@@ -1176,7 +1187,7 @@ func waitUnderlayVIPAffinityLFlowCleaned(vip, vipNodeLSP string, timeout time.Du
 }
 
 func isUnderlayVIPAffinityLFlow(flow logicalFlow, vip, vipNodeLSP string) bool {
-	return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 150 &&
+	return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 150 &&
 		strings.Contains(flow.match, fmt.Sprintf("ip4.dst == %s", vip)) &&
 		strings.Contains(flow.match, fmt.Sprintf("is_chassis_resident(\"%s\")", vipNodeLSP)) &&
 		strings.Contains(flow.actions, "ct_lb_mark")
@@ -1218,7 +1229,7 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		"--format=csv",
 		"--data=bare",
 		"--no-heading",
-		"--columns=pipeline,table_id,priority,match,actions",
+		"--columns=pipeline,external_ids,priority,match,actions",
 		"find", "Logical_Flow",
 	).CombinedOutput()
 	if err != nil {
@@ -1234,9 +1245,11 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		if len(record) != 5 {
 			return nil, fmt.Errorf("unexpected logical flow record with %d columns: %q", len(record), record)
 		}
-		tableID, err := strconv.Atoi(record[1])
-		if err != nil {
-			return nil, fmt.Errorf("parsing logical flow table ID %q: %w", record[1], err)
+		var stage string
+		for id := range strings.FieldsSeq(record[1]) {
+			if name, ok := strings.CutPrefix(id, "stage-name="); ok {
+				stage = name
+			}
 		}
 		priority, err := strconv.Atoi(record[2])
 		if err != nil {
@@ -1244,7 +1257,7 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		}
 		flows = append(flows, logicalFlow{
 			pipeline: record[0],
-			tableID:  tableID,
+			stage:    stage,
 			priority: priority,
 			match:    record[3],
 			actions:  record[4],
