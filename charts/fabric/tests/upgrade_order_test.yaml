@@ -1,0 +1,58 @@
+suite: upgrade order
+templates:
+  - central/central-deployment.yaml
+  - controller/controller-deployment.yaml
+  - hooks/pre-upgrade-ovs-ovn.yaml
+  - hooks/upgrade-ovs-ovn.yaml
+tests:
+  - it: pauses ovn-central and fabric-controller in an upgrade
+    templates:
+      - central/central-deployment.yaml
+      - controller/controller-deployment.yaml
+    release:
+      upgrade: true
+    asserts:
+      - equal:
+          path: spec.paused
+          value: true
+  - it: does not pause them at install
+    templates:
+      - central/central-deployment.yaml
+      - controller/controller-deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.paused
+  - it: does not pause them without the upgrade hooks
+    templates:
+      - central/central-deployment.yaml
+      - controller/controller-deployment.yaml
+    release:
+      upgrade: true
+    set:
+      ovsOvn.upgrade.enabled: false
+    asserts:
+      - notExists:
+          path: spec.paused
+  - it: does not pause them with a hosted control plane
+    templates:
+      - central/central-deployment.yaml
+      - controller/controller-deployment.yaml
+    release:
+      upgrade: true
+    set: &hcp
+      central.hcp.enabled: true
+      central.hcp.nbAddress: tcp:ovn-nb:6641
+      central.hcp.sbAddress: tcp:ovn-sb:6642
+    asserts:
+      - notExists:
+          path: spec.paused
+  - it: renders no upgrade hooks with a hosted control plane
+    templates:
+      - hooks/pre-upgrade-ovs-ovn.yaml
+      - hooks/upgrade-ovs-ovn.yaml
+    release:
+      upgrade: true
+    set: *hcp
+    asserts:
+      - hasDocuments:
+          count: 0

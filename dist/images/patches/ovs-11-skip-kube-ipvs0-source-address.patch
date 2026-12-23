@@ -1,0 +1,26 @@
+From 1e42cab59675c51ebb8e278c4c64729fc1660d4e Mon Sep 17 00:00:00 2001
+From: zhangzujian <zhangzujian.7@gmail.com>
+Date: Sun, 30 Mar 2025 06:16:46 +0000
+Subject: [PATCH 11/13] ovs-router: skip getting source address for kube-ipvs0
+
+Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
+---
+ lib/ovs-router.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/lib/ovs-router.c b/lib/ovs-router.c
+index 2566386ea..8963c0720 100644
+--- a/lib/ovs-router.c
++++ b/lib/ovs-router.c
+@@ -333,6 +333,11 @@ ovs_router_get_netdev_source_address(const struct in6_addr *ip6_dst,
+     struct netdev *dev;
+     bool is_ipv4;
+ 
++    if (!strcmp(netdev_name, "kube-ipvs0")) {
++        VLOG_DBG_RL(&rl, "skip getting source address for device kube-ipvs0");
++        return 0;
++    }
++
+     err = netdev_open(netdev_name, NULL, &dev);
+     if (err) {
+         return err;

@@ -4,16 +4,17 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-OVS_VERSION="3.5"
-OVN_VERSION="25.03"
+# the commits which dist/images/Dockerfile.base builds
+OVS_COMMIT=$(sed -n 's/^ARG OVS_COMMIT=//p' dist/images/Dockerfile.base)
+OVN_COMMIT=$(sed -n 's/^ARG OVN_COMMIT=//p' dist/images/Dockerfile.base)
 
 # download vswitch/nb/sb schema files
 curl -sSf -L --retry 5 -o vswitch.ovsschema \
-    https://raw.githubusercontent.com/openvswitch/ovs/refs/heads/branch-${OVS_VERSION}/vswitchd/vswitch.ovsschema
+    https://raw.githubusercontent.com/openvswitch/ovs/${OVS_COMMIT}/vswitchd/vswitch.ovsschema
 curl -sSf -L --retry 5 -o ovn-nb.ovsschema \
-    https://raw.githubusercontent.com/ovn-org/ovn/refs/heads/branch-${OVN_VERSION}/ovn-nb.ovsschema
+    https://raw.githubusercontent.com/ovn-org/ovn/${OVN_COMMIT}/ovn-nb.ovsschema
 curl -sSf -L --retry 5 -o ovn-sb.ovsschema \
-    https://raw.githubusercontent.com/ovn-org/ovn/refs/heads/branch-${OVN_VERSION}/ovn-sb.ovsschema
+    https://raw.githubusercontent.com/ovn-org/ovn/${OVN_COMMIT}/ovn-sb.ovsschema
 
 # remove old generated files
 rm -rfv pkg/ovsdb/vswitch pkg/ovsdb/ovnnb pkg/ovsdb/ovnsb

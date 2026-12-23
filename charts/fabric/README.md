@@ -2181,7 +2181,7 @@ false
 ""
 </pre>
 </td>
-			<td>Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.</td>
+			<td>Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default. The OVN database servers use TLS 1.2 or later and do not support a maximum below TLS12.</td>
 		</tr>
 		<tr>
 			<td>networking.tlsMinVersion</td>
@@ -2582,7 +2582,7 @@ false
 			<td><pre lang="json">
 {
   "enabled": true,
-  "versionCompatibility": "25.03"
+  "versionCompatibility": "26.03"
 }
 </pre>
 </td>
@@ -2595,13 +2595,13 @@ false
 true
 </pre>
 </td>
-			<td>Enable the pre-upgrade and post-upgrade hooks that run the OVS/OVN upgrade logic.</td>
+			<td>Upgrade the node agents before ovn-central and fabric-controller: pause both Deployments in an upgrade and run the pre-upgrade and post-upgrade hooks that resume them. Has no effect with central.hcp.enabled.</td>
 		</tr>
 		<tr>
 			<td>ovsOvn.upgrade.versionCompatibility</td>
 			<td>string</td>
 			<td><pre lang="json">
-"25.03"
+"26.03"
 </pre>
 </td>
 			<td>Value propagated to ovn-central to handle OVS/OVN compatibility with fabric. This value must be updated for each new OVN version.</td>
