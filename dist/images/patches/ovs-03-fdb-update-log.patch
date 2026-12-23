@@ -1,0 +1,28 @@
+From af0a04a9ddc676d504fe1a6cda005f40df1345d1 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=BC=A0=E7=A5=96=E5=BB=BA?= <zhangzujian.7@gmail.com>
+Date: Sun, 30 Mar 2025 06:15:20 +0000
+Subject: [PATCH 03/13] add fdb update log
+
+---
+ ofproto/ofproto-dpif-xlate.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/ofproto/ofproto-dpif-xlate.c b/ofproto/ofproto-dpif-xlate.c
+index 33ac04a7c..390ca2133 100644
+--- a/ofproto/ofproto-dpif-xlate.c
++++ b/ofproto/ofproto-dpif-xlate.c
+@@ -8880,8 +8880,12 @@ xlate_mac_learning_update(const struct ofproto_dpif *ofproto,
+         return;
+     }
+ 
+-    update_learning_table__(xbundle->xbridge,
+-                            xbundle, dl_src, vlan, is_grat_arp);
++    if (!update_learning_table__(xbundle->xbridge, xbundle, dl_src, vlan,
++                                 is_grat_arp)) {
++        VLOG_DBG("bridge %s: learned that "ETH_ADDR_FMT" is "
++                 "on port %s in VLAN %d", xbundle->xbridge->name,
++                 ETH_ADDR_ARGS(dl_src), xbundle->name, vlan);
++    }
+ }
+ 
+ bool

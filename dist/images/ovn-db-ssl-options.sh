@@ -15,8 +15,9 @@ function ovn_db_ssl_protocols {
     return 0
   fi
 
-  local protocols=(TLSv1 TLSv1.1 TLSv1.2 TLSv1.3)
-  local min=0
+  # OVS has no TLS 1.0 and 1.1, and it refuses a whole list which names one.
+  local protocols=([2]=TLSv1.2 [3]=TLSv1.3)
+  local min=2
   local max=3
   if [[ -n "${TLS_MIN_VERSION:-}" ]]; then
     min=$(ovn_db_tls_version_index "$TLS_MIN_VERSION") || return 1
@@ -24,6 +25,11 @@ function ovn_db_ssl_protocols {
   if [[ -n "${TLS_MAX_VERSION:-}" ]]; then
     max=$(ovn_db_tls_version_index "$TLS_MAX_VERSION") || return 1
   fi
+  if ((max < 2)); then
+    echo "TLS_MAX_VERSION ($TLS_MAX_VERSION) is not supported, OVN databases need TLS 1.2 or later" >&2
+    return 1
+  fi
+  ((min >= 2)) || min=2
   if ((min > max)); then
     echo "TLS_MIN_VERSION ($TLS_MIN_VERSION) must be less than or equal to TLS_MAX_VERSION ($TLS_MAX_VERSION)" >&2
     return 1

@@ -1,0 +1,541 @@
+From 76e93c074afb2cc489ba4ba5e870b8bc6e3c9296 Mon Sep 17 00:00:00 2001
+From: clyi <clyi@alauda.io>
+Date: Sat, 25 Jul 2026 16:11:59 +0800
+Subject: [PATCH] add select local lb backend
+
+Signed-off-by: clyi <clyi@alauda.io>
+---
+ northd/lb.c         |  35 ++++++
+ northd/lb.h         |   1 +
+ northd/northd.c     | 291 ++++++++++++++++++++++++++++++++++++++++++--
+ northd/northd.h     |  10 ++
+ northd/ovn-northd.c |   1 -
+ 5 files changed, 325 insertions(+), 13 deletions(-)
+
+diff --git a/northd/lb.c b/northd/lb.c
+index 2f683cef1..bd1270715 100644
+--- a/northd/lb.c
++++ b/northd/lb.c
+@@ -219,6 +219,37 @@ cleanup:
+     ds_destroy(&key);
+ }
+ 
++static void
++ovn_lb_backend_set_logical_port(const struct ovn_northd_lb *lb,
++                                const struct ovn_lb_vip *lb_vip,
++                                struct ovn_northd_lb_vip *lb_vip_nb)
++{
++    struct ds key = DS_EMPTY_INITIALIZER;
++    for (size_t j = 0; j < vector_len(&lb_vip->backends); j++) {
++        const struct ovn_lb_backend *backend =
++            vector_get_ptr(&lb_vip->backends, j);
++        ds_clear(&key);
++        ds_put_format(&key, IN6_IS_ADDR_V4MAPPED(&lb_vip->vip)
++                      ? "%s" : "[%s]", backend->ip_str);
++        const char *s = smap_get(&lb->nlb->ip_port_mappings, ds_cstr(&key));
++        if (!s) {
++            continue;
++        }
++        char *port_name = xstrdup(s);
++        char *p = strstr(port_name, ":");
++        if (p) {
++            *p = 0;
++        }
++        struct ovn_northd_lb_backend *backend_nb =
++            &lb_vip_nb->backends_nb[j];
++        backend_nb->logical_port = xstrdup(port_name);
++
++        free(port_name);
++    }
++
++    ds_destroy(&key);
++}
++
+ static
+ void ovn_northd_lb_vip_destroy(struct ovn_northd_lb_vip *vip)
+ {
+@@ -364,6 +395,8 @@ ovn_northd_lb_init(struct ovn_northd_lb *lb,
+     const char *mode = smap_get(&nbrec_lb->options, "neighbor_responder");
+     lb->neigh_mode = ovn_lb_get_neigh_mode(nbrec_lb, mode, template);
+ 
++    lb->prefer_local_backend = smap_get_bool(&nbrec_lb->options, "prefer_local_backend", false);
++
+     uint32_t affinity_timeout =
+         smap_get_uint(&nbrec_lb->options, "affinity_timeout", 0);
+     if (affinity_timeout > UINT16_MAX) {
+@@ -427,6 +460,8 @@ ovn_northd_lb_init(struct ovn_northd_lb *lb,
+ 
+         if (lb_vip_nb->lb_health_check || lb->is_distributed) {
+             ovn_lb_vip_backends_ip_port_mappings_init(lb, lb_vip, lb_vip_nb);
++        } else if (lb->prefer_local_backend) {
++            ovn_lb_backend_set_logical_port(lb, lb_vip, lb_vip_nb);
+         }
+     }
+ 
+diff --git a/northd/lb.h b/northd/lb.h
+index 97d2c4c36..c2658b322 100644
+--- a/northd/lb.h
++++ b/northd/lb.h
+@@ -66,6 +66,7 @@ struct ovn_northd_lb {
+     bool routable;
+     bool skip_snat;
+     bool template;
++    bool prefer_local_backend;
+     uint16_t affinity_timeout;
+ 
+     struct sset ips_v4;
+diff --git a/northd/northd.c b/northd/northd.c
+index 2c1d9fdd5..5ab7fd58c 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -3394,7 +3394,8 @@ build_lb_vip_actions(const struct ovn_northd_lb *lb,
+                      struct ds *skip_snat_action,
+                      struct ds *force_snat_action,
+                      const struct svc_monitors_map_data *svc_mons_data,
+-                     bool ls_dp)
++                     bool ls_dp, const char *chassis_backend_ips,
++                     const struct sset *chassis_logical_ports)
+ {
+     bool reject =
+         vector_is_empty(&lb_vip->backends) && lb_vip->empty_backend_rej;
+@@ -3424,6 +3425,14 @@ build_lb_vip_actions(const struct ovn_northd_lb *lb,
+                 &lb_vip_nb->backends_nb[i++];
+             bool ipv6_backend = !IN6_IS_ADDR_V4MAPPED(&backend->ip);
+ 
++            if (chassis_logical_ports) {
++                if (!backend_nb->logical_port ||
++                    !sset_contains(chassis_logical_ports,
++                                   backend_nb->logical_port)) {
++                    continue;
++                }
++            }
++
+             /* XXX: Remove these checks: by changing the iteration
+              * only for selected backends. */
+             if (lb_vip_nb->lb_health_check &&
+@@ -3457,7 +3466,8 @@ build_lb_vip_actions(const struct ovn_northd_lb *lb,
+         drop = !n_active_backends && !lb_vip->empty_backend_rej;
+         reject = !n_active_backends && lb_vip->empty_backend_rej;
+     } else {
+-        ds_put_format(action, "%s", lb_vip_nb->backend_ips);
++        ds_put_format(action, "%s", chassis_backend_ips
++                      ? chassis_backend_ips : lb_vip_nb->backend_ips);
+     }
+ 
+     if (reject) {
+@@ -8995,8 +9005,11 @@ static void
+ build_lb_affinity_ls_flows(struct lflow_table *lflows,
+                            struct ovn_lb_datapaths *lb_dps,
+                            struct ovn_lb_vip *lb_vip,
++                           const struct ovn_northd_lb_vip *lb_vip_nb,
+                            const struct ovn_datapaths *ls_datapaths,
+-                           struct lflow_ref *lflow_ref)
++                           struct lflow_ref *lflow_ref,
++                           const struct sset *logical_ports,
++                           const char *resident_lsp)
+ {
+     if (!lb_dps->lb->affinity_timeout ||
+         dynamic_bitmap_is_empty(&lb_dps->nb_ls_map)) {
+@@ -9017,6 +9030,10 @@ build_lb_affinity_ls_flows(struct lflow_table *lflows,
+                       REG_CT_TP_DST" == %s",
+                       get_protocol_number_str(lb->proto), lb_vip->port_str);
+     }
++    if (resident_lsp) {
++        ds_put_format(&new_lb_match, " && is_chassis_resident(\"%s\")",
++                      resident_lsp);
++    }
+ 
+     static char *aff_check = REGBIT_KNOWN_LB_SESSION" = chk_lb_aff(); next;";
+ 
+@@ -9072,8 +9089,18 @@ build_lb_affinity_ls_flows(struct lflow_table *lflows,
+     size_t aff_match_len = aff_match.length;
+     size_t aff_match_learn_len = aff_match_learn.length;
+ 
+-    const struct ovn_lb_backend *backend;
+-    VECTOR_FOR_EACH_PTR (&lb_vip->backends, backend) {
++    for (size_t i = 0; i < vector_len(&lb_vip->backends); i++) {
++        const struct ovn_lb_backend *backend =
++            vector_get_ptr(&lb_vip->backends, i);
++        if (logical_ports && lb_vip_nb) {
++            const struct ovn_northd_lb_backend *backend_nb =
++                &lb_vip_nb->backends_nb[i];
++            if (!backend_nb->logical_port ||
++                !sset_contains(logical_ports, backend_nb->logical_port)) {
++                continue;
++            }
++        }
++
+         ds_put_cstr(&aff_match_learn, backend->ip_str);
+         ds_put_cstr(&aff_match, backend->ip_str);
+ 
+@@ -9098,6 +9125,12 @@ build_lb_affinity_ls_flows(struct lflow_table *lflows,
+         if (lb_vip->port_str) {
+             ds_put_format(&aff_action_learn, ", proto = %s", lb->proto);
+         }
++        if (resident_lsp) {
++            ds_put_format(&aff_match_learn, " && is_chassis_resident(\"%s\")",
++                          resident_lsp);
++            ds_put_format(&aff_match, " && is_chassis_resident(\"%s\")",
++                          resident_lsp);
++        }
+ 
+         ds_put_format(&aff_action_learn, ", timeout = %d); /* drop */",
+                       lb->affinity_timeout);
+@@ -9321,12 +9354,58 @@ build_lb_health_check_response_lflows(
+     ds_destroy(&probe_match);
+ }
+ 
++static void
++build_underlay_vip_backend_l2_lookup_flows(
++    struct lflow_table *lflows, struct ovn_lb_datapaths *lb_dps,
++    const struct ovn_lb_vip *lb_vip,
++    const struct ovn_northd_lb_vip *lb_vip_nb,
++    const struct chassis_lp_entry *vip_node_entry,
++    const char *vip_node_lsp, const struct hmap *ls_ports,
++    struct ds *match, struct ds *action)
++{
++    const char *ip_match =
++        lb_vip->address_family == AF_INET ? "ip4" : "ip6";
++
++    for (size_t i = 0; i < vector_len(&lb_vip->backends); i++) {
++        const struct ovn_lb_backend *backend =
++            vector_get_ptr(&lb_vip->backends, i);
++        const struct ovn_northd_lb_backend *backend_nb =
++            &lb_vip_nb->backends_nb[i];
++        if (!backend_nb->logical_port) {
++            continue;
++        }
++
++        struct ovn_port *op = ovn_port_find(ls_ports,
++                                            backend_nb->logical_port);
++        if (!op || !op->od || !op->nbsp || !op->sb ||
++            op->sb->chassis != vip_node_entry->chassis ||
++            vector_is_empty(&op->od->router_ports) ||
++            vector_is_empty(&op->od->localnet_ports) ||
++            op->n_lsp_addrs != 1 || !strlen(op->lsp_addrs[0].ea_s)) {
++            continue;
++        }
++
++        ds_clear(match);
++        ds_put_format(match,
++                      REGBIT_CONNTRACK_NAT" != 0 && %s.dst == %s && "
++                      "is_chassis_resident(\"%s\")",
++                      ip_match, backend->ip_str, vip_node_lsp);
++        ds_clear(action);
++        ds_put_format(action, "eth.dst = %s; outport = \"%s\"; output;",
++                      op->lsp_addrs[0].ea_s, op->key);
++        ovn_lflow_add(lflows, op->od, S_SWITCH_IN_L2_LKUP, 55,
++                      ds_cstr(match), ds_cstr(action), lb_dps->lflow_ref,
++                      WITH_HINT(&lb_dps->lb->nlb->header_));
++    }
++}
++
+ static void
+ build_lb_rules(struct lflow_table *lflows, struct ovn_lb_datapaths *lb_dps,
+                const struct ovn_datapaths *ls_datapaths,
+                struct ds *match, struct ds *action,
+                const struct shash *meter_groups,
+-               const struct svc_monitors_map_data *svc_mons_data)
++               const struct svc_monitors_map_data *svc_mons_data,
++               const struct hmap *ls_ports)
+ {
+     const struct ovn_northd_lb *lb = lb_dps->lb;
+     for (size_t i = 0; i < lb->n_vips; i++) {
+@@ -9337,13 +9416,195 @@ build_lb_rules(struct lflow_table *lflows, struct ovn_lb_datapaths *lb_dps,
+ 
+         ds_clear(action);
+         ds_clear(match);
++        const char *vip_node_lsp = NULL;
++        if (lb->prefer_local_backend) {
++            struct hmap chassis_lsp_map;
++            hmap_init(&chassis_lsp_map);
++
++            for (size_t j = 0; j < vector_len(&lb_vip->backends); j++) {
++                const struct ovn_lb_backend *backend =
++                    vector_get_ptr(&lb_vip->backends, j);
++                struct ovn_northd_lb_backend *backend_nb =
++                    &lb_vip_nb->backends_nb[j];
++                if (!backend_nb->logical_port) {
++                    continue;
++                }
++                struct ovn_port *op = ovn_port_find(ls_ports, backend_nb->logical_port);
++                if (!op || !op->sb || !op->sb->chassis) {
++                    continue;
++                }
++                struct chassis_lp_entry *entry = NULL;
++                HMAP_FOR_EACH_WITH_HASH (entry, hmap_node,
++                    hash_string(op->sb->chassis->name, 0), &chassis_lsp_map) {
++                    if (entry->chassis == op->sb->chassis) {
++                        break;
++                    }
++                }
++                if (!entry) {
++                    entry = xmalloc(sizeof *entry);
++                    entry->chassis = op->sb->chassis;
++                    entry->lp_array = NULL;
++                    entry->n_lps = 0;
++                    entry->backend_ips = xstrdup("");
++                    hmap_insert(&chassis_lsp_map, &entry->hmap_node, hash_string(op->sb->chassis->name, 0));
++                    sset_init(&entry->logical_ports);
++                }
++
++                entry->lp_array = xrealloc(entry->lp_array, sizeof *entry->lp_array * (entry->n_lps + 1));
++                entry->lp_array[entry->n_lps] = op;
++                entry->n_lps++;
++
++                char *new_backend_ips;
++                if (IN6_IS_ADDR_V4MAPPED(&backend->ip)) {
++                    new_backend_ips = xasprintf("%s%s%s:%s", entry->backend_ips, entry->n_lps > 1 ? "," : "", backend->ip_str, backend->port_str);
++                } else {
++                    new_backend_ips = xasprintf("%s%s[%s]:%s", entry->backend_ips, entry->n_lps > 1 ? "," : "", backend->ip_str, backend->port_str);
++                }
++                free(entry->backend_ips);
++                entry->backend_ips = new_backend_ips;
++                sset_add(&entry->logical_ports, backend_nb->logical_port);
++            }
++
++            struct chassis_lp_entry *entry = NULL;
++            struct chassis_lp_entry *vip_node_entry = NULL;
++            if (lb_vip->port_str) {
++                char *vip_key = xasprintf(
++                    IN6_IS_ADDR_V4MAPPED(&lb_vip->vip)
++                    ? "kube-ovn.io/local-external-vip/%s:%s"
++                    : "kube-ovn.io/local-external-vip/[%s]:%s",
++                    lb_vip->vip_str, lb_vip->port_str);
++                vip_node_lsp = smap_get(&lb->nlb->external_ids, vip_key);
++                free(vip_key);
++            }
++            if (vip_node_lsp) {
++                struct ovn_port *vip_node_op = ovn_port_find(ls_ports,
++                                                              vip_node_lsp);
++                if (vip_node_op && vip_node_op->sb &&
++                    vip_node_op->sb->chassis) {
++                    HMAP_FOR_EACH_WITH_HASH (
++                        entry, hmap_node,
++                        hash_string(vip_node_op->sb->chassis->name, 0),
++                        &chassis_lsp_map) {
++                        if (entry->chassis == vip_node_op->sb->chassis) {
++                            vip_node_entry = entry;
++                            break;
++                        }
++                    }
++                }
++            }
++            if (vip_node_lsp) {
++                ds_clear(match);
++                ds_put_format(match, "ct.new && %s.dst == %s && "
++                              REG_CT_PROTO" == %s && "REG_CT_TP_DST" == %s",
++                              ip_match, lb_vip->vip_str,
++                              get_protocol_number_str(lb->proto),
++                              lb_vip->port_str);
++                ovn_lflow_add_with_dp_group(lflows, lb_dps->nb_ls_map.map,
++                    ods_size(ls_datapaths), S_SWITCH_IN_LB, 139,
++                    ds_cstr(match), "next;", lb_dps->lflow_ref,
++                    WITH_HINT(&lb->nlb->header_));
++            }
++            if (vip_node_entry) {
++                build_underlay_vip_backend_l2_lookup_flows(
++                    lflows, lb_dps, lb_vip, lb_vip_nb, vip_node_entry,
++                    vip_node_lsp, ls_ports, match, action);
++            }
++            HMAP_FOR_EACH (entry, hmap_node, &chassis_lsp_map) {
++                if (vip_node_lsp &&
++                    (!vip_node_entry || entry != vip_node_entry)) {
++                    continue;
++                }
++                ds_clear(match);
++                ds_clear(action);
++
++                /* New connections in Ingress table. */
++                const char *meter = NULL;
++                bool reject = build_lb_vip_actions(lb, lb_vip, lb_vip_nb, action,
++                                                   lb->selection_fields,
++                                                   NULL, NULL,
++                                                   svc_mons_data, true,
++                                                   entry->backend_ips,
++                                                   &entry->logical_ports);
++
++                ds_put_format(match, "ct.new && %s.dst == %s", ip_match,
++                            lb_vip->vip_str);
++                int priority = 130;
++                if (lb_vip->port_str) {
++                    ds_put_format(match, " && "REG_CT_PROTO" == %s && "
++                                  REG_CT_TP_DST" == %s",
++                                  get_protocol_number_str(lb->proto),
++                                  lb_vip->port_str);
++                    priority = 140;
++                }
++
++                if (vip_node_entry) {
++                    ds_put_format(match, " && is_chassis_resident(\"%s\")",
++                                  vip_node_lsp);
++                } else {
++                    ds_put_format(match, " && is_chassis_resident(\"%s\")",
++                            entry->lp_array[0]->key);
++                }
++
++                build_lb_affinity_ls_flows(lflows, lb_dps, lb_vip, lb_vip_nb,
++                                           ls_datapaths, lb_dps->lflow_ref,
++                                           &entry->logical_ports,
++                                           vip_node_entry ? vip_node_lsp : NULL);
++
++                unsigned long *dp_non_meter = NULL;
++                bool build_non_meter = false;
++                if (reject) {
++                    size_t index;
++
++                    dp_non_meter =
++                        dynamic_bitmap_clone_map(&lb_dps->nb_ls_map);
++                    DYNAMIC_BITMAP_FOR_EACH_1 (index, &lb_dps->nb_ls_map) {
++                        struct ovn_datapath *od =
++                            sparse_array_get(&ls_datapaths->dps, index);
++
++                        meter = copp_meter_get(COPP_REJECT, od->nbs->copp,
++                                            meter_groups);
++                        if (!meter) {
++                            build_non_meter = true;
++                            continue;
++                        }
++                        bitmap_set0(dp_non_meter, index);
++                        ovn_lflow_add(lflows, od, S_SWITCH_IN_LB, priority,
++                                      ds_cstr(match), ds_cstr(action),
++                                      lb_dps->lflow_ref,
++                                      WITH_CTRL_METER(meter),
++                                      WITH_HINT(&lb->nlb->header_));
++                    }
++                }
++                if (!reject || build_non_meter) {
++                    ovn_lflow_add_with_dp_group(
++                        lflows,
++                        dp_non_meter ? dp_non_meter : lb_dps->nb_ls_map.map,
++                        ods_size(ls_datapaths), S_SWITCH_IN_LB, priority,
++                        ds_cstr(match), ds_cstr(action), lb_dps->lflow_ref,
++                        WITH_HINT(&lb->nlb->header_));
++                }
++                bitmap_free(dp_non_meter);
++            }
++
++            struct chassis_lp_entry *next;
++            HMAP_FOR_EACH_SAFE (entry, next, hmap_node, &chassis_lsp_map) {
++                free(entry->lp_array);
++                free(entry->backend_ips);
++                sset_destroy(&entry->logical_ports);
++                free(entry);
++            }
++            hmap_destroy(&chassis_lsp_map);
++        }
++
++        ds_clear(match);
++        ds_clear(action);
+ 
+         /* New connections in Ingress table. */
+         const char *meter = NULL;
+         bool reject = build_lb_vip_actions(lb, lb_vip, lb_vip_nb, action,
+                                            lb->selection_fields,
+                                            NULL, NULL,
+-                                           svc_mons_data, true);
++                                           svc_mons_data, true, NULL, NULL);
+ 
+         ds_put_format(match, "ct.new && %s.dst == %s", ip_match,
+                       lb_vip->vip_str);
+@@ -9355,8 +9616,11 @@ build_lb_rules(struct lflow_table *lflows, struct ovn_lb_datapaths *lb_dps,
+             priority = 120;
+         }
+ 
+-        build_lb_affinity_ls_flows(lflows, lb_dps, lb_vip, ls_datapaths,
+-                                   lb_dps->lflow_ref);
++        if (!vip_node_lsp) {
++            build_lb_affinity_ls_flows(lflows, lb_dps, lb_vip, lb_vip_nb,
++                                       ls_datapaths, lb_dps->lflow_ref, NULL,
++                                       NULL);
++        }
+ 
+         unsigned long *dp_non_meter = NULL;
+         bool build_non_meter = false;
+@@ -13841,7 +14105,7 @@ build_lrouter_nat_flows_for_lb(
+                                        &skip_snat_act,
+                                        &force_snat_act,
+                                        svc_mons_data,
+-                                       false);
++                                       false, NULL, NULL);
+ 
+     /* Higher priority rules are added for load-balancing in DNAT
+      * table.  For every match (on a VIP[:port]), we add two flows.
+@@ -13998,6 +14262,7 @@ build_lswitch_flows_for_lb(struct ovn_lb_datapaths *lb_dps,
+                            const struct shash *meter_groups,
+                            const struct ovn_datapaths *ls_datapaths,
+                            const struct svc_monitors_map_data *svc_mons_data,
++                           const struct hmap *ls_ports,
+                            struct ds *match, struct ds *action)
+ {
+     if (dynamic_bitmap_is_empty(&lb_dps->nb_ls_map)) {
+@@ -14039,7 +14304,7 @@ build_lswitch_flows_for_lb(struct ovn_lb_datapaths *lb_dps,
+      * REGBIT_CONNTRACK_COMMIT. */
+     build_lb_rules_pre_stateful(lflows, lb_dps, ls_datapaths, match, action);
+     build_lb_rules(lflows, lb_dps, ls_datapaths, match, action,
+-                   meter_groups, svc_mons_data);
++                   meter_groups, svc_mons_data, ls_ports);
+     build_lb_rules_for_stateless_acl(lflows, lb_dps);
+ }
+ 
+@@ -20280,6 +20545,7 @@ build_lflows_thread(void *arg)
+                                                lsi->meter_groups,
+                                                lsi->ls_datapaths,
+                                                &svc_mons_data,
++                                               lsi->ls_ports,
+                                                &lsi->match, &lsi->actions);
+                 }
+             }
+@@ -20521,7 +20787,7 @@ build_lswitch_and_lrouter_flows(
+                                        &lsi.match, &lsi.actions);
+             build_lswitch_flows_for_lb(lb_dps, lsi.lflows, lsi.meter_groups,
+                                        lsi.ls_datapaths,
+-                                       svc_mons_data,
++                                       svc_mons_data, lsi.ls_ports,
+                                        &lsi.match, &lsi.actions);
+         }
+         stopwatch_stop(LFLOWS_LBS_STOPWATCH_NAME, time_msec());
+@@ -20874,6 +21140,7 @@ lflow_handle_northd_lb_changes(struct ovsdb_idl_txn *ovnsb_txn,
+                                    lflow_input->meter_groups,
+                                    lflow_input->ls_datapaths,
+                                    &svc_mons_data,
++                                   lflow_input->ls_ports,
+                                    &match, &actions);
+ 
+         ds_destroy(&match);
+diff --git a/northd/northd.h b/northd/northd.h
+index 402fcc117..886a3b178 100644
+--- a/northd/northd.h
++++ b/northd/northd.h
+@@ -894,6 +894,16 @@ find_route_outport(const struct hmap *lr_ports, const char *output_port,
+                    bool force_out_port,
+                    struct ovn_port **out_port, const char **lrp_addr_s);
+ 
++struct chassis_lp_entry {
++    struct hmap_node hmap_node;  // Node for storing in hash map
++    const struct sbrec_chassis *chassis;  // Pointer to chassis
++    struct ovn_port **lp_array;  // Array of logical ports
++    size_t n_lps;  // Number of logical ports
++    char *backend_ips;  // String storing all ls IPs
++    char *lp_names; // String storing all lp names
++    struct sset logical_ports;  // Set for storing logical ports
++};
++
+ void ovnnb_db_run(struct northd_input *input_data,
+                   struct northd_data *data,
+                   struct ovsdb_idl_txn *ovnsb_txn);
+diff --git a/northd/ovn-northd.c b/northd/ovn-northd.c
+index 789cf2ee0..4ec4cddec 100644
+--- a/northd/ovn-northd.c
++++ b/northd/ovn-northd.c
+@@ -904,7 +904,6 @@ main(int argc, char *argv[])
+         &nbrec_gateway_chassis_col_external_ids,
+         &nbrec_ha_chassis_col_external_ids,
+         &nbrec_ha_chassis_group_col_external_ids,
+-        &nbrec_load_balancer_col_external_ids,
+         &nbrec_load_balancer_health_check_col_external_ids,
+         &nbrec_logical_router_policy_col_external_ids,
+         &nbrec_logical_router_static_route_col_external_ids,
+-- 
+2.0
+

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] northd: accept a bare IPv6 health check source address
+
+ip_port_mappings takes "lsp:source_ip[:az]" and needs brackets around an
+IPv6 source address when it is parsed this way: everything after a second
+colon is read as the AZ name.  25.03 read everything after the logical port
+as the address, and fabric-controller writes it without brackets.  Without
+this the backend gets no Service_Monitor and the VIP drops every packet.
+
+---
+diff --git a/northd/lb.c b/northd/lb.c
+index bd12707..8cd2f24 100644
+--- a/northd/lb.c
++++ b/northd/lb.c
+@@ -19,6 +19,7 @@
+ /* OVS includes */
+ #include "lib/bitmap.h"
+ #include "openvswitch/vlog.h"
++#include "packets.h"
+ #include "socket-util.h"
+ 
+ /* OVN includes */
+@@ -177,9 +178,12 @@ ovn_lb_vip_backends_ip_port_mappings_init(const struct ovn_northd_lb *lb,
+                 is_remote = true;
+             }
+         } else {
+-            /* IPv4 case - format: port:ip:az or port:ip */
++            /* IPv4 case - format: port:ip:az or port:ip.  An IPv6 address may
++             * also come without brackets, then no az name follows it. */
++            struct in6_addr bare_ip6;
+             src_ip = first_colon + 1;
+-            char *az_colon = strchr(src_ip, ':');
++            char *az_colon = ipv6_parse(src_ip, &bare_ip6)
++                             ? NULL : strchr(src_ip, ':');
+             if (az_colon) {
+                 *az_colon = '\0';
+                 az_name = az_colon + 1;
+diff --git a/tests/ovn-northd.at b/tests/ovn-northd.at
+index 95e84b3..7117f67 100644
+--- a/tests/ovn-northd.at
++++ b/tests/ovn-northd.at
+@@ -1947,6 +1947,28 @@ OVN_CLEANUP_NORTHD
+ AT_CLEANUP
+ ])
+ 
++OVN_FOR_EACH_NORTHD_NO_HV([
++AT_SETUP([Load balancer health check IPv6 source address without brackets])
++ovn_start
++
++check ovn-nbctl ls-add sw0
++check ovn-nbctl lsp-add sw0 sw0-p1 \
++    -- lsp-set-addresses sw0-p1 "00:00:00:00:00:01 1000::3"
++
++check ovn-nbctl lb-add lb1 [[1000::a]]:80 [[1000::3]]:80 tcp
++check ovn-nbctl ls-lb-add sw0 lb1
++check_uuid ovn-nbctl -- --id=@hc create \
++Load_Balancer_Health_Check vip='"[[1000::a]]:80"' -- add Load_Balancer lb1 \
++health_check @hc
++check ovn-nbctl --wait=sb set load_balancer lb1 \
++    ip_port_mappings:'"[[1000::3]]"'='"sw0-p1:1000::2"'
++
++wait_row_count Service_Monitor 1 logical_port=sw0-p1 src_ip='"1000::2"'
++
++OVN_CLEANUP_NORTHD
++AT_CLEANUP
++])
++
+ OVN_FOR_EACH_NORTHD_NO_HV([
+ AT_SETUP([Load balancer VIP in NAT entries])
+ AT_SKIP_IF([test $HAVE_PYTHON = no])

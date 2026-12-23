@@ -1,4 +1,4 @@
-{{- if and (include "fabric.renderFullOnly" .) .Values.ovsOvn.upgrade.enabled -}}
+{{- if include "fabric.upgradeHooks" . -}}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -6,9 +6,9 @@ metadata:
   name: ovs-ovn-pre-upgrade
   namespace: {{ .Values.namespace }}
   annotations:
-    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook": pre-upgrade,pre-rollback
     "helm.sh/hook-weight": "1"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -16,9 +16,9 @@ kind: ClusterRole
 metadata:
   annotations:
     rbac.authorization.k8s.io/system-only: "true"
-    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook": pre-upgrade,pre-rollback
     "helm.sh/hook-weight": "2"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
   name: system:ovs-ovn-pre-upgrade
 rules:
   - apiGroups:
@@ -34,15 +34,23 @@ rules:
       - pods/exec
     verbs:
       - create
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    resourceNames:
+      - ovn-central
+    verbs:
+      - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: ovs-ovn-pre-upgrade
   annotations:
-    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook": pre-upgrade,pre-rollback
     "helm.sh/hook-weight": "3"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef:
   name: system:ovs-ovn-pre-upgrade
   kind: ClusterRole
@@ -63,9 +71,9 @@ metadata:
     app.kubernetes.io/version: {{ .Chart.AppVersion }}
     helm.sh/chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"
   annotations:
-    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook": pre-upgrade,pre-rollback
     "helm.sh/hook-weight": "4"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
   completions: 1
   template:

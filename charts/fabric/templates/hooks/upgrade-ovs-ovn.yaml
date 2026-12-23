@@ -1,4 +1,4 @@
-{{- if and (include "fabric.renderFullOnly" .) .Values.ovsOvn.upgrade.enabled -}}
+{{- if include "fabric.upgradeHooks" . -}}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -6,9 +6,9 @@ metadata:
   name: ovs-ovn-upgrade
   namespace: {{ .Values.namespace }}
   annotations:
-    "helm.sh/hook": post-upgrade
+    "helm.sh/hook": post-upgrade,post-rollback
     "helm.sh/hook-weight": "1"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -16,9 +16,9 @@ kind: ClusterRole
 metadata:
   annotations:
     rbac.authorization.k8s.io/system-only: "true"
-    "helm.sh/hook": post-upgrade
+    "helm.sh/hook": post-upgrade,post-rollback
     "helm.sh/hook-weight": "2"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
   name: system:ovs-ovn-upgrade
 rules:
   - apiGroups:
@@ -43,10 +43,25 @@ rules:
       - deployments
     resourceNames:
       - ovn-central
+      - fabric-controller
     verbs:
       - get
       - list
       - watch
+      - patch
+  - apiGroups:
+      - apps
+    resources:
+      - controllerrevisions
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+    verbs:
+      - create
   - apiGroups:
       - ""
     resources:
@@ -68,9 +83,9 @@ kind: ClusterRoleBinding
 metadata:
   name: ovs-ovn-upgrade
   annotations:
-    "helm.sh/hook": post-upgrade
+    "helm.sh/hook": post-upgrade,post-rollback
     "helm.sh/hook-weight": "3"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef:
   name: system:ovs-ovn-upgrade
   kind: ClusterRole
@@ -91,9 +106,9 @@ metadata:
     app.kubernetes.io/version: {{ .Chart.AppVersion }}
     helm.sh/chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"
   annotations:
-    "helm.sh/hook": post-upgrade
+    "helm.sh/hook": post-upgrade,post-rollback
     "helm.sh/hook-weight": "4"
-    "helm.sh/hook-delete-policy": hook-succeeded
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
   completions: 1
   template:
@@ -143,13 +158,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
-            {{- if .Values.central.hcp.enabled }}
-            - name: OVN_NB_ADDR
-              value: "{{ include "fabric.ovnNbAddress" . }}"
-            {{- else }}
             - name: OVN_DB_IPS
               value: "{{ include "fabric.masterNodes" . | default (include "fabric.nodeIPs" .) }}"
-            {{- end }}
             - name: OVN_VERSION_COMPATIBILITY
               value: {{ .Values.ovsOvn.upgrade.versionCompatibility | quote }}
           command:

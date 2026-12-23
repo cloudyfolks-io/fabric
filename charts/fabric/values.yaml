@@ -151,7 +151,7 @@ networking:
   # -- Minimum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.
   # @section -- Network parameters of the CNI
   tlsMinVersion: ""
-  # -- Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default.
+  # -- Maximum TLS version for OVN NB/SB database server and fabric secure-serving endpoints. Supported values: TLS10, TLS11, TLS12, TLS13. Empty uses the component default. The OVN database servers use TLS 1.2 or later and do not support a maximum below TLS12.
   # @section -- Network parameters of the CNI
   tlsMaxVersion: ""
   # -- Go TLS cipher suite names. OVN DB server only supports suites mapped by dist/images/ovn-db-ssl-options.sh.
@@ -517,13 +517,13 @@ ovsOvn:
   # -- Upgrade logic for OVS/OVN.
   # @section -- OVS/OVN daemons configuration
   upgrade:
-    # -- Enable the pre-upgrade and post-upgrade hooks that run the OVS/OVN upgrade logic.
+    # -- Upgrade the node agents before ovn-central and fabric-controller: pause both Deployments in an upgrade and run the pre-upgrade and post-upgrade hooks that resume them. Has no effect with central.hcp.enabled.
     # @section -- OVS/OVN daemons configuration
     enabled: true
     # -- Value propagated to ovn-central to handle OVS/OVN compatibility with fabric.
     # This value must be updated for each new OVN version.
     # @section -- OVS/OVN daemons configuration
-    versionCompatibility: "25.03"
+    versionCompatibility: "26.03"
 
   # -- Inactivity probe interval, in milliseconds, between ovn-controller and the OVN SB database (external-ids:ovn-remote-probe-interval).
   # @section -- OVS/OVN daemons configuration
