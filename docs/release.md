@@ -205,6 +205,9 @@ switches learn the new location at once.
   left as it is. Turning the announcement off removes only the pair above.
 - A distributed FIP is announced with its own MAC from the chassis that hosts
   its port, the same place that answers ARP for it today.
+- A provider bridge lets the patch port to `br-int` take a learned MAC back at
+  once. Another port takes a MAC over only after the entry was idle for 10 s,
+  so a frame that a hairpin switch sends back does not move it.
 
 Check on real switches: the hardware test T9 in the datacenter readiness plan.
 
