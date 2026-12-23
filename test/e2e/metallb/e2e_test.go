@@ -1423,6 +1423,12 @@ func waitVIPNodeFromService(f *framework.Framework, serviceName, expectedNode st
 func getVIPNode(containerID, targetIP, clusterName string) string {
 	ginkgo.GinkgoHelper()
 
+	// An idle neighbor entry may be gone already: the host's table is shared with
+	// all containers and drops entries unused for a minute once it holds 128.
+	url := "http://" + net.JoinHostPort(targetIP, strconv.Itoa(curlListenPort))
+	// The request only has to resolve the address; the caller checks reachability.
+	_, _, _ = docker.Exec(containerID, nil, "curl", "-q", "-s", "-g", "--connect-timeout", "2", "--max-time", "2", url)
+
 	cmd := strings.Fields("ip neigh show " + targetIP)
 	output, _, err := docker.Exec(containerID, nil, cmd...)
 	framework.ExpectNoError(err)
