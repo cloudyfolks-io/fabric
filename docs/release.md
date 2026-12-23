@@ -339,10 +339,11 @@ Fabric and its converters do not agree on what an omitted setting means.
 
 - Fabric: `fabric.cloudyfolks.io/service_health_check` turns checks off only
   when it is the literal `false`. A missing, empty or other value leaves
-  checks on for the IPv4 addresses of a `SwitchLBRule` or `RouterLBRule`
-  frontend once it has backends. IPv6 frontends are never checked. A
-  `LoadBalancer` parent forwards the annotation to its child only when it is
-  not empty.
+  checks on for the addresses of a `SwitchLBRule` or `RouterLBRule` frontend
+  once it has backends, if at least one of them is IPv4. So on dual stack the
+  IPv6 addresses are checked too. A frontend with only IPv6 addresses is never
+  checked. A `LoadBalancer` parent forwards the annotation to its child only
+  when it is not empty.
 - Bedrock: a listener without `healthCheck` renders a direct rule with
   `service_health_check: "false"`. The Network API planner has no
   health-check field, so every listener it plans is rendered that way.
