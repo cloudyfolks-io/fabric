@@ -11,6 +11,8 @@ POD_NAMESPACE=${POD_NAMESPACE:-kube-system}
 # A pod which does not run is skipped when another pod of its node takes the
 # hold. A paused ovn-central is an upgrade which did not finish: then a node
 # without any running pod does not stop the retry which repairs it.
+# A running pod whose database does not answer is skipped too: no daemon of its
+# node runs, as behind a crash looping pod, and the upgrade is what repairs it.
 paused=$(kubectl -n "${POD_NAMESPACE}" get deploy ovn-central --ignore-not-found -o jsonpath='{.spec.paused}')
 for app in ovs ovs-dpdk; do
     start=/fabric/start-ovs.sh
@@ -28,7 +30,7 @@ for app in ovs ovs-dpdk; do
             continue
         fi
         echo "holding ovn-match-northd-version in pod ${pod}"
-        kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c openvswitch -- bash -ec '
+        if ! kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c openvswitch -- bash -ec '
             ovs-vsctl --timeout=10 set open . external-ids:fabric-hold-northd-match=true
             if grep -q fabric-hold-northd-match "$1"; then
                 ovs-vsctl --timeout=10 set open . external-ids:ovn-match-northd-version=false
@@ -36,7 +38,13 @@ for app in ovs ovs-dpdk; do
                 ovn-appctl -t ovn-controller recompute || true
             else
                 ovs-vsctl --timeout=10 set open . external-ids:ovn-match-northd-version=true
-            fi' bash "${start}" </dev/null
+            fi' bash "${start}" </dev/null; then
+            # a failing exec ends the hook here, as for a node which is down
+            database=$(kubectl -n "${POD_NAMESPACE}" exec "${pod}" -c openvswitch -- sh -c \
+                'ovsdb-client --timeout=10 list-dbs >/dev/null 2>&1 && echo up || echo down' </dev/null)
+            [ "${database}" = down ] || exit 1
+            echo "warning: the database of pod ${pod} does not answer, going on without setting its hold"
+        fi
         held+="${node} "
     done <<<"${pods}"
     for entry in ${stopped[@]+"${stopped[@]}"}; do
