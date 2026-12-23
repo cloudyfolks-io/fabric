@@ -208,6 +208,10 @@ switches learn the new location at once.
 - A provider bridge lets the patch port to `br-int` take a learned MAC back at
   once. Another port takes a MAC over only after the entry was idle for 10 s,
   so a frame that a hairpin switch sends back does not move it.
+- This also covers the frames of local pods on an underlay subnet, which use
+  the same patch port. A pod without port security that sends with the MAC of
+  the physical gateway takes that MAC on its node at once. Turn on port
+  security for pods that you do not trust.
 
 Check on real switches: the hardware test T9 in the datacenter readiness plan.
 

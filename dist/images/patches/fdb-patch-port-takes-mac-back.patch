@@ -11,6 +11,12 @@ drops everything for the router for 10 s.
 A hairpinned frame comes back on the port which sent it, never on a patch
 port, so a patch port may move the entry.
 
+This applies to every MAC on every patch port.  On a provider bridge, a
+local pod of an underlay subnet which has no port security and sends with
+the MAC of the physical gateway takes that MAC at once, and the uplink gets
+it back only after the pod was quiet for 10 s.  Open vSwitch without the
+guard moves a MAC between any two ports at once.
+
 diff --git a/lib/mac-learning.c b/lib/mac-learning.c
 index a33d3ac..e6e5acc 100644
 --- a/lib/mac-learning.c
