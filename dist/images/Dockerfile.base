@@ -113,7 +113,7 @@ RUN cd /usr/src/ && \
 
 RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-org/ovn.git && \
     cd ovn && \
-    # change default hash type from dp_hash to hash with field src_ip
+    # change default hash type from dp_hash to hash with the source address
     git apply $SRC_DIR/e490f5ac0b644101913c2a3db8e03d85e859deff.patch && \
     # modify src route priority
     git apply $SRC_DIR/9ee66bd91be65605cffb9a490b4dba3bc13358e9.patch && \
@@ -198,7 +198,7 @@ RUN cd /usr/src/ovn && \
 # OVS/OVN build.
 # A Go-controller E2E pass alone cannot detect stale OVN physical flow rules.
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'ofctrl delay until all monitored updates come' -k 'Node local DNS stays tracked'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'ofctrl delay until all monitored updates come' -k 'Node local DNS stays tracked' -k 'select without hash fields'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir -p /usr/src/openbfdd && \
