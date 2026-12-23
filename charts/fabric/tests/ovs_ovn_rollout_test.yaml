@@ -1,0 +1,12 @@
+suite: ovs-ovn rollout
+templates:
+  - ovs-ovn/ovs-ovn-daemonset.yaml
+tests:
+  - it: waits before it counts a new pod as available
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - equal:
+          path: spec.minReadySeconds
+          value: 30

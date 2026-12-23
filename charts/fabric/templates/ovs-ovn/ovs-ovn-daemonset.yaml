@@ -19,6 +19,8 @@ spec:
     matchLabels:
       app.kubernetes.io/name: kube-ovn-ovs
       app.kubernetes.io/part-of: kube-ovn
+  # a new pod which crashes shortly after it was ready must not move the rollout on
+  minReadySeconds: 30
   updateStrategy:
     type: {{ include "fabric.ovs-ovn.updateStrategy" . }}
     {{- if eq (include "fabric.ovs-ovn.updateStrategy" .) "RollingUpdate" }}
