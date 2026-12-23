@@ -247,6 +247,43 @@ Limits:
   ovn-controller: measure the total on real switches (S1-27 of the switch
   simulation plan).
 
+## Move the VPC gateways off a node before maintenance
+
+Move the external gateways away before you restart `ovs-ovn` on a gateway node,
+drain it or reboot it. A drain alone does not move them, and it does not stop
+`ovs-ovn`. Another external gateway node must be Ready.
+
+1. Hold the gateways off the node. Any value except `not-ready` keeps the hold
+   until you change it.
+
+   ```bash
+   kubectl label node <node> fabric.cloudyfolks.io/gateway-hold=maintenance
+   ```
+
+2. Wait until no `cr-` port is listed under the chassis of the node.
+
+   ```bash
+   kubectl ko sbctl show
+   ```
+
+3. Do the maintenance.
+4. Give the hold to `fabric-daemon`. It removes the label after the node has
+   been able to carry gateways for `--gateway-ready-hold` (30 s), and the
+   gateways move back.
+
+   ```bash
+   kubectl label node <node> fabric.cloudyfolks.io/gateway-hold=not-ready --overwrite
+   ```
+
+The hold does not move:
+
+- The gateways of a router port with BFD sessions (a VPC with `enableBfd`),
+  whose priorities follow those sessions.
+- A distributed FIP, which its VM's node serves.
+
+A restart of `ovs-ovn` on the active gateway without the hold moves the gateway
+to another node and back.
+
 ## Cut a release
 
 1. Set the new version in `VERSION`, for example `v1.1.0`.
