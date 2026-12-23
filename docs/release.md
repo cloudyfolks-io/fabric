@@ -258,6 +258,10 @@ Not covered:
 - The rollout which installs this health check, because the running pods still
   have the old one. Only `maxSurge=0` with `maxUnavailable=1` holds it.
 - The `ovs-ovn-dpdk` DaemonSet. Only the 30 s apply to it.
+- `OnDelete`. The post-upgrade hook replaces the pods and goes to the next node
+  as soon as the new pod is ready. It does not wait the 30 s. Only a pod which
+  never gets ready stops it. A version which crashes after that reaches every
+  node.
 
 ## x86 E2E gate rollout
 
