@@ -684,6 +684,8 @@ func (c *Controller) reconcileVpcBfdLRP(vpc *fabricv1.Vpc) (string, []string, er
 		klog.Error(err)
 		return portName, nil, err
 	}
+	// the order gives the priorities, and the lister has a random one
+	slices.SortFunc(nodes, func(a, b *v1.Node) int { return strings.Compare(a.Name, b.Name) })
 	if len(nodes) == 0 {
 		klog.Warningf("no nodes found by selector %q for BFD LRP %s, clearing HA chassis group", selector.String(), portName)
 	}
