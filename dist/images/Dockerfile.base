@@ -59,7 +59,6 @@ ADD patches/ovn-06-skip-conntrack-node-local-dns.patch $SRC_DIR
 ADD patches/ovn-07-skip-conntrack-direct-lport-traffic.patch $SRC_DIR
 ADD patches/ovn-08-dnat-direct-output-to-lsp.patch $SRC_DIR
 ADD patches/ovn-09-activation-strategy-single-chassis.patch $SRC_DIR
-ADD patches/ovn-10-node-local-dns-skip-conntrack-acl.patch $SRC_DIR
 ADD patches/ovn-11-lb-prefer-local-backend.patch $SRC_DIR
 ADD patches/ovn-12-lr-lb-dnat-multiple-dgp.patch $SRC_DIR
 ADD patches/ovn-13-dedicated-bfd-lrp.patch $SRC_DIR
@@ -132,8 +131,6 @@ RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
     git apply $SRC_DIR/ovn-08-dnat-direct-output-to-lsp.patch && \
     # ovn-controller: make the activation strategy work for a single chassis
     git apply $SRC_DIR/ovn-09-activation-strategy-single-chassis.patch && \
-    # skip conntrack for the node local dns ip when ACLs are set
-    git apply $SRC_DIR/ovn-10-node-local-dns-skip-conntrack-acl.patch && \
     # load balancer: prefer a local backend
     git apply $SRC_DIR/ovn-11-lb-prefer-local-backend.patch && \
     # fix lr-lb dnat with multiple distributed gateway ports
@@ -184,7 +181,7 @@ RUN cd /usr/src/ovn && \
 # Run the regression tests of the patches against the exact patched OVS/OVN build.
 # A Go-controller E2E pass alone cannot detect stale OVN physical flow rules.
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'source address without brackets' -k 'Node local DNS stays tracked'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir -p /usr/src/openbfdd && \

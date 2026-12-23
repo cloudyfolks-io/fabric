@@ -174,6 +174,10 @@ prevents this state.
 An LB affinity session can move to another backend once, when northd is
 upgraded.
 
+With a node-local DNS address set, DNS traffic of a subnet which has a network
+policy or another ACL goes through conntrack. Without conntrack the policy
+drops the DNS replies.
+
 ### Way back
 
 If the upgrade fails before ovn-central is resumed, `helm rollback` is enough.
