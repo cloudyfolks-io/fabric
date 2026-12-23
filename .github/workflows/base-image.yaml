@@ -1,0 +1,121 @@
+name: CI base images
+
+# Compiling OVS and OVN takes 20 to 30 minutes, and BASE_VERSION is published only by a release.
+# This publishes the base images under a hash of their source, so that CI can use them before that.
+# Only code that is merged runs here. A release still builds its own images.
+on:
+  push:
+    branches:
+      - main
+      - release-*
+    paths:
+      - .github/workflows/base-image.yaml
+      - hack/base-image-tag.sh
+      - dist/images/Dockerfile.base*
+      - dist/images/OpenBFDD-*.patch
+      - dist/images/patches/**
+      - dist/images/go-deps/**
+      - dist/images/tests/ovsdb-raft-rejoin.py
+      - makefiles/build.mk
+      - go.mod
+  schedule:
+    # The Dockerfiles follow OVS and OVN branches and Ubuntu packages.
+    - cron: "40 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: base-image-${{ github.ref }}
+
+jobs:
+  publish:
+    name: Publish (${{ matrix.kind }})
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [base, dpdk]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: check
+        run: |
+          tag=$(hack/base-image-tag.sh ${{ matrix.kind }})
+          image=$(make -s print-base-image)
+          echo "image=$image:$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          last=$image:$tag${{ matrix.kind == 'dpdk' && '-dpdk' || '' }}
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || ! docker manifest inspect "$last" >/dev/null 2>&1; then
+            echo build=1 >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space
+        if: steps.check.outputs.build == 1
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.check.outputs.build == 1
+        with:
+          driver-opts: env.BUILDKIT_STEP_LOG_MAX_SIZE=50000000
+
+      - uses: actions/setup-go@v7
+        if: steps.check.outputs.build == 1
+        id: setup-go
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: false
+
+      - name: Build
+        if: steps.check.outputs.build == 1
+        env:
+          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: >-
+          make ${{ matrix.kind == 'dpdk' && 'base-amd64-dpdk' || 'base-amd64' }}
+          RELEASE_TAG="$TAG" DEBUG_TAG="$TAG-debug" LEGACY_TAG="$TAG-amd64-legacy"
+
+      - name: Test Raft rejoin with a historical singleton snapshot
+        if: steps.check.outputs.build == 1
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}
+        run: |
+          docker run --rm --network=none --read-only --tmpfs /tmp \
+            --mount "type=bind,source=$PWD/dist/images/tests/ovsdb-raft-rejoin.py,target=/ovsdb-raft-rejoin.py,readonly" \
+            --entrypoint python3 \
+            "$IMAGE-amd64${{ matrix.kind == 'dpdk' && '-dpdk' || '' }}" \
+            -B /ovsdb-raft-rejoin.py
+
+      - uses: docker/login-action@v4
+        if: steps.check.outputs.build == 1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The tag that the check above looks for goes last.
+      - name: Push the DPDK image
+        if: steps.check.outputs.build == 1 && matrix.kind == 'dpdk'
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}
+        run: |
+          docker tag "$IMAGE-amd64-dpdk" "$IMAGE-dpdk"
+          docker push "$IMAGE-dpdk"
+
+      - name: Push the images
+        if: steps.check.outputs.build == 1 && matrix.kind == 'base'
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}
+        run: |
+          docker tag "$IMAGE-amd64" "$IMAGE"
+          docker tag "$IMAGE-debug-amd64" "$IMAGE-debug"
+          docker push "$IMAGE-amd64-legacy"
+          docker push "$IMAGE-debug"
+          docker push "$IMAGE"

@@ -82,7 +82,7 @@ jobs:
           path: test/e2e/k8s-network/branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -165,7 +165,7 @@ jobs:
           path: test/e2e/k8s-network/branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -229,7 +229,7 @@ jobs:
           path: test/e2e/k8s-network/branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -306,7 +306,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -385,7 +385,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -442,7 +442,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -494,7 +494,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -548,7 +548,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -620,7 +620,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -695,7 +695,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -750,7 +750,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -788,7 +788,7 @@ jobs:
           - main
     steps:
       - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v5.0.1
+      - uses: azure/setup-helm@v5.1.0
         with:
           version: '${{ env.HELM_VERSION }}'
 
@@ -827,7 +827,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -908,7 +908,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -964,7 +964,7 @@ jobs:
           - v1.2.1 => main
     steps:
       - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v5.0.1
+      - uses: azure/setup-helm@v5.1.0
         with:
           version: '${{ env.HELM_VERSION }}'
 
@@ -1010,7 +1010,7 @@ jobs:
           path: e2e-branches/${{ env.VERSION_TO }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1077,7 +1077,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1157,7 +1157,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1228,7 +1228,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
@@ -1324,7 +1324,7 @@ jobs:
           path: e2e-branches/${{ matrix.branch }}
 
       - name: Install kind
-        uses: helm/kind-action@v1.14.0
+        uses: helm/kind-action@v1.15.2
         with:
           version: ${{ env.KIND_VERSION }}
           install_only: true
