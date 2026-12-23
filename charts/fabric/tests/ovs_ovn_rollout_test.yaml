@@ -1,11 +1,23 @@
 suite: ovs-ovn rollout
 templates:
   - ovs-ovn/ovs-ovn-daemonset.yaml
+  - ovs-ovn/ovs-ovn-dpdk-daemonset.yaml
 tests:
   - it: waits before it counts a new pod as available
+    template: ovs-ovn/ovs-ovn-daemonset.yaml
     set:
       masterNodes:
         - "10.0.0.1"
+    asserts:
+      - equal:
+          path: spec.minReadySeconds
+          value: 30
+  - it: waits before it counts a new DPDK pod as available
+    template: ovs-ovn/ovs-ovn-dpdk-daemonset.yaml
+    set:
+      masterNodes:
+        - "10.0.0.1"
+      ovsOvn.dpdkHybrid.enabled: true
     asserts:
       - equal:
           path: spec.minReadySeconds
