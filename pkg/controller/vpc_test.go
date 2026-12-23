@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -549,6 +550,49 @@ func TestReconcileVpcBfdLRPOrdersNodesByName(t *testing.T) {
 	_, names, err := ctrl.reconcileVpcBfdLRP(vpc)
 	require.NoError(t, err)
 	require.Equal(t, []string{"node-a", "node-b", "node-c"}, names)
+}
+
+func TestReconcileVpcBfdLRPNodesWithoutChassis(t *testing.T) {
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-vpc-bfd"},
+		Spec:       fabricv1.VpcSpec{BFDPort: &fabricv1.BFDPort{Enabled: true, IP: "169.254.0.1/32"}},
+	}
+	setup := func(t *testing.T, missing ...string) *fakeController {
+		var nodes []*corev1.Node
+		for _, name := range []string{"node-a", "node-b", "node-c", "node-d"} {
+			nodes = append(nodes, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		}
+		fake := newFakeController(t)
+		fake.fakeController.nodesLister = fixedNodeLister{nodes: nodes}
+		fake.mockOvnSbClient.EXPECT().GetChassisByHost(gomock.Any()).DoAndReturn(func(node string) (*ovnsb.Chassis, error) {
+			if slices.Contains(missing, node) {
+				return nil, errors.New("no chassis")
+			}
+			return &ovnsb.Chassis{Name: "chassis-" + node}, nil
+		}).AnyTimes()
+		return fake
+	}
+
+	t.Run("the next node takes its place", func(t *testing.T) {
+		fake := setup(t, "node-b")
+		portName := "bfd@test-vpc-bfd"
+		networks := []string{"169.254.0.1/32"}
+		fake.mockOvnClient.EXPECT().CreateLogicalRouterPort(vpc.Name, portName, "", networks).Return(nil)
+		fake.mockOvnClient.EXPECT().UpdateLogicalRouterPortNetworks(portName, networks).Return(nil)
+		fake.mockOvnClient.EXPECT().UpdateLogicalRouterPortOptions(portName, map[string]string{"bfd-only": "true"}).Return(nil)
+		fake.mockOvnClient.EXPECT().CreateHAChassisGroup(portName, []string{"chassis-node-a", "chassis-node-c", "chassis-node-d"}, map[string]string{"lrp": portName}).Return(nil)
+		fake.mockOvnClient.EXPECT().SetLogicalRouterPortHAChassisGroup(portName, portName).Return(nil)
+
+		_, names, err := fake.fakeController.reconcileVpcBfdLRP(vpc)
+		require.NoError(t, err)
+		require.Equal(t, []string{"node-a", "node-c", "node-d"}, names)
+	})
+
+	t.Run("too few chassis", func(t *testing.T) {
+		fake := setup(t, "node-b", "node-c")
+		_, _, err := fake.fakeController.reconcileVpcBfdLRP(vpc)
+		require.ErrorContains(t, err, "failed to get chassis of node node-c")
+	})
 }
 
 func Test_createVpcRouter_dynamicRouting(t *testing.T) {

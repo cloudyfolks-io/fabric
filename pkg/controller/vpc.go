@@ -693,15 +693,24 @@ func (c *Controller) reconcileVpcBfdLRP(vpc *fabricv1.Vpc) (string, []string, er
 	nodeNames := make([]string, 0, len(nodes))
 	chassisCount = min(chassisCount, len(nodes))
 	chassisNames := make([]string, 0, chassisCount)
-	for _, node := range nodes[:chassisCount] {
+	// a node without a chassis must not block the others which can take its place
+	var chassisErr error
+	for _, node := range nodes {
+		if len(chassisNames) == chassisCount {
+			break
+		}
 		chassis, err := c.OVNSbClient.GetChassisByHost(node.Name)
 		if err != nil {
-			err = fmt.Errorf("failed to get chassis of node %s: %w", node.Name, err)
-			klog.Error(err)
-			return portName, nil, err
+			chassisErr = fmt.Errorf("failed to get chassis of node %s: %w", node.Name, err)
+			klog.Warning(chassisErr)
+			continue
 		}
 		chassisNames = append(chassisNames, chassis.Name)
 		nodeNames = append(nodeNames, node.Name)
+	}
+	if len(chassisNames) < chassisCount {
+		klog.Error(chassisErr)
+		return portName, nil, chassisErr
 	}
 
 	networks := util.SplitTrimmed(vpc.Spec.BFDPort.IP, ",")

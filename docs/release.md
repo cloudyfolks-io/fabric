@@ -499,8 +499,8 @@ The hold does not move:
 - The gateways of a router port with BFD sessions (a VPC with `enableBfd`),
   whose priorities follow those sessions. Their `cr-<vpc>-<subnet>` ports stay.
 - The BFD port of a VPC with `bfdPort`. Its `cr-bfd@<vpc>` port stays on the
-  nodes of that port: those of `bfdPort.nodeSelector`, or three nodes without
-  a selector.
+  nodes of that port: those of `bfdPort.nodeSelector`, or without a selector
+  the first three nodes by name which have an OVN chassis.
 - A centralized subnet gateway of the default VPC (`gatewayNode`).
 - A distributed FIP, which its VM's node serves.
 
