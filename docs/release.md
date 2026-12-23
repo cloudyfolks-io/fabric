@@ -46,6 +46,65 @@ Not covered:
   have the old one. Only `maxSurge=0` with `maxUnavailable=1` holds it.
 - The `ovs-ovn-dpdk` DaemonSet. Only the 30 s apply to it.
 
+## Upgrade from v1.2.9 to v1.2.10
+
+The numbers below come from kind clusters of three nodes, all of them masters,
+on a shared and busy host. OVS stays 3.5.6 and OVN stays 25.03.4 at the same
+commits, so no database schema changes.
+
+### Before
+
+- `helm upgrade` waits for the ovs-ovn rollout. It took about 45 s for each
+  node and three minutes for three nodes. Give `--timeout` enough time for all
+  nodes.
+- This rollout is not guarded against a new ovs-ovn pod which crash loops,
+  because the running pods have the old health check. It can reach a second
+  node. Watch the first node. `ovsOvn.updateStrategy.maxSurge=0` with
+  `maxUnavailable=1` holds a bad version on one node, with a longer traffic
+  stop on each node.
+- A NetworkPolicy rule with a port name opens nothing when the pods give that
+  name more than one port number or protocol. Give such ports one number, or
+  name the number in the policy.
+- The base allow ACLs of security groups (ARP, neighbour discovery, DHCP) move
+  from priority 2005 to 18484. A subnet ACL with a priority between 2006 and
+  18483 no longer overrides them on the ports of a security group.
+- The chart grants the rights to approve and sign certificate requests only
+  with `features.enableOvnIpsec`.
+
+### During
+
+- `helm upgrade` replaces ovn-central, fabric-controller and fabric-cni at the
+  same time, and ovs-ovn node by node.
+- A new pod can wait up to 40 s for its network while the controller restarts.
+- Long connections stopped for up to 3.8 s. In one of three upgrades this hit
+  every connection of one node, in another one a single connection through the
+  gateway, in the third none for more than 3 s.
+- A gateway which moves to a node that still runs v1.2.9 can have the long stop
+  of v1.2.9, up to 17 s. v1.2.9 also has the
+  [gateway hold](#move-the-vpc-gateways-off-a-node-before-maintenance), but a
+  planned move can stop traffic for about 7 s there.
+
+### After
+
+- With a node-local DNS address set, DNS traffic of a subnet which has a network
+  policy or another ACL goes through conntrack. v1.2.9 drops the DNS replies to
+  a pod whose policy has ingress rules.
+- An IPv6 ECMP route or policy route takes all its next hops once
+  ovn-controller runs the new version. Connections can move to another next hop
+  at that time. The next hop depends on the source address only.
+- A VPC with `bfdPort` orders the nodes of `bfd@<vpc>` by name. The active node
+  can move once at the first sync, and without a node selector the three member
+  nodes can change too.
+
+### Way back
+
+Use `helm rollback`. A `helm upgrade` to the v1.2.9 chart runs its old
+pre-upgrade hook, which fails when the daemons of a node are down. The rollback
+took 90 s on three nodes, and long connections stopped for up to 3.7 s. While
+it runs and afterwards, the faults of v1.2.9 are back: a restarting
+ovn-controller can let denied connections through, a gateway restart can stop
+traffic for 17 s, and the node-local DNS and IPv6 ECMP faults above return.
+
 ## x86 E2E gate rollout
 
 1. Drain gate and dispatcher runs from the old revision, including queued
