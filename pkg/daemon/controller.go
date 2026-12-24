@@ -57,9 +57,6 @@ type Controller struct {
 	subnetsSynced cache.InformerSynced
 	subnetQueue   workqueue.TypedRateLimitingInterface[*subnetEvent]
 
-	ovnEipsLister fabriclister.OvnEipLister
-	ovnEipsSynced cache.InformerSynced
-
 	podsLister     listerv1.PodLister
 	podsSynced     cache.InformerSynced
 	updatePodQueue workqueue.TypedRateLimitingInterface[string]
@@ -125,7 +122,6 @@ func NewController(config *Configuration,
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	vlanInformer := fabricInformerFactory.Fabric().V1().Vlans()
 	subnetInformer := fabricInformerFactory.Fabric().V1().Subnets()
-	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
 	podInformer := podInformerFactory.Core().V1().Pods()
 	nodeInformer := nodeInformerFactory.Core().V1().Nodes()
 	servicesInformer := nodeInformerFactory.Core().V1().Services()
@@ -145,9 +141,6 @@ func NewController(config *Configuration,
 		subnetsLister: subnetInformer.Lister(),
 		subnetsSynced: subnetInformer.Informer().HasSynced,
 		subnetQueue:   newTypedRateLimitingQueue[*subnetEvent]("Subnet", nil),
-
-		ovnEipsLister: ovnEipInformer.Lister(),
-		ovnEipsSynced: ovnEipInformer.Informer().HasSynced,
 
 		podsLister:     podInformer.Lister(),
 		podsSynced:     podInformer.Informer().HasSynced,
@@ -1018,7 +1011,6 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 
 	klog.Info("Started workers")
 	go wait.Until(c.loopOvn0Check, 5*time.Second, stopCh)
-	go wait.Until(c.loopOvnExt0Check, 5*time.Second, stopCh)
 	go wait.Until(c.loopTunnelCheck, 5*time.Second, stopCh)
 	go wait.Until(c.loopProviderUplinkCheck, providerUplinkCheckInterval, stopCh)
 	go wait.Until(c.loopGatewayHoldCheck, gatewayHoldCheckInterval, stopCh)
