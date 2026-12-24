@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
@@ -91,7 +92,7 @@ type portName struct {
 
 // conflicts gives each port one protocol and each name on it one listener. The Gateway comes
 // before its ListenerSets and an older ListenerSet before a newer one, so that a later object
-// never takes a name. Listeners of one object that cannot live together are all refused.
+// never takes a name that is served. Listeners of one object that cannot live together are all refused.
 func (t *translation) conflicts() {
 	for _, g := range t.served {
 		protocols := map[int32]gwv1.ProtocolType{}
@@ -127,8 +128,8 @@ func (t *translation) conflicts() {
 				}
 			}
 			for _, l := range own {
-				names[portName{l.Port, l.host}] = true
 				if l.conflict == nil {
+					names[portName{l.Port, l.host}] = true
 					protocols[l.Port] = l.Protocol
 				}
 			}
@@ -221,17 +222,23 @@ func checkKeyPair(secret *corev1.Secret) error {
 	if err != nil {
 		return err
 	}
+	blocks := 0
 	for rest := secret.Data[corev1.TLSCertKey]; ; {
 		var block *pem.Block
 		if block, rest = pem.Decode(rest); block == nil {
 			break
 		}
+		blocks++
 		if block.Type != "CERTIFICATE" {
 			continue
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 			return err
 		}
+	}
+	// pem.Decode passes over a block that is broken or cut off. Envoy does not.
+	if bytes.Count(secret.Data[corev1.TLSCertKey], []byte("-----BEGIN")) != blocks {
+		return errors.New("tls.crt holds a broken PEM block")
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil {

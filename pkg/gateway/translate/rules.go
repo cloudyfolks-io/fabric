@@ -3,11 +3,12 @@ package translate
 import (
 	"errors"
 	"net/netip"
-	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -53,6 +54,7 @@ func (t *translation) compile(object *gwv1.HTTPRoute) *compiled {
 		for j, m := range matches {
 			match, matchErr := matchOf(m)
 			if matchErr != nil {
+				// Without its expression nothing tells which requests are meant.
 				err = matchErr
 				continue
 			}
@@ -74,7 +76,7 @@ func (t *translation) compile(object *gwv1.HTTPRoute) *compiled {
 		for k := range routes {
 			switch {
 			case err != nil:
-				// The route stays and fails, so that no other route takes its requests.
+				// A route that has its match stays and fails, so that no other route takes its requests.
 				routes[k].Filters, routes[k].Timeouts, routes[k].DirectStatus = ir.Filters{}, ir.Timeouts{}, 500
 			case filters.Redirect == nil && !slices.ContainsFunc(backends, valid):
 				routes[k].DirectStatus = 500
@@ -171,12 +173,87 @@ func valueMatch(name, value, kind string) (ir.ValueMatch, error) {
 	return out, unsupported("unknown match type " + kind)
 }
 
-// checkRegex keeps what Envoy cannot compile out of the configuration.
+const (
+	// maxInstructions bounds the program of an expression as Go counts it. It keeps one
+	// expression cheap to compile and to run.
+	maxInstructions = 1000
+	// maxProgramSize bounds the program as RE2 counts it, which the bootstrap of Envoy limits
+	// with re2.max_program_size.error_level.
+	maxProgramSize = 50000
+)
+
+// checkRegex keeps what Envoy does not take out of the configuration.
 func checkRegex(expression string) error {
-	if _, err := regexp.Compile(expression); err != nil {
+	parsed, err := syntax.Parse(expression, syntax.Perl)
+	if err != nil {
 		return unsupported(err.Error())
 	}
+	if unicodeEscape(expression) {
+		return unsupported("Envoy matches bytes: \\p, \\P and escapes above \\xFF are not supported")
+	}
+	program, err := syntax.Compile(parsed.Simplify())
+	if err != nil {
+		return unsupported(err.Error())
+	}
+	if len(program.Inst) > maxInstructions || programSize(program) > maxProgramSize {
+		return unsupported("the regular expression is too large")
+	}
 	return nil
+}
+
+// unicodeEscape finds what Go reads and Envoy refuses: it reads bytes, so it has no character
+// above 0xFF, and it knows less names of Unicode classes. The expression is one that Go takes.
+func unicodeEscape(expression string) bool {
+	for i := 0; i+1 < len(expression); i++ {
+		if expression[i] != '\\' {
+			continue
+		}
+		i++
+		digits, base := "", 8
+		switch c := expression[i]; {
+		case c == 'p' || c == 'P':
+			return true
+		case c == 'x' && strings.HasPrefix(expression[i+1:], "{"):
+			digits, _, _ = strings.Cut(expression[i+2:], "}")
+			base = 16
+		case c >= '0' && c <= '7':
+			end := i + 1
+			for end < len(expression) && end < i+3 && expression[end] >= '0' && expression[end] <= '7' {
+				end++
+			}
+			digits = expression[i:end]
+		}
+		if digits != "" {
+			if _, err := strconv.ParseUint(digits, base, 8); err != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// programSize is more than RE2 counts for the program: a class costs RE2 about an instruction
+// for each byte of the characters that bound its ranges, where Go has one instruction.
+func programSize(program *syntax.Prog) int {
+	size := 0
+	for _, instruction := range program.Inst {
+		switch instruction.Op {
+		case syntax.InstRune, syntax.InstRune1:
+			bytes := 0
+			for _, r := range instruction.Rune {
+				bytes += max(utf8.RuneLen(r), 1)
+			}
+			if len(instruction.Rune) > 1 {
+				bytes *= 2
+			}
+			size += bytes
+		case syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+			size += 4
+		default:
+			size++
+		}
+	}
+	return size
 }
 
 func filtersOf(rule gwv1.HTTPRouteRule) (ir.Filters, error) {
@@ -211,10 +288,37 @@ func filtersOf(rule gwv1.HTTPRouteRule) (ir.Filters, error) {
 			return ir.Filters{}, err
 		}
 	}
+	if slices.ContainsFunc(filterStrings(out), func(v string) bool { return strings.ContainsAny(v, "\r\n\x00") }) {
+		return ir.Filters{}, unsupported("a filter value holds a line break or a NUL")
+	}
 	if out.Redirect != nil && (out.Rewrite != nil || len(rule.BackendRefs) > 0) {
 		return ir.Filters{}, incompatible("a redirect takes no rewrite and no backends")
 	}
 	return out, nil
+}
+
+// filterStrings are the free text of the filters that goes to Envoy.
+func filterStrings(f ir.Filters) []string {
+	var out []string
+	for _, h := range []*ir.HeaderChanges{f.RequestHeaders, f.ResponseHeaders} {
+		if h == nil {
+			continue
+		}
+		out = append(out, h.Remove...)
+		for _, header := range slices.Concat(h.Set, h.Add) {
+			out = append(out, header.Name, header.Value)
+		}
+	}
+	if r := f.Redirect; r != nil && r.Path != nil {
+		out = append(out, r.Path.Value)
+	}
+	if r := f.Rewrite; r != nil && r.Path != nil {
+		out = append(out, r.Path.Value)
+	}
+	if c := f.CORS; c != nil {
+		out = slices.Concat(out, c.AllowOrigins, c.AllowMethods, c.AllowHeaders, c.ExposeHeaders)
+	}
+	return out
 }
 
 func headerChanges(f *gwv1.HTTPHeaderFilter) (*ir.HeaderChanges, error) {
@@ -230,6 +334,9 @@ func headerChanges(f *gwv1.HTTPHeaderFilter) (*ir.HeaderChanges, error) {
 	}
 	out.Set, out.Add = list(f.Set), list(f.Add)
 	// Envoy refuses the whole configuration for these.
+	if slices.Contains(f.Remove, "") {
+		return nil, unsupported("a removed header has no name")
+	}
 	if slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, "host") || strings.HasPrefix(n, ":") }) {
 		return nil, unsupported("the Host header is changed with URLRewrite")
 	}

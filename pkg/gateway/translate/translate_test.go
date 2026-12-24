@@ -366,6 +366,17 @@ func TestListenerSets(t *testing.T) {
 	require.Equal(t, map[string][]string{"own.example.com": {}, "mine.example.com": {}}, hosts(cfg, 80))
 }
 
+func TestConflictedListenerTakesNoName(t *testing.T) {
+	_, status := translateOK(t, load(t, sharedGateway,
+		setYAML("team", "older", "2026-07-01T00:00:00Z", `
+  - {name: x, port: 80, protocol: HTTPS, hostname: x.example.com}`),
+		setYAML("team", "newer", "2026-08-01T00:00:00Z", `
+  - {name: x, port: 80, protocol: HTTP, hostname: x.example.com}`),
+	))
+	require.Equal(t, "True ProtocolConflict", conditionOf(t, setListener(t, status, "team/older", "x").Conditions, "Conflicted"))
+	require.Equal(t, "True Programmed", conditionOf(t, setListener(t, status, "team/newer", "x").Conditions, "Programmed"))
+}
+
 func TestListenerSetRoutes(t *testing.T) {
 	routes := func(name, namespace, parentRef string) string {
 		return `
@@ -405,6 +416,14 @@ spec:
 	broken.Data[corev1.TLSCertKey] = []byte("not PEM")
 	chain := tlsSecret(t, "infra", "chain")
 	chain.Data[corev1.TLSCertKey] = append(chain.Data[corev1.TLSCertKey], pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")})...)
+	// pem.Decode passes over these without an error.
+	cut := tlsSecret(t, "infra", "cut")
+	cut.Data[corev1.TLSCertKey] = append(cut.Data[corev1.TLSCertKey], "-----BEGIN CERTIFICATE-----\nMIIB\n"...)
+	hole := tlsSecret(t, "infra", "hole")
+	second, _ := certificate(t)
+	hole.Data[corev1.TLSCertKey] = slices.Concat(hole.Data[corev1.TLSCertKey], []byte("-----BEGIN CERTIFICATE-----\nMIIB\n"), second)
+	text := tlsSecret(t, "certs", "text")
+	text.Data[corev1.TLSCertKey] = slices.Concat([]byte("subject=test\n"), text.Data[corev1.TLSCertKey], []byte("\n"))
 	other := tlsSecret(t, "infra", "other")
 	_, other.Data[corev1.TLSPrivateKeyKey] = certificate(t)
 	opaque := tlsSecret(t, "infra", "opaque")
@@ -414,6 +433,9 @@ spec:
 		"missing":                {"{name: nothing}", "", "False InvalidCertificateRef"},
 		"not PEM":                {"{name: broken}", "", "False InvalidCertificateRef"},
 		"bad chain":              {"{name: chain}", "", "False InvalidCertificateRef"},
+		"cut off chain":          {"{name: cut}", "", "False InvalidCertificateRef"},
+		"broken block inside":    {"{name: hole}", "", "False InvalidCertificateRef"},
+		"text around":            {"{namespace: certs, name: text}", grant("Gateway", ""), "True ResolvedRefs"},
 		"wrong key":              {"{name: other}", "", "False InvalidCertificateRef"},
 		"wrong type":             {"{name: opaque}", "", "False InvalidCertificateRef"},
 		"wrong kind":             {"{kind: ConfigMap, name: cert}", "", "False InvalidCertificateRef"},
@@ -426,7 +448,7 @@ spec:
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := load(t, strings.Replace(gateway, "REF", test.ref, 1), test.grant)
-			in.Secrets = []corev1.Secret{tlsSecret(t, "infra", "cert"), tlsSecret(t, "certs", "cert"), broken, chain, other, opaque}
+			in.Secrets = []corev1.Secret{tlsSecret(t, "infra", "cert"), tlsSecret(t, "certs", "cert"), broken, chain, cut, hole, text, other, opaque}
 			cfg, status := translateOK(t, in)
 			require.Equal(t, test.want, conditionOf(t, gatewayListener(t, status, "infra/gw", "bad").Conditions, "ResolvedRefs"))
 			require.Equal(t, "True Programmed", conditionOf(t, gatewayListener(t, status, "infra/gw", "good").Conditions, "Programmed"))
@@ -434,7 +456,7 @@ spec:
 			require.True(t, cfg.Listeners[0].TLS)
 			if strings.HasPrefix(test.want, "True") {
 				require.Len(t, cfg.Listeners[0].Hosts, 2)
-				require.Equal(t, []string{"certs/cert"}, cfg.Listeners[0].Hosts[0].SecretNames)
+				require.Regexp(t, "^certs/", cfg.Listeners[0].Hosts[0].SecretNames[0])
 				require.Len(t, cfg.Secrets, 2)
 				return
 			}
@@ -749,6 +771,14 @@ func TestUnsupportedRules(t *testing.T) {
 		"extension":                       {"{filters: [{type: ExtensionRef, extensionRef: {group: g, kind: K, name: nn}}]}", "UnsupportedValue"},
 		"mirror":                          {"{filters: [{type: RequestMirror, requestMirror: {backendRef: {name: svc, port: 80}}}]}", "UnsupportedValue"},
 		"backend filter":                  {"{backendRefs: [{name: svc, port: 80, filters: [{type: RequestHeaderModifier, requestHeaderModifier: {remove: [A]}}]}]}", "UnsupportedValue"},
+		"newline in a header value":       {`{filters: [{type: RequestHeaderModifier, requestHeaderModifier: {set: [{name: a, value: "b\nc"}]}}]}`, "UnsupportedValue"},
+		"return in an added value":        {`{filters: [{type: ResponseHeaderModifier, responseHeaderModifier: {add: [{name: a, value: "b\rc"}]}}]}`, "UnsupportedValue"},
+		"newline in a removed name":       {`{filters: [{type: RequestHeaderModifier, requestHeaderModifier: {remove: ["a\nb"]}}]}`, "UnsupportedValue"},
+		"empty removed name":              {`{filters: [{type: ResponseHeaderModifier, responseHeaderModifier: {remove: [""]}}]}`, "UnsupportedValue"},
+		"newline in a redirect path":      {`{filters: [{type: RequestRedirect, requestRedirect: {path: {type: ReplaceFullPath, replaceFullPath: "/a\nb"}}}]}`, "UnsupportedValue"},
+		"NUL in a rewrite prefix":         {`{filters: [{type: URLRewrite, urlRewrite: {path: {type: ReplacePrefixMatch, replacePrefixMatch: "/a\0b"}}}]}`, "UnsupportedValue"},
+		"newline in a CORS origin":        {`{filters: [{type: CORS, cors: {allowOrigins: ["https://a\nb"]}}]}`, "UnsupportedValue"},
+		"newline in an exposed header":    {`{filters: [{type: CORS, cors: {exposeHeaders: ["a\nb"]}}]}`, "UnsupportedValue"},
 		"host header":                     {"{backendRefs: [{name: svc, port: 80}], filters: [{type: RequestHeaderModifier, requestHeaderModifier: {set: [{name: Host, value: x}]}}]}", "UnsupportedValue"},
 		"redirect+rewrite":                {"{filters: [{type: RequestRedirect, requestRedirect: {scheme: https}}, {type: URLRewrite, urlRewrite: {hostname: a.example.com}}]}", "IncompatibleFilters"},
 		"redirect+backend":                {"{backendRefs: [{name: svc, port: 80}], filters: [{type: RequestRedirect, requestRedirect: {scheme: https}}]}", "IncompatibleFilters"},
@@ -776,6 +806,26 @@ func TestInvalidRegularExpression(t *testing.T) {
 	cfg, status := translateOK(t, load(t, httpGateway, route("r", `  rules: [{matches: [{path: {type: RegularExpression, value: "("}}]}, {matches: [{headers: [{type: RegularExpression, name: h, value: "("}]}]}]`)))
 	require.Equal(t, "False UnsupportedValue", conditionOf(t, parent(t, status, "infra/r"), "Accepted"))
 	require.Empty(t, hosts(cfg, 80)[""], "Envoy would refuse the whole configuration")
+}
+
+// What Envoy 1.39 refuses or what is too large for it, and what it takes.
+func TestRegularExpressions(t *testing.T) {
+	for expression, ok := range map[string]bool{
+		"/[a-z]{200}":                            true,
+		"/v[0-9]+/(users|groups)/[^/]{1,64}":     true,
+		`/a\x41\x{e9}\101`:                       true,
+		`/a\\p{Letter}`:                          true,
+		"/[a-z]{1000}":                           false,
+		"(a{100}){10}":                           false,
+		"[acegikmoqsuwyACEGIKMOQSUWY02468]{600}": false,
+		`\p{Letter}`:                             false,
+		`[\PL]`:                                  false,
+		`\x{212A}`:                               false,
+		`\400`:                                   false,
+	} {
+		_, err := valueMatch("h", expression, "RegularExpression")
+		require.Equal(t, ok, err == nil, "%s: %v", expression, err)
+	}
 }
 
 func TestBindPorts(t *testing.T) {
