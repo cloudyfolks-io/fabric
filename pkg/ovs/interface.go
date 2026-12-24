@@ -55,6 +55,7 @@ type LogicalRouter interface {
 type LogicalRouterPort interface {
 	CreatePeerRouterPort(localRouter, remoteRouter, localRouterPortIP string) error
 	CreateLogicalRouterPort(lrName, lrpName, mac string, networks []string) error
+	UpdateLogicalRouterPort(lrp *ovnnb.LogicalRouterPort, fields ...any) error
 	UpdateLogicalRouterPortRA(lrpName, ipv6RAConfigsStr string, enableIPv6RA bool) error
 	UpdateLogicalRouterPortNetworks(lrpName string, networks []string) error
 	UpdateLogicalRouterPortOptions(lrpName string, options map[string]string) error

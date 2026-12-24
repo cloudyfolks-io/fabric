@@ -239,3 +239,38 @@ func TestAnnouncePathUsesTheExternalPortOfTheVpc(t *testing.T) {
 	require.Empty(t, c.checkLrpAnnouncePath("vpc1", "public"))
 	require.NotEmpty(t, c.checkLrpAnnouncePath("vpc1", "other"))
 }
+
+func TestRouterPortEngine(t *testing.T) {
+	fc := newExternalPortController(t, &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
+		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
+	})
+	e := routerPortEngine{fc.fakeController}
+
+	networks, mac, err := e.Allocate("egw-public", "public")
+	require.NoError(t, err)
+	again, againMAC, err := e.Allocate("egw-public", "public")
+	require.NoError(t, err)
+	require.Equal(t, networks, again)
+	require.Equal(t, mac, againMAC)
+	require.Regexp(t, `^192\.0\.2\.\d+/24$`, networks)
+
+	e.Release("egw-public", "public")
+	require.Empty(t, fc.fakeController.ipam.GetPodAddress("egw-public"))
+
+	for router, want := range map[string]bool{"vpc1": true, "egw": false} {
+		recorded, err := e.Recorded(router, "public")
+		require.NoError(t, err)
+		require.Equal(t, want, recorded, router)
+	}
+}
+
+func TestReconcileRouterPortGateways(t *testing.T) {
+	fc := newExternalPortController(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}})
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).
+		Return([]ovnnb.LogicalRouterPort{{Name: "egw-public", ExternalIDs: map[string]string{util.RouterPortKey: "public"}}}, nil)
+	fc.mockOvnClient.EXPECT().ListBFDs("egw-public", "").Return(nil, nil)
+	fc.mockOvnClient.EXPECT().UpdateGatewayChassises("egw-public", []string{"chassis-gw"}).Return(nil)
+
+	fc.fakeController.reconcileRouterPortGateways()
+}

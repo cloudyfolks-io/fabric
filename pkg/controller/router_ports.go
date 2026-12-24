@@ -211,3 +211,88 @@ func (c *Controller) restoreRouterPorts(ctx context.Context) error {
 	}
 	return nil
 }
+
+// routerPortEngine is the engine under netapi.RouterPorts.
+type routerPortEngine struct{ c *Controller }
+
+func (e routerPortEngine) Lock(router string) func() {
+	e.c.vpcKeyMutex.LockKey(router)
+	return func() { _ = e.c.vpcKeyMutex.UnlockKey(router) }
+}
+
+func (e routerPortEngine) Allocate(port, subnet string) (string, string, error) {
+	cachedSubnet, err := e.c.subnetsLister.Get(subnet)
+	if err != nil {
+		return "", "", fmt.Errorf("get subnet %s: %w", subnet, err)
+	}
+	v4ip, v6ip, mac, err := e.c.acquireIPAddress(subnet, port, port)
+	if err != nil {
+		return "", "", fmt.Errorf("allocate an address of subnet %s for router port %s: %w", subnet, port, err)
+	}
+	networks, err := util.GetIPAddrWithMask(util.GetStringIP(v4ip, v6ip), cachedSubnet.Spec.CIDRBlock)
+	if err != nil {
+		return "", "", err
+	}
+	e.c.updateSubnetStatusQueue.Add(subnet)
+	return networks, mac, nil
+}
+
+func (e routerPortEngine) Release(port, subnet string) {
+	e.c.ipam.ReleaseAddressByPod(port, subnet)
+	e.c.updateSubnetStatusQueue.Add(subnet)
+}
+
+func (e routerPortEngine) SetGateways(router, port, subnet string) error {
+	return e.c.setExternalPortGateways(router, port, subnet)
+}
+
+func (e routerPortEngine) Recorded(router, subnet string) (bool, error) {
+	vpc, err := e.c.config.FabricClient.FabricV1().Vpcs().Get(context.Background(), router, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, ok := vpcExternalPort(vpc, subnet)
+	return ok, nil
+}
+
+// setExternalPortGateways keeps the chassis of a port when no gateway node has one yet.
+// A port with BFD sessions gets its priorities from them.
+func (c *Controller) setExternalPortGateways(router, port, subnet string) error {
+	chassises, err := c.externalGatewayChassises(router, subnet)
+	if err != nil {
+		return err
+	}
+	if len(chassises) == 0 {
+		return fmt.Errorf("no external gateway node for router port %s", port)
+	}
+	bfds, err := c.OVNNbClient.ListBFDs(port, "")
+	if err != nil {
+		return fmt.Errorf("list the BFD sessions of router port %s: %w", port, err)
+	}
+	if len(bfds) != 0 {
+		return c.OVNNbClient.UpdateGatewayChassisMembers(port, chassises)
+	}
+	return c.OVNNbClient.UpdateGatewayChassises(port, chassises)
+}
+
+// reconcileRouterPortGateways moves the ports of RouterPorts, which no Vpc names, when
+// the gateway nodes change.
+func (c *Controller) reconcileRouterPortGateways() {
+	lrps, err := c.OVNNbClient.ListLogicalRouterPorts(nil, func(lrp *ovnnb.LogicalRouterPort) bool {
+		return lrp.ExternalIDs[util.RouterPortKey] != ""
+	})
+	if err != nil {
+		klog.Errorf("failed to list router ports: %v", err)
+		return
+	}
+	for _, lrp := range lrps {
+		subnet := lrp.ExternalIDs[util.RouterPortKey]
+		router := strings.TrimSuffix(lrp.Name, "-"+subnet)
+		if err := c.setExternalPortGateways(router, lrp.Name, subnet); err != nil {
+			klog.Errorf("failed to set the gateway chassis of router port %s: %v", lrp.Name, err)
+		}
+	}
+}
