@@ -102,24 +102,38 @@ func TestConvertLegacyProblems(t *testing.T) {
 		many = append(many, legacyRule(1, fmt.Sprintf("10.0.0.%d", i)))
 	}
 
+	passed := legacyRule(7, "0.0.0.0/0")
+	laterDeny := legacyRule(8, "10.0.0.8")
+	laterDeny.Policy = fabricv1.SgPolicyDrop
+
 	specs, problems, err := secgroup.ConvertLegacy([]secgroup.LegacyGroup{
-		legacy("a", fabricv1.SecurityGroupSpec{IngressRules: []fabricv1.SecurityGroupRule{pass, localAllow, localDeny, bad, wrongFamily, unknown}, Tier: 1}),
+		legacy("a", fabricv1.SecurityGroupSpec{IngressRules: []fabricv1.SecurityGroupRule{pass, localAllow, localDeny, bad, wrongFamily, unknown, passed}}),
 		legacy("b", fabricv1.SecurityGroupSpec{EgressRules: many}),
+		legacy("c", fabricv1.SecurityGroupSpec{IngressRules: []fabricv1.SecurityGroupRule{passed, laterDeny}, Tier: 1, AllowSameGroupTraffic: true}),
 	})
 	require.NoError(t, err)
 	require.Equal(t, []netv1.IngressRule{
+		ingress(match(netv1.RuleDeny, 1, netv1.RuleProtocolAll, ""), "10.0.0.1/32"),
 		ingress(match(netv1.RuleDeny, 3, netv1.RuleProtocolAll, ""), "10.0.0.3/32"),
 		{RuleMatch: netv1.RuleMatch{Action: netv1.RuleAllow, Priority: 6, Protocol: netv1.RuleProtocolAll}, From: group("gone")},
+		ingress(match(netv1.RuleAllow, 7, netv1.RuleProtocolAll, ""), "0.0.0.0/0"),
 	}, specs["a"].Ingress, "a rule that cannot be expressed never allows more")
+	require.Equal(t, netv1.SecurityGroupSpec{
+		Ingress: []netv1.IngressRule{ingress(match(netv1.RuleDeny, 8, netv1.RuleProtocolAll, ""), "10.0.0.8/32")},
+	}, specs["c"], "an allow of a later tier allows nothing today")
 
 	messages := map[string][]string{}
 	for _, p := range problems {
 		messages[p.Group] = append(messages[p.Group], p.Message)
 	}
-	require.Len(t, messages["a"], 7)
-	for i, want := range []string{"tier", "pass", "local address", "local address", "remote address", "remote address", "gone"} {
-		require.Contains(t, messages["a"][i], want)
+	contains := func(group string, wants ...string) {
+		require.Len(t, messages[group], len(wants))
+		for i, want := range wants {
+			require.Contains(t, messages[group][i], want)
+		}
 	}
+	contains("a", "stricter: policy pass", "local address", "local address", "remote address", "remote address", "gone")
+	contains("c", "tier 1 is gone", "ingress rule 0 is left out", "for ingress", "for egress")
 	require.Len(t, messages["b"], 1)
 	require.Contains(t, messages["b"][0], "100")
 }

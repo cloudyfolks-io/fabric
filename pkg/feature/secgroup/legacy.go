@@ -28,7 +28,8 @@ type LegacyProblem struct {
 // ConvertLegacy returns the specs of the groups, by the name of the legacy group. A group
 // reference in them names a legacy group too. groups are all groups of the cluster, because
 // the rules of the groups of a port are ordered together. A rule that cannot be expressed
-// is left out or made stricter, never wider, and is a problem.
+// is left out or made stricter, never wider, and is a problem. The exception: a rule with a
+// group peer holds for both address families, also when the legacy rule named only one.
 func ConvertLegacy(groups []LegacyGroup) (map[string]netv1.SecurityGroupSpec, []LegacyProblem, error) {
 	priority, err := priorities(groups)
 	if err != nil {
@@ -45,8 +46,11 @@ func ConvertLegacy(groups []LegacyGroup) (map[string]netv1.SecurityGroupSpec, []
 		report := func(format string, args ...any) {
 			problems = append(problems, LegacyProblem{Group: g.Name, Message: fmt.Sprintf(format, args...)})
 		}
-		if g.Spec.Tier != 0 {
-			report("tier %d is gone: its rules are ordered by priority with those of all groups", g.Spec.Tier)
+		// The default drop of the first tier comes before every later tier, so a rule of a
+		// later tier only sees what a pass rule sends there.
+		later := g.Spec.Tier != 0
+		if later {
+			report("tier %d is gone: its allow rules are left out, and its deny rules, ordered by priority with those of all groups, can deny more", g.Spec.Tier)
 		}
 
 		convert := func(direction string, rules []fabricv1.SecurityGroupRule) []netv1.EgressRule {
@@ -76,13 +80,21 @@ func ConvertLegacy(groups []LegacyGroup) (map[string]netv1.SecurityGroupSpec, []
 				if m == nil {
 					continue
 				}
+				if later && m.Action == netv1.RuleAllow {
+					report("%s rule %d is left out: it allows only what a pass rule sends to tier %d", direction, i, g.Spec.Tier)
+					continue
+				}
 				m.Priority = priority[r.Priority]
 				if ref := p.SecurityGroupRef; ref != nil && !names[ref.Name] {
 					report("%s rule %d names the group %s, which does not exist", direction, i, ref.Name)
 				}
 				add(*m, p)
 			}
-			if g.Spec.AllowSameGroupTraffic {
+			switch {
+			case !g.Spec.AllowSameGroupTraffic:
+			case later:
+				report("allowSameGroupTraffic is left out for %s: it allows only what a pass rule sends to tier %d", direction, g.Spec.Tier)
+			default:
 				// The lowest priority: every rule of the group comes first, and at a tie
 				// a deny wins.
 				add(netv1.RuleMatch{Action: netv1.RuleAllow, Priority: maxRulePriority, Protocol: netv1.RuleProtocolAll},
@@ -115,8 +127,9 @@ func convertRule(r fabricv1.SecurityGroupRule, report func(string, ...any), name
 	case fabricv1.SgPolicyDrop:
 		m.Action = netv1.RuleDeny
 	case fabricv1.SgPolicyPass:
-		report("%s is left out: policy pass is gone", name)
-		return nil, none, nil
+		// Left out, a later allow of the group would accept what it passes on.
+		m.Action = netv1.RuleDeny
+		report("%s is stricter: policy pass is gone, so it denies what it passed on", name)
 	default:
 		return nil, none, fmt.Errorf("unknown policy %q", r.Policy)
 	}
