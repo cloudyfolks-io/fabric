@@ -156,7 +156,7 @@ func convertRule(r fabricv1.SecurityGroupRule, report func(string, ...any), name
 	switch r.RemoteType {
 	case fabricv1.SgRemoteTypeSg:
 		return m, netv1.Peer{SecurityGroupRef: &netv1.LocalRef{Name: r.RemoteSecurityGroup}}, nil
-	case fabricv1.SgRemoteTypeAddress, "cidr":
+	case fabricv1.SgRemoteTypeAddress:
 		prefix, err := legacyPrefix(r.RemoteAddress)
 		if err != nil || prefix.Addr().Is4() != (r.IPVersion == "ipv4") {
 			return nil, none, fmt.Errorf("remote address %q is not an %s address or range", r.RemoteAddress, r.IPVersion)
