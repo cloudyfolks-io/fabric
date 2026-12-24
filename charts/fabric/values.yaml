@@ -1149,7 +1149,11 @@ gateway:
   # -- Enable the gateway.
   # @section -- Gateway configuration
   enabled: false
-  # installCRDs overrides whether the chart installs the Gateway API CRDs; unset follows enabled.
+  # installCRDs overrides whether the chart installs the Gateway API CRDs. Unset: helm install and
+  # upgrade follow enabled and leave the CRDs of another installer alone. A rendered install
+  # (helm template, GitOps tools) cannot see what exists, so unset installs none there. Setting it
+  # to true in a rendered install overwrites CRDs of the same names and marks them as ours, and
+  # cleanup.sh then deletes them.
 
 # -- Array of extra Kubernetes manifests to deploy. Each item can use Helm (Go) templating.
 # @section -- Extra objects
