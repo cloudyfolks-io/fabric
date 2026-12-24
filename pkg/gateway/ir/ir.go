@@ -114,7 +114,10 @@ type Policy struct {
 }
 
 type Cluster struct {
-	Name      string
+	Name string
+	// VPC is the router of the backends. Envoy connects to them from its own address for
+	// this VPC. Empty: from its pod address.
+	VPC       string
 	Endpoints []netip.AddrPort
 	TLS       *UpstreamTLS
 }

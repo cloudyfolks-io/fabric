@@ -3,6 +3,7 @@ package gatewaytest
 
 import (
 	"context"
+	"maps"
 	"net/netip"
 	"slices"
 	"sync"
@@ -14,7 +15,8 @@ import (
 // Resolver answers from a map and records what was wanted.
 type Resolver struct {
 	mu       sync.Mutex
-	Backends map[translate.BackendKey][]netip.AddrPort
+	Backends map[translate.BackendKey]translate.Backends
+	ByNode   map[string]map[string]netip.Addr // what Sources returns
 	Wanted   []translate.BackendKey
 }
 
@@ -27,12 +29,19 @@ func (r *Resolver) Sync(_ context.Context, want []translate.BackendKey) error {
 	return nil
 }
 
-func (r *Resolver) Endpoints(k translate.BackendKey) ([]netip.AddrPort, *netapi.Refusal) {
+func (r *Resolver) Endpoints(k translate.BackendKey) (translate.Backends, *netapi.Refusal) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	endpoints, ok := r.Backends[k]
+	backends, ok := r.Backends[k]
 	if !ok {
-		return nil, &netapi.Refusal{Reason: "BackendNotFound", Message: k.Namespace + "/" + k.Service}
+		return translate.Backends{}, &netapi.Refusal{Reason: "BackendNotFound", Message: k.Namespace + "/" + k.Service}
 	}
-	return slices.Clone(endpoints), nil
+	backends.Addresses = slices.Clone(backends.Addresses)
+	return backends, nil
+}
+
+func (r *Resolver) Sources(node string) map[string]netip.Addr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return maps.Clone(r.ByNode[node])
 }
