@@ -173,6 +173,8 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 		gomega.Eventually(func() (string, error) { return source(dedicated, 8080) }, 3*time.Minute, 2*time.Second).Should(gomega.Equal(own))
 
 		ginkgo.By("Checking the blocked port and the Network without internet")
+		// The port answers from an address that does not use the shared egress.
+		gomega.Eventually(func() (string, error) { return source(dedicated, 25) }, time.Minute, 2*time.Second).Should(gomega.Equal(own))
 		_, err = source(first, 25)
 		framework.ExpectError(err)
 		_, err = source(private, 8080)
