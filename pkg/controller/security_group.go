@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
@@ -249,6 +250,11 @@ func (c *Controller) syncSgACLs(sg *fabricv1.SecurityGroup, force bool) error {
 }
 
 func (c *Controller) programSgDirection(sg *fabricv1.SecurityGroup, direction string) error {
+	// The SecurityGroup that owns the record writes the ACLs. Rules of an earlier release
+	// that are still in the record would rank above its deny rules.
+	if sg.Labels[netv1.LabelOwnerUID] != "" {
+		return nil
+	}
 	if err := c.OVNNbClient.UpdateSgACL(sg, direction); err != nil {
 		return err
 	}
