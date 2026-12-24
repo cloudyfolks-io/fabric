@@ -161,6 +161,11 @@ func (r *reconciler) program(ctx context.Context, pool *netv1.IPPool, owner neta
 	case exists && !ours && labels[netv1.LabelOwnerUID] == "" && current.Spec.Subnet != subnet:
 		netapi.Refuse(status, generation, netv1.ReasonConflict, "the record "+name+" is of another subnet")
 		return reconcile.Result{RequeueAfter: retryAfter}, nil
+	case exists && ours && current.Spec.Subnet != subnet && (len(current.Spec.Namespaces) > 0 || current.Spec.EnableAddressSet):
+		// Only the record holds them, and the record of another subnet is a new one.
+		netapi.Refuse(status, generation, netv1.ReasonInvalid,
+			"the record "+name+" has namespaces or an address set, which a move to another subnet would lose: set subnetRef back")
+		return reconcile.Result{}, nil
 	case dryRun && !upToDate:
 		pending("dry run: the record " + name + " is not written")
 		return reconcile.Result{}, nil

@@ -2,6 +2,7 @@ package ippool_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -173,6 +174,37 @@ func TestPoolMovesToAnotherSubnet(t *testing.T) {
 
 	// The engine reads the subnet of a pool only when the pool is made.
 	a.Eventually(t, r, func() bool { return r.Spec.Subnet == second && r.UID != first })
+}
+
+func TestPoolKeepsARecordThatAMoveWouldEmpty(t *testing.T) {
+	a := netapitest.Start(t)
+	f := netapitest.NewDeps(t)
+	ns := a.Namespace(t)
+	first := subnet(t, a, ns, "s1", "10.0.1.0/24")
+	subnet(t, a, ns, "s2", "10.0.2.0/24")
+	byNamespaces, byAddressSet := record(ns+"-namespaces"), record(ns+"-set")
+	byNamespaces.Spec = fabricv1.IPPoolSpec{Subnet: first, IPs: []string{"10.0.1.5"}, Namespaces: []string{ns}}
+	byAddressSet.Spec = fabricv1.IPPoolSpec{Subnet: first, IPs: []string{"10.0.1.6"}, EnableAddressSet: true}
+	a.Create(t, byNamespaces, byAddressSet)
+	a.Run(t, f.Deps, ippool.Setup)
+
+	for i, old := range []*fabricv1.IPPool{byNamespaces, byAddressSet} {
+		pool := netapitest.IPPool(ns, fmt.Sprintf("p%d", i), "s1", old.Spec.IPs[0])
+		pool.Annotations = map[string]string{netv1.AnnotationRecordName: old.Name}
+		a.Create(t, pool)
+		a.Eventually(t, old, func() bool { return old.Labels[netv1.LabelOwnerName] == pool.Name })
+		a.Eventually(t, pool, ready(pool, metav1.ConditionFalse, netv1.ReasonPending))
+		uid, spec := old.UID, old.Spec
+
+		before := pool.DeepCopy()
+		pool.Spec.SubnetRef.Name, pool.Spec.IPs = "s2", []string{"10.0.2.5"}
+		require.NoError(t, a.Client.Patch(context.Background(), pool, client.MergeFrom(before)))
+
+		a.Eventually(t, pool, ready(pool, metav1.ConditionFalse, netv1.ReasonInvalid))
+		require.NoError(t, a.Client.Get(context.Background(), client.ObjectKeyFromObject(old), old))
+		require.Equal(t, uid, old.UID)
+		require.Equal(t, spec, old.Spec)
+	}
 }
 
 func TestPoolWritesNothingInADryRun(t *testing.T) {
