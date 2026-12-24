@@ -294,7 +294,7 @@ false
 true
 </pre>
 </td>
-			<td>Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them.</td>
+			<td>Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them, as apiNad.enabled does.</td>
 		</tr>
 	</tbody>
 </table>
@@ -323,7 +323,7 @@ true
 false
 </pre>
 </td>
-			<td>Enable the creation of the API NAD.</td>
+			<td>Enable the creation of the API NAD. Its Subnet needs api.lockRecords=false.</td>
 		</tr>
 		<tr>
 			<td>apiNad.name</td>

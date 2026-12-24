@@ -5,6 +5,7 @@ package access_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -77,6 +78,36 @@ func render(t *testing.T, file string, lockRecords bool) string {
 		"api":       map[string]any{"lockRecords": lockRecords},
 	}}))
 	return out.String()
+}
+
+// Helm writes the Subnet of apiNad as whoever runs it, so the render stops before
+// the lock refuses that write and leaves the release failed.
+func TestAPINadNeedsUnlockedRecords(t *testing.T) {
+	text, err := os.ReadFile(filepath.Join(root, "charts/fabric/templates/api-nad/apiSubnet.yaml"))
+	require.NoError(t, err)
+	tmpl, err := template.New("apiSubnet.yaml").Option("missingkey=error").Funcs(template.FuncMap{
+		"include": func(string, any) string { return "true" },
+		"tpl":     func(s string, _ any) string { return s },
+		"fail":    func(msg string) (string, error) { return "", errors.New(msg) },
+	}).Parse(string(text))
+	require.NoError(t, err)
+	values := func(enabled, lockRecords bool) map[string]any {
+		return map[string]any{"Values": map[string]any{
+			"namespace": namespace,
+			"api":       map[string]any{"lockRecords": lockRecords},
+			"apiNad": map[string]any{
+				"enabled":  enabled,
+				"provider": "nad.kube-system.fabric",
+				"subnet":   map[string]any{"name": "api", "protocol": "IPv4", "cidrBlock": "100.100.0.0/16"},
+			},
+		}}
+	}
+
+	require.ErrorContains(t, tmpl.Execute(io.Discard, values(true, true)), "set api.lockRecords=false")
+	require.NoError(t, tmpl.Execute(io.Discard, values(false, true)))
+	var out bytes.Buffer
+	require.NoError(t, tmpl.Execute(&out, values(true, false)))
+	require.Len(t, decode(t, out.String()), 1)
 }
 
 // cleanup.sh stops at the first command that fails, and kubectl fails on a type that
