@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,6 +41,7 @@ const (
 	dockerNetworkName         = "fabric-vlan"
 	localExternalVIPKeyPrefix = "kube-ovn.io/local-external-vip/"
 	curlListenPort            = 80
+	metallbNamespace          = "metallb-system"
 )
 
 type underlayTestEnvironment struct {
@@ -69,9 +71,10 @@ const (
 	internalVIPClientOnNonBackendNode    internalVIPClientTopology = "node without a local backend"
 )
 
+// the table number of a stage differs between OVN versions, its name does not
 type logicalFlow struct {
 	pipeline string
-	tableID  int
+	stage    string
 	priority int
 	match    string
 	actions  string
@@ -294,6 +297,9 @@ var _ = framework.SerialDescribe("[group:metallb]", func() {
 		ginkgo.By("Creating provider network " + providerNetworkName)
 		pn := makeProviderNetwork(providerNetworkName, false, linkMap)
 		_ = providerNetworkClient.CreateSync(pn)
+		if f.HasIPv6() {
+			waitSpeakerNDPResponders(cs, util.ExternalBridgeName(providerNetworkName), 60*time.Second)
+		}
 
 		ginkgo.By("Getting docker network " + dockerNetworkName)
 		network, err := docker.NetworkInspect(dockerNetworkName)
@@ -1062,10 +1068,8 @@ func getLoadBalancerVIPBackends(lbName, vipKey string) (string, error) {
 func waitUnderlayVIPBypassLFlow(vip string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf("ct.new && ip4.dst == %s && tcp.dst == %d", vip, port)
 	waitLogicalFlowCount(1, timeout, "exactly one VIP bypass lflow should exist", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 139 &&
-			flow.match == match && flow.actions == "next;"
+		return isUnderlayVIPBypassLFlow(flow, vip, port)
 	})
 }
 
@@ -1078,39 +1082,50 @@ func expectNoUnderlayVIPBypassLFlow(vip string, port int32) {
 func waitUnderlayVIPBypassLFlowCleaned(vip string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf("ct.new && ip4.dst == %s && tcp.dst == %d", vip, port)
 	waitLogicalFlowCount(0, timeout, "VIP bypass lflow should be absent", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 139 &&
-			flow.match == match && flow.actions == "next;"
+		return isUnderlayVIPBypassLFlow(flow, vip, port)
 	})
+}
+
+func isUnderlayVIPBypassLFlow(flow logicalFlow, vip string, port int32) bool {
+	return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 139 &&
+		slices.Contains(underlayVIPMatches(vip, port), flow.match) && flow.actions == "next;"
+}
+
+// OVN 26.03 matches the protocol and port which ls_in_ct_extract saves in reg1,
+// older releases match the packet.
+func underlayVIPMatches(vip string, port int32) []string {
+	return []string{
+		fmt.Sprintf("ct.new && ip4.dst == %s && tcp.dst == %d", vip, port),
+		fmt.Sprintf("ct.new && ip4.dst == %s && reg1[16..23] == 6 && reg1[0..15] == %d", vip, port),
+	}
+}
+
+func underlayVIPNodeMatches(vip, vipNodeLSP string, port int32) []string {
+	matches := underlayVIPMatches(vip, port)
+	for i := range matches {
+		matches[i] += fmt.Sprintf(" && is_chassis_resident(\"%s\")", vipNodeLSP)
+	}
+	return matches
 }
 
 func waitUnderlayVIPNodeLFlow(vip, vipNodeLSP string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf(
-		"ct.new && ip4.dst == %s && tcp.dst == %d && is_chassis_resident(\"%s\")",
-		vip,
-		port,
-		vipNodeLSP,
-	)
+	matches := underlayVIPNodeMatches(vip, vipNodeLSP, port)
 	waitLogicalFlowCount(1, timeout, "exactly one VIP DNAT lflow should be resident on the announcing node", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 140 &&
-			flow.match == match && strings.Contains(flow.actions, "ct_lb_mark")
+		return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 140 &&
+			slices.Contains(matches, flow.match) && strings.Contains(flow.actions, "ct_lb_mark")
 	})
 }
 
 func waitUnderlayVIPNodeLFlowCleaned(vip, vipNodeLSP string, port int32, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 
-	match := fmt.Sprintf(
-		"ct.new && ip4.dst == %s && tcp.dst == %d && is_chassis_resident(\"%s\")",
-		vip,
-		port,
-		vipNodeLSP,
-	)
+	matches := underlayVIPNodeMatches(vip, vipNodeLSP, port)
 	waitLogicalFlowCount(0, timeout, "VIP DNAT lflow should be absent from the old announcing node", func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 140 && flow.match == match
+		return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 140 &&
+			slices.Contains(matches, flow.match)
 	})
 }
 
@@ -1154,7 +1169,7 @@ func waitUnderlayVIPBackendLFlow(backendPod corev1.Pod, vipNode string, expected
 	actions := fmt.Sprintf("eth.dst = %s; outport = \"%s\"; output;", backendMAC, backendLSP)
 	description := fmt.Sprintf("targeted backend lflow count for Pod %s on VIP node %s should be %d", backendPod.Name, vipNode, expectedCount)
 	waitLogicalFlowCount(expectedCount, timeout, description, func(flow logicalFlow) bool {
-		return flow.pipeline == "ingress" && flow.tableID == 28 && flow.priority == 55 &&
+		return flow.pipeline == "ingress" && flow.stage == "ls_in_l2_lkup" && flow.priority == 55 &&
 			flow.match == match && flow.actions == actions
 	})
 }
@@ -1176,7 +1191,7 @@ func waitUnderlayVIPAffinityLFlowCleaned(vip, vipNodeLSP string, timeout time.Du
 }
 
 func isUnderlayVIPAffinityLFlow(flow logicalFlow, vip, vipNodeLSP string) bool {
-	return flow.pipeline == "ingress" && flow.tableID == 13 && flow.priority == 150 &&
+	return flow.pipeline == "ingress" && flow.stage == "ls_in_lb" && flow.priority == 150 &&
 		strings.Contains(flow.match, fmt.Sprintf("ip4.dst == %s", vip)) &&
 		strings.Contains(flow.match, fmt.Sprintf("is_chassis_resident(\"%s\")", vipNodeLSP)) &&
 		strings.Contains(flow.actions, "ct_lb_mark")
@@ -1218,7 +1233,7 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		"--format=csv",
 		"--data=bare",
 		"--no-heading",
-		"--columns=pipeline,table_id,priority,match,actions",
+		"--columns=pipeline,external_ids,priority,match,actions",
 		"find", "Logical_Flow",
 	).CombinedOutput()
 	if err != nil {
@@ -1234,9 +1249,11 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		if len(record) != 5 {
 			return nil, fmt.Errorf("unexpected logical flow record with %d columns: %q", len(record), record)
 		}
-		tableID, err := strconv.Atoi(record[1])
-		if err != nil {
-			return nil, fmt.Errorf("parsing logical flow table ID %q: %w", record[1], err)
+		var stage string
+		for id := range strings.FieldsSeq(record[1]) {
+			if name, ok := strings.CutPrefix(id, "stage-name="); ok {
+				stage = name
+			}
 		}
 		priority, err := strconv.Atoi(record[2])
 		if err != nil {
@@ -1244,13 +1261,47 @@ func listLogicalFlows() ([]logicalFlow, error) {
 		}
 		flows = append(flows, logicalFlow{
 			pipeline: record[0],
-			tableID:  tableID,
+			stage:    stage,
 			priority: priority,
 			match:    record[3],
 			actions:  record[4],
 		})
 	}
 	return flows, nil
+}
+
+// MetalLB (v0.16.0) joins the solicited-node group of an address only on the
+// interfaces its speaker already knows, and it looks for new ones every 10s. An
+// IPv6 service created before that never answers neighbor solicitations.
+func waitSpeakerNDPResponders(cs clientset.Interface, interfaceName string, timeout time.Duration) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Waiting for the MetalLB speakers to listen for NDP on " + interfaceName)
+	framework.WaitUntil(2*time.Second, timeout, func(ctx context.Context) (bool, error) {
+		pods, err := cs.CoreV1().Pods(metallbNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=speaker"})
+		if err != nil || len(pods.Items) == 0 {
+			return false, err
+		}
+		for _, pod := range pods.Items {
+			logs, err := cs.CoreV1().Pods(metallbNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: "speaker"}).DoRaw(ctx)
+			if err != nil {
+				return false, err
+			}
+			if !hasNDPResponder(string(logs), interfaceName) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}, "every MetalLB speaker has an NDP responder on "+interfaceName)
+}
+
+func hasNDPResponder(speakerLogs, interfaceName string) bool {
+	for line := range strings.Lines(speakerLogs) {
+		if strings.Contains(line, `"event":"createNDPResponder"`) && strings.Contains(line, fmt.Sprintf(`"interface":%q`, interfaceName)) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkReachable(f *framework.Framework, containerID, sourceIPv4, sourceIPv6, targetIP, targetPort, clusterName string, expectReachable bool) {
@@ -1371,6 +1422,12 @@ func waitVIPNodeFromService(f *framework.Framework, serviceName, expectedNode st
 
 func getVIPNode(containerID, targetIP, clusterName string) string {
 	ginkgo.GinkgoHelper()
+
+	// An idle neighbor entry may be gone already: the host's table is shared with
+	// all containers and drops entries unused for a minute once it holds 128.
+	url := "http://" + net.JoinHostPort(targetIP, strconv.Itoa(curlListenPort))
+	// The request only has to resolve the address; the caller checks reachability.
+	_, _, _ = docker.Exec(containerID, nil, "curl", "-q", "-s", "-g", "--connect-timeout", "2", "--max-time", "2", url)
 
 	cmd := strings.Fields("ip neigh show " + targetIP)
 	output, _, err := docker.Exec(containerID, nil, cmd...)
