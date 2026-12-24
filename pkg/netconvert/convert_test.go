@@ -142,11 +142,11 @@ func TestReadDumpReadsALayoutWithObjectsAndLists(t *testing.T) {
 
 func TestSharedRangesRefusesOtherRules(t *testing.T) {
 	for _, match := range []string{
-		"ip4.src == 10.254.0.0/15",
-		"ip4.src == 10.254.0.0/15 && ip4.dst == 10.254.0.0/15 && ip4.src != 10.254.1.0/24",
-		"ip4.src == 10.254.0.0/15 && ip4.dst == 10.254.0.0/15 && tcp",
+		"ip4.src == 10.240.0.0/15",
+		"ip4.src == 10.240.0.0/15 && ip4.dst == 10.240.0.0/15 && ip4.src != 10.240.1.0/24",
+		"ip4.src == 10.240.0.0/15 && ip4.dst == 10.240.0.0/15 && tcp",
 	} {
-		_, ok := sharedRanges(record("10.254.0.0/15", match))
+		_, ok := sharedRanges(record("10.240.0.0/15", match))
 		require.False(t, ok, match)
 	}
 }
@@ -207,7 +207,7 @@ func TestANetworkNamesNoTransitOrSharedServicesNetwork(t *testing.T) {
 func TestANetworkThatGetsAnIdentityIsListed(t *testing.T) {
 	p, _ := plan(t, Overrides{})
 	require.Contains(t, p.Report.Skipped, Finding{
-		Object: "fabric.cloudyfolks.io/Vpc tools",
+		Object: "fabric.cloudyfolks.io/Vpc blue",
 		Reason: "it has no identity on the shared services network services today and gets one",
 	})
 }

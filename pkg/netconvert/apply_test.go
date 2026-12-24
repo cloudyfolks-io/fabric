@@ -132,7 +132,7 @@ func TestApplyRefusesAnObjectWithAnotherSpecAndCreatesNothing(t *testing.T) {
 	p := accepted(t, api)
 	var network *unstructured.Unstructured
 	for _, o := range p.Objects {
-		if o.GetKind() == "Network" && o.GetName() == "tools" {
+		if o.GetKind() == "Network" && o.GetName() == "blue" {
 			network = o.DeepCopy()
 		}
 	}
@@ -142,7 +142,7 @@ func TestApplyRefusesAnObjectWithAnotherSpecAndCreatesNothing(t *testing.T) {
 	require.NoError(t, api.Client.Create(ctx, network))
 
 	done, err := Apply(ctx, api.Client, p, ApplyOptions{})
-	require.ErrorContains(t, err, "Network platform/tools")
+	require.ErrorContains(t, err, "Network platform/blue")
 	require.Equal(t, Applied{}, done)
 	_, err = get(t, api, p.Objects[0])
 	require.True(t, apierrors.IsNotFound(err), "nothing is created: %v", err)

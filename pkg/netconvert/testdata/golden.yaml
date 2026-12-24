@@ -113,20 +113,20 @@ spec:
     from: All
   announce: L2
   cidrs:
-  - 10.254.0.0/15
+  - 10.240.0.0/15
   excludeIPs:
-  - 10.254.1.0..10.254.1.255
-  - 10.255.0.0..10.255.255.255
+  - 10.240.1.0..10.240.1.255
+  - 10.241.0.0..10.241.255.255
   gateways:
-  - 10.254.0.1
+  - 10.240.0.1
   providerNetworkRef:
     name: provider
   purpose: SharedServices
   sharedServices:
     attachClusterRouter: true
-    identityRange: 10.255.0.0/16
+    identityRange: 10.241.0.0/16
     reachableCIDRs:
-    - 10.254.1.0/24
+    - 10.240.1.0/24
   vlanId: 20
 status:
   ovnName: services
@@ -142,9 +142,9 @@ spec:
     from: All
   announce: L2
   cidrs:
-  - 192.168.200.0/24
+  - 192.168.77.0/24
   gateways:
-  - 192.168.200.1
+  - 192.168.77.1
   providerNetworkRef:
     name: provider
   purpose: Transit
@@ -211,103 +211,103 @@ spec:
           app: web
 status:
   address: 203.0.113.22
---- # network.cloudyfolks.io/networkpeerings/platform/peer-a5b5c390cf4a.yaml
+--- # network.cloudyfolks.io/networkpeerings/platform/peer-43c2faf3289e.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: NetworkPeering
 metadata:
-  name: peer-a5b5c390cf4a
+  name: peer-43c2faf3289e
   namespace: platform
 spec:
   networkRef:
-    name: staging
+    name: blue
   peerRef:
-    name: tools
+    name: green
     namespace: platform
 status:
   connectCIDR: 169.254.0.0/30
   phase: Active
   routes:
-  - 10.30.0.0/24
---- # network.cloudyfolks.io/networkpeerings/platform/peer-f39915abe31b.yaml
+  - 10.31.0.0/24
+--- # network.cloudyfolks.io/networkpeerings/platform/peer-fb48d9d07c3f.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: NetworkPeering
 metadata:
-  name: peer-f39915abe31b
+  name: peer-fb48d9d07c3f
   namespace: platform
 spec:
   networkRef:
-    name: production
+    name: blue
   peerRef:
-    name: tools
+    name: red
     namespace: platform
 status:
   connectCIDR: 169.254.0.4/30
   phase: Active
   routes:
-  - 10.30.0.0/24
---- # network.cloudyfolks.io/networks/platform/production.yaml
+  - 10.32.0.0/24
+--- # network.cloudyfolks.io/networks/platform/blue.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: Network
 metadata:
   annotations:
-    network.cloudyfolks.io/record-name: production
-  name: production
+    network.cloudyfolks.io/record-name: blue
+  name: blue
   namespace: platform
 spec:
   cidrs:
-  - 10.32.0.0/24
+  - 10.30.0.0/24
 status:
   externalAddresses:
-  - address: 192.168.200.33
+  - address: 192.168.77.31
     externalNetwork: transit
-    mac: "02:00:00:00:01:21"
-  - address: 10.255.1.33
+    mac: 02:00:00:00:01:1f
+  - address: 10.241.1.31
     externalNetwork: services
-    mac: "02:00:00:00:02:21"
-  ovnName: production
-  vrfID: 6003
---- # network.cloudyfolks.io/networks/platform/staging.yaml
+    mac: 02:00:00:00:02:1f
+  ovnName: blue
+  vrfID: 4001
+--- # network.cloudyfolks.io/networks/platform/green.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: Network
 metadata:
   annotations:
-    network.cloudyfolks.io/record-name: staging
-  name: staging
+    network.cloudyfolks.io/record-name: green
+  name: green
   namespace: platform
 spec:
   cidrs:
   - 10.31.0.0/24
 status:
   externalAddresses:
-  - address: 192.168.200.32
+  - address: 192.168.77.32
     externalNetwork: transit
     mac: "02:00:00:00:01:20"
-  - address: 10.255.1.32
+  - address: 10.241.1.32
     externalNetwork: services
     mac: "02:00:00:00:02:20"
-  ovnName: staging
-  vrfID: 6002
---- # network.cloudyfolks.io/networks/platform/tools.yaml
+  ovnName: green
+  vrfID: 4002
+--- # network.cloudyfolks.io/networks/platform/red.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: Network
 metadata:
   annotations:
-    network.cloudyfolks.io/record-name: tools
-  name: tools
+    network.cloudyfolks.io/record-name: red
+  name: red
   namespace: platform
 spec:
   cidrs:
-  - 10.30.0.0/24
+  - 10.32.0.0/24
 status:
   externalAddresses:
-  - address: 192.168.200.31
+  - address: 192.168.77.33
     externalNetwork: transit
-    mac: 02:00:00:00:01:1f
-  - address: 10.255.1.31
+    mac: "02:00:00:00:01:21"
+  - address: 10.241.1.33
     externalNetwork: services
-    mac: 02:00:00:00:02:1f
-  ovnName: tools
-  vrfID: 6001
+    mac: "02:00:00:00:02:21"
+  ovnName: red
+  vrfID: 4003
 --- # network.cloudyfolks.io/networks/t-aaaaaaaaaa/t-aaaaaaaaaa-main.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: Network
@@ -327,16 +327,16 @@ spec:
   - 192.168.0.0/16
 status:
   externalAddresses:
-  - address: 192.168.200.10
+  - address: 192.168.77.10
     externalNetwork: transit
     mac: 02:00:00:00:01:0a
-  - address: 10.255.1.10
+  - address: 10.241.1.10
     externalNetwork: services
     mac: 02:00:00:00:02:0a
   ovnName: t-aaaaaaaaaa-main
   sharedServices:
   - externalNetwork: services
-    identity: 10.255.0.10
+    identity: 10.241.0.10
   vrfID: 1001
 --- # network.cloudyfolks.io/networks/t-bbbbbbbbbb/t-bbbbbbbbbb-empty.yaml
 apiVersion: network.cloudyfolks.io/v1
@@ -353,16 +353,16 @@ spec:
   - 192.168.0.0/16
 status:
   externalAddresses:
-  - address: 192.168.200.11
+  - address: 192.168.77.11
     externalNetwork: transit
     mac: 02:00:00:00:01:0b
-  - address: 10.255.1.11
+  - address: 10.241.1.11
     externalNetwork: services
     mac: 02:00:00:00:02:0b
   ovnName: t-bbbbbbbbbb-empty
   sharedServices:
   - externalNetwork: services
-    identity: 10.255.0.11
+    identity: 10.241.0.11
   vrfID: 1002
 --- # network.cloudyfolks.io/providernetworks/_/provider.yaml
 apiVersion: network.cloudyfolks.io/v1
@@ -372,7 +372,7 @@ metadata:
     network.cloudyfolks.io/record-name: provider
   name: provider
 spec:
-  defaultInterface: bond0
+  defaultInterface: eth1
 --- # network.cloudyfolks.io/securitygroups/t-aaaaaaaaaa/t-aaaaaaaaaa-web.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: SecurityGroup
@@ -387,72 +387,72 @@ spec:
       cidr: 0.0.0.0/0
 status:
   ovnName: t-aaaaaaaaaa-web
---- # network.cloudyfolks.io/subnets/platform/production-subnet.yaml
+--- # network.cloudyfolks.io/subnets/platform/blue-subnet.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: Subnet
 metadata:
   annotations:
-    network.cloudyfolks.io/record-name: production-subnet
-  name: production-subnet
-  namespace: platform
-spec:
-  cidrs:
-  - 10.32.0.0/24
-  dhcp:
-    dnsServers:
-    - 10.254.1.53
-    - 10.254.1.54
-    enabled: true
-    mtu: 1400
-  gateway: 10.32.0.1
-  networkRef:
-    name: production
-status:
-  ovnName: production-subnet
---- # network.cloudyfolks.io/subnets/platform/staging-subnet.yaml
-apiVersion: network.cloudyfolks.io/v1
-kind: Subnet
-metadata:
-  annotations:
-    network.cloudyfolks.io/record-name: staging-subnet
-  name: staging-subnet
-  namespace: platform
-spec:
-  cidrs:
-  - 10.31.0.0/24
-  dhcp:
-    dnsServers:
-    - 10.254.1.53
-    - 10.254.1.54
-    enabled: true
-    mtu: 1400
-  gateway: 10.31.0.1
-  networkRef:
-    name: staging
-status:
-  ovnName: staging-subnet
---- # network.cloudyfolks.io/subnets/platform/tools-subnet.yaml
-apiVersion: network.cloudyfolks.io/v1
-kind: Subnet
-metadata:
-  annotations:
-    network.cloudyfolks.io/record-name: tools-subnet
-  name: tools-subnet
+    network.cloudyfolks.io/record-name: blue-subnet
+  name: blue-subnet
   namespace: platform
 spec:
   cidrs:
   - 10.30.0.0/24
   dhcp:
     dnsServers:
-    - 10.254.1.53
-    - 10.254.1.54
+    - 10.240.1.53
+    - 10.240.1.54
     enabled: true
     mtu: 1400
   gateway: 10.30.0.1
   networkRef:
-    name: tools
+    name: blue
 status:
-  ovnName: tools-subnet
+  ovnName: blue-subnet
+--- # network.cloudyfolks.io/subnets/platform/green-subnet.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: green-subnet
+  name: green-subnet
+  namespace: platform
+spec:
+  cidrs:
+  - 10.31.0.0/24
+  dhcp:
+    dnsServers:
+    - 10.240.1.53
+    - 10.240.1.54
+    enabled: true
+    mtu: 1400
+  gateway: 10.31.0.1
+  networkRef:
+    name: green
+status:
+  ovnName: green-subnet
+--- # network.cloudyfolks.io/subnets/platform/red-subnet.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: red-subnet
+  name: red-subnet
+  namespace: platform
+spec:
+  cidrs:
+  - 10.32.0.0/24
+  dhcp:
+    dnsServers:
+    - 10.240.1.53
+    - 10.240.1.54
+    enabled: true
+    mtu: 1400
+  gateway: 10.32.0.1
+  networkRef:
+    name: red
+status:
+  ovnName: red-subnet
 --- # network.cloudyfolks.io/subnets/t-aaaaaaaaaa/t-aaaaaaaaaa-main-lb.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: Subnet
@@ -484,7 +484,7 @@ spec:
   - 10.1.0.0/24
   dhcp:
     dnsServers:
-    - 10.254.1.53
+    - 10.240.1.53
     enabled: true
     mtu: 1500
   gateway: 10.1.0.1
@@ -528,24 +528,24 @@ status:
       "reason": "a subnet of the cluster router stays a record; no Network owns it"
     },
     {
+      "object": "fabric.cloudyfolks.io/Vpc blue",
+      "reason": "it has no identity on the shared services network services today and gets one"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc green",
+      "reason": "it has no identity on the shared services network services today and gets one"
+    },
+    {
       "object": "fabric.cloudyfolks.io/Vpc ovn-cluster",
       "reason": "the policy route of priority 31000 stays on the cluster router; no object owns it"
     },
     {
-      "object": "fabric.cloudyfolks.io/Vpc production",
-      "reason": "it has no identity on the shared services network services today and gets one"
-    },
-    {
-      "object": "fabric.cloudyfolks.io/Vpc staging",
+      "object": "fabric.cloudyfolks.io/Vpc red",
       "reason": "it has no identity on the shared services network services today and gets one"
     },
     {
       "object": "fabric.cloudyfolks.io/Vpc t-bbbbbbbbbb-empty",
       "reason": "it has no Subnet; the ranges of its Network are those that its SNAT rules translate"
-    },
-    {
-      "object": "fabric.cloudyfolks.io/Vpc tools",
-      "reason": "it has no identity on the shared services network services today and gets one"
     }
   ],
   "blocked": [
@@ -554,7 +554,7 @@ status:
       "reason": "no namespace for this address: name one in the overrides, or accept that it only stays excluded"
     },
     {
-      "object": "fabric.cloudyfolks.io/Vpc staging staticRoutes[2]",
+      "object": "fabric.cloudyfolks.io/Vpc green staticRoutes[2]",
       "reason": "the route to 10.32.0.0/24 goes through a peering to a range that the peer does not have (transit)"
     }
   ]
