@@ -11,11 +11,10 @@ import (
 
 // Deps is what a controller gets besides its manager.
 type Deps struct {
-	NB           ovs.NbClient
-	Program      Programmer
-	Addresses    Addresses
-	Router       RouterPorts
-	GatewayNodes GatewayNodesFunc
+	NB        ovs.NbClient
+	Program   Programmer
+	Addresses Addresses
+	Router    RouterPorts
 	// Config is the current content of the ConfigMap kube-system/fabric-network-config.
 	Config   func() Config
 	Recorder record.EventRecorder

@@ -23,6 +23,16 @@ const (
 	ACLPriorityPlatformAllow = 22000
 )
 
+// Priorities of the router policies of the platform gateway on the router of a VPC, above
+// the policy of the engine at 31000.
+const (
+	// RouterPolicyPriorityGatewayReply lets replies to the transit range pass every reroute.
+	RouterPolicyPriorityGatewayReply = 31500
+	// RouterPolicyPriorityGatewayForged drops a transit source from a port that is not the
+	// transit port.
+	RouterPolicyPriorityGatewayForged = 31600
+)
+
 // SecurityGroupRulePriority is the OVN priority of a rule. A lower rule priority, 1 to
 // 1000, is evaluated first, and at equal priority a deny wins.
 func SecurityGroupRulePriority(priority int32, deny bool) int {

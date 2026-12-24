@@ -1,7 +1,6 @@
 package netapi
 
 import (
-	"context"
 	"net/netip"
 	"strings"
 
@@ -24,12 +23,4 @@ func Attachment(pod *corev1.Pod) (router, logicalSwitch string, ip netip.Addr, o
 		return "", "", netip.Addr{}, false
 	}
 	return router, logicalSwitch, ip, true
-}
-
-// GatewayNodesFunc names the nodes that hold the gateway chassis of a router.
-type GatewayNodesFunc func(ctx context.Context, router string) ([]string, error)
-
-// GatewayNodes is not built yet.
-func GatewayNodes(context.Context, string) ([]string, error) {
-	return nil, NotBuilt("netapi.GatewayNodes")
 }
