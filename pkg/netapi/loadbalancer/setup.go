@@ -8,6 +8,6 @@ import (
 )
 
 // Setup adds the controller to the manager.
-func Setup(_ manager.Manager, _ *netapi.Deps) error {
-	return netapi.NotBuilt("netapi/loadbalancer")
+func Setup(mgr manager.Manager, d *netapi.Deps) error {
+	return add(mgr, d, parts{targets: unbuiltTargets, internal: unbuiltInternal})
 }
