@@ -36,7 +36,9 @@ func restore(ctx context.Context, reader client.Reader) ([]netapi.Claim, error) 
 	}
 	pools := map[string]string{}
 	for _, n := range networks.Items {
-		pools[n.Name] = n.Status.OVNName
+		// A converted or restored network has no status yet. This is the name that the
+		// ExternalNetwork controller gives its record.
+		pools[n.Name] = netapi.OVNName(&n, n.Status.OVNName, func(_, name string) string { return name })
 	}
 	var claims []netapi.Claim
 	for _, eip := range eips.Items {
