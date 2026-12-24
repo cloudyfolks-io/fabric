@@ -1,0 +1,350 @@
+{
+  "clusters": {
+    "infra/api/443": {
+      "connectTimeout": "10s",
+      "edsClusterConfig": {
+        "edsConfig": {
+          "ads": {},
+          "resourceApiVersion": "V3"
+        }
+      },
+      "name": "infra/api/443",
+      "perConnectionBufferLimitBytes": 32768,
+      "transportSocket": {
+        "name": "envoy.transport_sockets.tls",
+        "typedConfig": {
+          "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+          "commonTlsContext": {
+            "validationContext": {
+              "matchTypedSubjectAltNames": [
+                {
+                  "matcher": {
+                    "exact": "api.infra.svc"
+                  },
+                  "sanType": "DNS"
+                }
+              ],
+              "trustedCa": {
+                "inlineBytes": "Y2E="
+              }
+            }
+          },
+          "sni": "api.infra.svc"
+        }
+      },
+      "type": "EDS"
+    },
+    "rook/rgw/80": {
+      "connectTimeout": "10s",
+      "edsClusterConfig": {
+        "edsConfig": {
+          "ads": {},
+          "resourceApiVersion": "V3"
+        }
+      },
+      "name": "rook/rgw/80",
+      "perConnectionBufferLimitBytes": 32768,
+      "type": "EDS"
+    }
+  },
+  "endpoints": {
+    "infra/api/443": {
+      "clusterName": "infra/api/443",
+      "endpoints": [
+        {
+          "lbEndpoints": [
+            {
+              "endpoint": {
+                "address": {
+                  "socketAddress": {
+                    "address": "fd00::1",
+                    "portValue": 6443
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "rook/rgw/80": {
+      "clusterName": "rook/rgw/80",
+      "endpoints": [
+        {
+          "lbEndpoints": [
+            {
+              "endpoint": {
+                "address": {
+                  "socketAddress": {
+                    "address": "10.16.0.5",
+                    "portValue": 80
+                  }
+                }
+              }
+            },
+            {
+              "endpoint": {
+                "address": {
+                  "socketAddress": {
+                    "address": "10.16.0.6",
+                    "portValue": 80
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "listeners": {
+    "infra/public/443": {
+      "address": {
+        "socketAddress": {
+          "address": "::",
+          "ipv4Compat": true,
+          "portValue": 10001
+        }
+      },
+      "filterChains": [
+        {
+          "filterChainMatch": {
+            "serverNames": [
+              "s3.example.com"
+            ]
+          },
+          "filters": [
+            {
+              "name": "envoy.filters.network.http_connection_manager",
+              "typedConfig": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                "commonHttpProtocolOptions": {
+                  "headersWithUnderscoresAction": "REJECT_REQUEST",
+                  "idleTimeout": "3600s",
+                  "maxHeadersCount": 100
+                },
+                "http2ProtocolOptions": {
+                  "initialConnectionWindowSize": 1048576,
+                  "initialStreamWindowSize": 65536,
+                  "maxConcurrentStreams": 100
+                },
+                "httpFilters": [
+                  {
+                    "name": "envoy.filters.http.cors",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors"
+                    }
+                  },
+                  {
+                    "name": "envoy.filters.http.router",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                    }
+                  }
+                ],
+                "maxRequestHeadersKb": 60,
+                "normalizePath": false,
+                "pathWithEscapedSlashesAction": "KEEP_UNCHANGED",
+                "rds": {
+                  "configSource": {
+                    "ads": {},
+                    "resourceApiVersion": "V3"
+                  },
+                  "routeConfigName": "infra/public/443/infra/site"
+                },
+                "requestHeadersTimeout": "60s",
+                "statPrefix": "infra/public/443",
+                "streamIdleTimeout": "7200s",
+                "upgradeConfigs": [
+                  {
+                    "upgradeType": "websocket"
+                  },
+                  {
+                    "upgradeType": "spdy/3.1"
+                  }
+                ],
+                "useRemoteAddress": true
+              }
+            }
+          ],
+          "transportSocket": {
+            "name": "envoy.transport_sockets.tls",
+            "typedConfig": {
+              "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+              "commonTlsContext": {
+                "alpnProtocols": [
+                  "h2",
+                  "http/1.1"
+                ],
+                "tlsCertificateSdsSecretConfigs": [
+                  {
+                    "name": "infra/site",
+                    "sdsConfig": {
+                      "ads": {},
+                      "resourceApiVersion": "V3"
+                    }
+                  }
+                ],
+                "tlsParams": {
+                  "cipherSuites": [
+                    "ECDHE-ECDSA-AES128-GCM-SHA256",
+                    "ECDHE-RSA-AES128-GCM-SHA256",
+                    "ECDHE-ECDSA-AES256-GCM-SHA384",
+                    "ECDHE-RSA-AES256-GCM-SHA384",
+                    "ECDHE-ECDSA-CHACHA20-POLY1305",
+                    "ECDHE-RSA-CHACHA20-POLY1305"
+                  ],
+                  "tlsMinimumProtocolVersion": "TLSv1_2"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "listenerFilters": [
+        {
+          "name": "envoy.filters.listener.tls_inspector",
+          "typedConfig": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector"
+          }
+        }
+      ],
+      "name": "infra/public/443",
+      "perConnectionBufferLimitBytes": 32768
+    },
+    "infra/public/80": {
+      "address": {
+        "socketAddress": {
+          "address": "::",
+          "ipv4Compat": true,
+          "portValue": 10000
+        }
+      },
+      "filterChains": [
+        {
+          "filters": [
+            {
+              "name": "envoy.filters.network.http_connection_manager",
+              "typedConfig": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                "commonHttpProtocolOptions": {
+                  "headersWithUnderscoresAction": "REJECT_REQUEST",
+                  "idleTimeout": "3600s",
+                  "maxHeadersCount": 100
+                },
+                "http2ProtocolOptions": {
+                  "initialConnectionWindowSize": 1048576,
+                  "initialStreamWindowSize": 65536,
+                  "maxConcurrentStreams": 100
+                },
+                "httpFilters": [
+                  {
+                    "name": "envoy.filters.http.cors",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors"
+                    }
+                  },
+                  {
+                    "name": "envoy.filters.http.router",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                    }
+                  }
+                ],
+                "maxRequestHeadersKb": 60,
+                "normalizePath": false,
+                "pathWithEscapedSlashesAction": "KEEP_UNCHANGED",
+                "rds": {
+                  "configSource": {
+                    "ads": {},
+                    "resourceApiVersion": "V3"
+                  },
+                  "routeConfigName": "infra/public/80"
+                },
+                "requestHeadersTimeout": "60s",
+                "statPrefix": "infra/public/80",
+                "streamIdleTimeout": "7200s",
+                "upgradeConfigs": [
+                  {
+                    "upgradeType": "websocket"
+                  },
+                  {
+                    "upgradeType": "spdy/3.1"
+                  }
+                ],
+                "useRemoteAddress": true
+              }
+            }
+          ]
+        }
+      ],
+      "name": "infra/public/80",
+      "perConnectionBufferLimitBytes": 32768
+    }
+  },
+  "routes": {
+    "infra/public/443/infra/site": {
+      "ignorePortInHostMatching": true,
+      "name": "infra/public/443/infra/site",
+      "validateClusters": false,
+      "virtualHosts": [
+        {
+          "domains": [
+            "s3.example.com"
+          ],
+          "name": "s3.example.com",
+          "routes": [
+            {
+              "match": {
+                "prefix": "/"
+              },
+              "name": "s3",
+              "route": {
+                "cluster": "rook/rgw/80",
+                "clusterNotFoundResponseCode": "INTERNAL_SERVER_ERROR",
+                "timeout": "0s"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "infra/public/80": {
+      "ignorePortInHostMatching": true,
+      "name": "infra/public/80",
+      "validateClusters": false,
+      "virtualHosts": [
+        {
+          "domains": [
+            "*"
+          ],
+          "name": "*",
+          "routes": [
+            {
+              "match": {
+                "prefix": "/"
+              },
+              "name": "redirect",
+              "redirect": {
+                "schemeRedirect": "https"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "secrets": {
+    "infra/site": {
+      "name": "infra/site",
+      "tlsCertificate": {
+        "certificateChain": {
+          "inlineBytes": "Y2VydGlmaWNhdGU="
+        },
+        "privateKey": {
+          "inlineBytes": "a2V5"
+        }
+      }
+    }
+  }
+}
