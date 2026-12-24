@@ -267,8 +267,9 @@ func merged(base, over map[string]string) map[string]string {
 	return out
 }
 
-// internalSwitches returns the names of the switches of the router that lead to no physical
-// network and to no gateway chassis.
+// internalSwitches returns the names of the switches that have router ports of this router only,
+// and that lead to no physical network and to no gateway chassis. A switch that routers share
+// would give the forwards of one router to the ports of the others.
 func internalSwitches(db database, router *ovnnb.LogicalRouter) (map[string]bool, error) {
 	ports, err := db.ListLogicalRouterPorts(nil, func(p *ovnnb.LogicalRouterPort) bool {
 		return slices.Contains(router.Ports, p.UUID) && len(p.GatewayChassis) == 0 && p.HaChassisGroup == nil
@@ -281,7 +282,7 @@ func internalSwitches(db database, router *ovnnb.LogicalRouter) (map[string]bool
 		patched[p.Name] = true
 	}
 	lsps, err := db.ListLogicalSwitchPorts(false, nil, func(p *ovnnb.LogicalSwitchPort) bool {
-		return p.Type == "localnet" || p.Type == "router" && patched[p.Options["router-port"]]
+		return p.Type == "localnet" || p.Type == "router"
 	})
 	if err != nil {
 		return nil, err
@@ -292,12 +293,18 @@ func internalSwitches(db database, router *ovnnb.LogicalRouter) (map[string]bool
 	}
 	out := map[string]bool{}
 	for _, ls := range switches {
-		has := func(portType string) bool {
-			return slices.ContainsFunc(lsps, func(p ovnnb.LogicalSwitchPort) bool {
-				return p.Type == portType && slices.Contains(ls.Ports, p.UUID)
-			})
+		routed, outside := false, false
+		for _, p := range lsps {
+			if !slices.Contains(ls.Ports, p.UUID) {
+				continue
+			}
+			if p.Type == "router" && patched[p.Options["router-port"]] {
+				routed = true
+			} else {
+				outside = true
+			}
 		}
-		if has("router") && !has("localnet") {
+		if routed && !outside {
 			out[ls.Name] = true
 		}
 	}

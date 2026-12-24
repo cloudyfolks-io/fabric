@@ -205,6 +205,25 @@ func TestSyncCoversTheInternalSwitches(t *testing.T) {
 	assert.Empty(t, onSwitches(t, nb, uuid))
 }
 
+func TestSyncLeavesASharedSwitch(t *testing.T) {
+	nb := newNB(t, "r1", "r2")
+	subnet(t, nb, "r1", "s1", "10.0.0.1/24")
+	subnet(t, nb, "r2", "of-r2", "10.0.0.1/24")
+	subnet(t, nb, "r1", "transit", "100.112.255.1/16")
+	rules := []Rule{tcp(80, 80, pod4)}
+	require.NoError(t, Sync(nb, owner, "r1", outside4, rules, nil))
+	uuid := rows(t, nb, "r1")["portforward/ns/web/tcp"].UUID
+	assert.ElementsMatch(t, []string{"s1", "transit"}, onSwitches(t, nb, uuid))
+
+	// A second router on the switch takes it off with the next run.
+	require.NoError(t, nb.CreateLogicalPatchPort("transit", "r2", "transit-r2", "r2-transit", "100.112.255.2/16", ""))
+	require.NoError(t, Sync(nb, owner, "r1", outside4, rules, nil))
+	assert.Equal(t, []string{"s1"}, onSwitches(t, nb, uuid))
+
+	require.NoError(t, Sync(nb, other, "r2", outside4, rules, nil))
+	assert.Equal(t, []string{"of-r2"}, onSwitches(t, nb, rows(t, nb, "r2")["portforward/ns/db/tcp"].UUID))
+}
+
 func TestSyncRefusesAPortOfAnotherOwner(t *testing.T) {
 	nb := newNB(t, "r1")
 	require.NoError(t, Sync(nb, other, "r1", outside4, []Rule{tcp(80, 80, pod4)}, nil))
