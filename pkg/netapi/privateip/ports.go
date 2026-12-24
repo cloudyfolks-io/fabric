@@ -252,7 +252,9 @@ func (r *reconciler) forget(key types.NamespacedName) error {
 func (r *reconciler) sweep(ctx context.Context) error {
 	ports, err := r.virtualPorts()
 	if err != nil {
-		return err
+		// An error here would end the manager of every controller.
+		klog.Errorf("sweep the virtual ports: %v", err)
+		return nil
 	}
 	for _, port := range ports {
 		owner, ok := ownerOf(&port)
