@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -99,8 +100,13 @@ var _ = framework.Describe("[group:network] PrivateIP", func() {
 
 		ginkgo.By("Announcing it from a pod that does not hold it")
 		announce("thief")
+		// arping prints every reply, so one of the thief is not hidden behind one of the holder.
 		for range 5 {
-			answers("second")
+			out, err := exec("probe", "arping -c 3 -i eth0 "+address)
+			framework.ExpectNoError(err)
+			replies := strings.ToLower(out)
+			gomega.Expect(replies).To(gomega.ContainSubstring(strings.ToLower(macs["second"])))
+			gomega.Expect(replies).NotTo(gomega.ContainSubstring(strings.ToLower(macs["thief"])))
 			time.Sleep(2 * time.Second)
 		}
 	})
