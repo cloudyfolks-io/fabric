@@ -240,10 +240,25 @@ type VpcStatus struct {
 	EnableBfd            bool     `json:"enableBfd"`
 
 	BFDPort BFDPortStatus `json:"bfdPort"`
+	// ExternalPorts are the router ports on external subnets. Each keeps the address of its port.
+	// +optional
+	ExternalPorts []VpcExternalPort `json:"externalPorts,omitempty"`
 }
 
+// VpcExternalPort is the router port of a Vpc on an external subnet.
+type VpcExternalPort struct {
+	Subnet string `json:"subnet"`
+	// IP is one address, or one of each family separated by a comma.
+	IP  string `json:"ip"`
+	MAC string `json:"mac"`
+}
+
+// Bytes is a merge patch of the status. It leaves externalPorts as they are, so that
+// an old copy of a Vpc does not replace them.
 func (s *VpcStatus) Bytes() ([]byte, error) {
-	bytes, err := json.Marshal(s)
+	status := *s
+	status.ExternalPorts = nil
+	bytes, err := json.Marshal(status)
 	if err != nil {
 		return nil, err
 	}

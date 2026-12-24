@@ -178,6 +178,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.VpcApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VpcDynamicRouting"):
 		return &fabricv1.VpcDynamicRoutingApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("VpcExternalPort"):
+		return &fabricv1.VpcExternalPortApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VpcPeering"):
 		return &fabricv1.VpcPeeringApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VpcSpec"):
