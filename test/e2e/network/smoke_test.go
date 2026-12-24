@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/onsi/ginkgo/v2"
@@ -12,6 +14,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
+	"github.com/cloudyfolks-io/fabric/test/e2e/framework/docker"
 )
 
 var _ = framework.Describe("[group:network] smoke", func() {
@@ -43,9 +46,26 @@ var _ = framework.Describe("[group:network] smoke", func() {
 		seen := clientAddress(curlFrom(fromPod(other), env.OutsideIP, outsidePort, "clientip"))
 		framework.ExpectContainElement(env.Nodes, seen)
 
-		ginkgo.By("Keeping pods out of reach of the outside")
+		ginkgo.By("Reaching a pod from the outside over a route through a node")
 		outside := fromContainer(env.OutsideID)
-		framework.ExpectNotEmpty(curlFrom(outside, env.OutsideIP, outsidePort, "hostname"), "the outside can use curl")
+		route := server.Status.PodIP + "/32"
+		_, _, err := docker.Exec(env.OutsideID, nil, "ip", "route", "add", route, "via", env.Nodes[0])
+		framework.ExpectNoError(err)
+		ginkgo.DeferCleanup(func() {
+			_, _, err := docker.Exec(env.OutsideID, nil, "ip", "route", "del", route)
+			framework.ExpectNoError(err)
+		})
+		framework.ExpectNotEmpty(curlFrom(outside, server.Status.PodIP, podPort, "hostname"))
+
+		ginkgo.By("Keeping the outside out with a NetworkPolicy")
+		framework.ExpectNoError(c.Create(context.Background(), &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: f.Namespace.Name, Name: "deny-ingress"},
+			Spec:       networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
+		}))
+		framework.WaitUntil(2*time.Second, time.Minute, func(_ context.Context) (bool, error) {
+			out, err := outside(framework.ReportExitCode(curl(server.Status.PodIP, podPort, "hostname")))
+			return framework.CheckExitCode(out, curlTimedOut) == nil, err
+		}, "the policy to take effect")
 		noRoute(outside, server.Status.PodIP, podPort)
 
 		ginkgo.By("Running the BGP peer")

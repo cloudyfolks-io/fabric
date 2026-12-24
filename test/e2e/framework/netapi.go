@@ -2,6 +2,9 @@ package framework
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -29,6 +32,25 @@ func NewNetClient() client.Client {
 	c, err := client.New(config, client.Options{Scheme: scheme})
 	ExpectNoError(err)
 	return c
+}
+
+const exitCodeLabel = "exit code "
+
+// ReportExitCode makes a shell command print its exit code and succeed, so that a failure
+// of the command differs from a failure to run it, for example in a pod that is gone.
+func ReportExitCode(command string) string {
+	return command + `; printf '\n` + exitCodeLabel + `%d\n' $?`
+}
+
+// CheckExitCode expects that the output of such a command ends with one of the codes.
+func CheckExitCode(out string, codes ...int) error {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for _, code := range codes {
+		if lines[len(lines)-1] == exitCodeLabel+strconv.Itoa(code) {
+			return nil
+		}
+	}
+	return fmt.Errorf("want exit code %v, got output %q", codes, out)
 }
 
 func netReady(generation int64, s netv1.Status) bool {
