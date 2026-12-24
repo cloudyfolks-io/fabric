@@ -36,6 +36,17 @@ func (c *Controller) networkClientConfig() *rest.Config {
 	return cfg
 }
 
+// networkAddresses shares the addresses of the OvnEips and Vips that public objects take over.
+func (c *Controller) networkAddresses() netapi.Addresses {
+	return addresses.New(c.ipam, addresses.Replaces(func(holder string) bool {
+		if _, err := c.ovnEipsLister.Get(holder); err == nil {
+			return true
+		}
+		_, err := c.virtualIpsLister.Get(holder)
+		return err == nil
+	}))
+}
+
 // restoreNetworkClaims takes the addresses that public objects hold into IPAM.
 func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	restorers := netapi.Restorers()
@@ -50,7 +61,7 @@ func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create the client of the network API: %w", err)
 	}
-	return addresses.Restore(ctx, reader, addresses.New(c.ipam), restorers)
+	return addresses.Restore(ctx, reader, c.networkAddresses(), restorers)
 }
 
 // startNetworkAPI runs the controllers of the public network API. Without a
@@ -87,7 +98,7 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 	added, err := all.Setup(mgr, &netapi.Deps{
 		NB:           c.OVNNbClient,
 		Program:      program.New(c.OVNNbClient, config),
-		Addresses:    addresses.New(c.ipam),
+		Addresses:    c.networkAddresses(),
 		Router:       routerports.New(c.OVNNbClient, c.ipam),
 		GatewayNodes: netapi.GatewayNodes,
 		Config:       config,
