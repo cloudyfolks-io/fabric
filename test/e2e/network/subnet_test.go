@@ -92,6 +92,11 @@ var _ = framework.Describe("[group:network] subnet", func() {
 
 		server := subnetSpecPod(f, "server", own.Status.OVNName)
 		other := subnetSpecPod(f, "client", own.Status.OVNName)
+		// The Subnet stays while pods use it, so they go before its cleanup.
+		ginkgo.DeferCleanup(func() {
+			f.PodClient().DeleteSync(server.Name)
+			f.PodClient().DeleteSync(other.Name)
+		})
 		mtu, err := e2epodoutput.RunHostCmd(namespace, other.Name, "cat /sys/class/net/eth0/mtu")
 		framework.ExpectNoError(err)
 		framework.ExpectEqual(strings.TrimSpace(mtu), "1300")
