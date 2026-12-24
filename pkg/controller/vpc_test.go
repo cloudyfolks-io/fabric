@@ -2,17 +2,21 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/keymutex"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnsb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -502,6 +506,84 @@ func TestReconcileVpcBfdLRPClearsHAChassisGroupWhenSelectorMatchesNoNodes(t *tes
 	require.NoError(t, err)
 	require.Equal(t, portName, name)
 	require.Empty(t, nodes)
+}
+
+// The HA chassis group gets its priorities by this order.
+func TestReconcileVpcBfdLRPOrdersNodesByName(t *testing.T) {
+	var nodes []*corev1.Node
+	for _, name := range []string{"h", "g", "f", "e", "d", "c", "b", "a"} {
+		nodes = append(nodes, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+	}
+	fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Nodes: nodes})
+	require.NoError(t, err)
+	ctrl := fakeController.fakeController
+	mockOvnClient := fakeController.mockOvnClient
+
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-vpc-bfd"},
+		Spec:       fabricv1.VpcSpec{BFDPort: &fabricv1.BFDPort{Enabled: true, IP: "169.254.0.1/32"}},
+	}
+
+	fakeController.mockOvnSbClient.EXPECT().GetChassisByHost(gomock.Any()).DoAndReturn(func(node string) (*ovnsb.Chassis, error) {
+		return &ovnsb.Chassis{Name: "chassis-" + node}, nil
+	}).Times(3)
+	portName := "bfd@test-vpc-bfd"
+	mockOvnClient.EXPECT().CreateLogicalRouterPort(vpc.Name, portName, "", gomock.Any()).Return(nil)
+	mockOvnClient.EXPECT().UpdateLogicalRouterPortNetworks(portName, gomock.Any()).Return(nil)
+	mockOvnClient.EXPECT().UpdateLogicalRouterPortOptions(portName, gomock.Any()).Return(nil)
+	mockOvnClient.EXPECT().CreateHAChassisGroup(portName, []string{"chassis-a", "chassis-b", "chassis-c"}, gomock.Any()).Return(nil)
+	mockOvnClient.EXPECT().SetLogicalRouterPortHAChassisGroup(portName, portName).Return(nil)
+
+	_, nodeNames, err := ctrl.reconcileVpcBfdLRP(vpc)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b", "c"}, nodeNames)
+}
+
+func TestReconcileVpcBfdLRPSkipsNodesWithoutChassis(t *testing.T) {
+	var nodes []*corev1.Node
+	for _, name := range []string{"e", "d", "c", "b", "a"} {
+		nodes = append(nodes, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+	}
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-vpc-bfd"},
+		Spec:       fabricv1.VpcSpec{BFDPort: &fabricv1.BFDPort{Enabled: true, IP: "169.254.0.1/32"}},
+	}
+	portName := "bfd@test-vpc-bfd"
+	chassisExcept := func(missing ...string) func(string) (*ovnsb.Chassis, error) {
+		return func(node string) (*ovnsb.Chassis, error) {
+			if slices.Contains(missing, node) {
+				return nil, errors.New("no chassis")
+			}
+			return &ovnsb.Chassis{Name: "chassis-" + node}, nil
+		}
+	}
+
+	t.Run("the next node takes the place", func(t *testing.T) {
+		fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Nodes: nodes})
+		require.NoError(t, err)
+		mockOvnClient := fakeController.mockOvnClient
+
+		fakeController.mockOvnSbClient.EXPECT().GetChassisByHost(gomock.Any()).DoAndReturn(chassisExcept("a")).Times(4)
+		mockOvnClient.EXPECT().CreateLogicalRouterPort(vpc.Name, portName, "", gomock.Any()).Return(nil)
+		mockOvnClient.EXPECT().UpdateLogicalRouterPortNetworks(portName, gomock.Any()).Return(nil)
+		mockOvnClient.EXPECT().UpdateLogicalRouterPortOptions(portName, gomock.Any()).Return(nil)
+		mockOvnClient.EXPECT().CreateHAChassisGroup(portName, []string{"chassis-b", "chassis-c", "chassis-d"}, gomock.Any()).Return(nil)
+		mockOvnClient.EXPECT().SetLogicalRouterPortHAChassisGroup(portName, portName).Return(nil)
+
+		_, nodeNames, err := fakeController.fakeController.reconcileVpcBfdLRP(vpc)
+		require.NoError(t, err)
+		require.Equal(t, []string{"b", "c", "d"}, nodeNames)
+	})
+
+	t.Run("no node has a chassis", func(t *testing.T) {
+		fakeController, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Nodes: nodes})
+		require.NoError(t, err)
+
+		fakeController.mockOvnSbClient.EXPECT().GetChassisByHost(gomock.Any()).DoAndReturn(chassisExcept("a", "b", "c", "d", "e")).Times(5)
+
+		_, _, err = fakeController.fakeController.reconcileVpcBfdLRP(vpc)
+		require.ErrorContains(t, err, "no chassis")
+	})
 }
 
 func Test_createVpcRouter_dynamicRouting(t *testing.T) {

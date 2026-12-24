@@ -41,6 +41,7 @@ ADD patches/4228eab1d722087ba795e310eadc9e25c4513ec1.patch $SRC_DIR
 ADD patches/54056ea65dc28aa1c4c721a2a34d7913f79f8376.patch $SRC_DIR
 ADD patches/6b4dcb311f171d81a5d40ea51a273fc356c123db.patch $SRC_DIR
 ADD patches/f627b7721ec282f2edaf798913b1559b939687f0.patch $SRC_DIR
+ADD patches/fdb-patch-port-takes-mac-back.patch $SRC_DIR
 ADD patches/3f3e3a436ff5eb2eaafbeeae8ea9dc0c514fe8a3.patch $SRC_DIR
 ADD patches/a6cb8215a80635129e4fada4c0d25c25fb746bf7.patch $SRC_DIR
 ADD patches/d4d76ddb2e12cdd9e73bb5e008ebb9fd1b4d6ca6.patch $SRC_DIR
@@ -63,21 +64,24 @@ ADD patches/e5916eb53abc3b7d28c407c3c47566c46116090a.patch $SRC_DIR
 ADD patches/477695a010affe56efdd66b60510fa612f8704c1.patch $SRC_DIR
 ADD patches/03e35ed9c5b4de0fa8acbc2c057cdd5957a8d605.patch $SRC_DIR
 ADD patches/e4e6ea9c5f4ba080b719924e470daa8094ff38a7.patch $SRC_DIR
-ADD patches/e7d3ba53cdcbc524bb29c54ddb07b83cc4258ed7.patch $SRC_DIR
 ADD patches/9286e1fd578fdb8f565a0f4aa9066b538295e1ac.patch $SRC_DIR
 ADD patches/737d9f932edada5a91f315b5f382daada8dee952.patch $SRC_DIR
 ADD patches/52b727b3315463668669ff423ce8bfa129861162.patch $SRC_DIR
 ADD patches/sbrec-delete-null-check.patch $SRC_DIR
 ADD patches/pinctrl-adapt-ovs-compose-nd-ns.patch $SRC_DIR
 ADD patches/physical-refresh-localnet-on-gateway-move.patch $SRC_DIR
+ADD patches/3215840483930b603b362a528bc309db929f1312.patch $SRC_DIR
+ADD patches/358b1dd53dcd9dde28f47caa21ea19e755323705.patch $SRC_DIR
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt update && apt install -y git curl
 
-RUN cd /usr/src/ && \
-    git clone -b branch-3.5 --depth=1 https://github.com/openvswitch/ovs.git && \
-    cd ovs && \
+# branch-3.5, pinned so that a rebuild gets the same OVS
+ARG OVS_COMMIT=e14d395ec273eadd81d0e5f1dafae9ba50c7550d
+RUN git init -q /usr/src/ovs && cd /usr/src/ovs && \
+    git fetch -q --depth=1 https://github.com/openvswitch/ovs.git $OVS_COMMIT && \
+    git checkout -q FETCH_HEAD && \
     # fix memory leak by ofport_usage and trim memory periodically
     git apply $SRC_DIR/4228eab1d722087ba795e310eadc9e25c4513ec1.patch && \
     # increase election timer
@@ -86,6 +90,8 @@ RUN cd /usr/src/ && \
     git apply $SRC_DIR/6b4dcb311f171d81a5d40ea51a273fc356c123db.patch && \
     # fdb: fix mac learning in environments with hairpin enabled
     git apply $SRC_DIR/f627b7721ec282f2edaf798913b1559b939687f0.patch && \
+    # fdb: a patch port takes back a MAC which the uplink learned from the other gateway chassis
+    git apply $SRC_DIR/fdb-patch-port-takes-mac-back.patch && \
     # ovsdb-tool: add optional server id parameter for "join-cluster" command
     git apply $SRC_DIR/3f3e3a436ff5eb2eaafbeeae8ea9dc0c514fe8a3.patch && \
     # fix memory leak in qos
@@ -107,9 +113,12 @@ RUN cd /usr/src/ && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
-RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-org/ovn.git && \
-    cd ovn && \
-    # change default hash type from dp_hash to hash with field src_ip
+# branch-25.03, pinned so that a rebuild gets the same OVN
+ARG OVN_COMMIT=6fae2c5159047ec089d25b859d86aece60e776fa
+RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
+    git fetch -q --depth=1 https://github.com/ovn-org/ovn.git $OVN_COMMIT && \
+    git checkout -q FETCH_HEAD && \
+    # change default hash type from dp_hash to hash with the source address
     git apply $SRC_DIR/e490f5ac0b644101913c2a3db8e03d85e859deff.patch && \
     # modify src route priority
     git apply $SRC_DIR/9ee66bd91be65605cffb9a490b4dba3bc13358e9.patch && \
@@ -127,8 +136,6 @@ RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-o
     git apply $SRC_DIR/a297b840c2c9f118c7ce6133077087b5999f12dd.patch && \
     # ovn-controller: make activation strategy work for single chassis
     git apply $SRC_DIR/03e35ed9c5b4de0fa8acbc2c057cdd5957a8d605.patch && \
-	# skip node local dns ip conntrack when set acl
-    git apply $SRC_DIR/e7d3ba53cdcbc524bb29c54ddb07b83cc4258ed7.patch && \
 	# loadbalancer select local backend first
     git apply $SRC_DIR/9286e1fd578fdb8f565a0f4aa9066b538295e1ac.patch && \
     # fix lr-lb dnat with multiple distributed gateway ports
@@ -149,6 +156,11 @@ RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-o
     git apply $SRC_DIR/pinctrl-adapt-ovs-compose-nd-ns.patch && \
     # refresh localnet chassis-MAC rewrites when a distributed gateway moves
     git apply $SRC_DIR/physical-refresh-localnet-on-gateway-move.patch && \
+    # do not replace the flows in OVS before all SB data has arrived, or a restart
+    # of ovn-controller lets traffic pass which a network policy denies. The first
+    # patch makes "all SB data has arrived" known, the second one waits for it
+    git apply $SRC_DIR/3215840483930b603b362a528bc309db929f1312.patch && \
+    git apply $SRC_DIR/358b1dd53dcd9dde28f47caa21ea19e755323705.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 
@@ -159,6 +171,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt install -y autoconf automake bzip2 debhelper-compat dh-exec dh-python dh-sequence-python3 dh-sequence-sphinxdoc \
     graphviz iproute2 libcap-ng-dev libdbus-1-dev libnuma-dev libpcap-dev libssl-dev libtool libunbound-dev \
     pkg-config procps python3-all-dev python3-setuptools python3-sortedcontainers python3-sphinx
+
+# The bridge of a gateway must take its router MAC back from the uplink.
+# In a copy, because the Debian build needs an unconfigured tree.
+RUN cp -a /usr/src/ovs /tmp/ovs-test && \
+    cd /tmp/ovs-test && \
+    ./boot.sh && \
+    ./configure && \
+    make -j8 && \
+    (make check TESTSUITEFLAGS="-k 'hairpin guard and patch ports'" || \
+     { cat tests/testsuite.log; exit 1; }) && \
+    rm -rf /tmp/ovs-test
 
 RUN cd /usr/src/ovs && \
     ./boot.sh && \
@@ -176,10 +199,11 @@ RUN cd /usr/src/ovn && \
     if [ "$ARCH" = "amd64" ] && [ "$LEGACY" != "true" ]; then CONFIGURE_OPTS="--with-ovs-build=/usr/src/ovs/_debian CFLAGS='-O2 -g -msse4.2 -mpopcnt -fPIC'"; fi && \
     OVSDIR=/usr/src/ovs EXTRA_CONFIGURE_OPTS=$CONFIGURE_OPTS DEB_BUILD_OPTIONS='parallel=8 nocheck' fakeroot debian/rules binary
 
-# Run the gateway-movement regression against the exact patched OVS/OVN build.
+# Run the gateway-movement and flow-upload regressions against the exact patched
+# OVS/OVN build.
 # A Go-controller E2E pass alone cannot detect stale OVN physical flow rules.
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'ofctrl delay until all monitored updates come' -k 'Node local DNS stays tracked' -k 'select without hash fields'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir -p /usr/src/openbfdd && \

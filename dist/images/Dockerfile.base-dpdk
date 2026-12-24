@@ -12,6 +12,7 @@ ADD patches/4228eab1d722087ba795e310eadc9e25c4513ec1.patch $SRC_DIR
 ADD patches/54056ea65dc28aa1c4c721a2a34d7913f79f8376.patch $SRC_DIR
 ADD patches/6b4dcb311f171d81a5d40ea51a273fc356c123db.patch $SRC_DIR
 ADD patches/f627b7721ec282f2edaf798913b1559b939687f0.patch $SRC_DIR
+ADD patches/fdb-patch-port-takes-mac-back.patch $SRC_DIR
 ADD patches/3f3e3a436ff5eb2eaafbeeae8ea9dc0c514fe8a3.patch $SRC_DIR
 ADD patches/a6cb8215a80635129e4fada4c0d25c25fb746bf7.patch $SRC_DIR
 ADD patches/d4d76ddb2e12cdd9e73bb5e008ebb9fd1b4d6ca6.patch $SRC_DIR
@@ -24,13 +25,17 @@ ADD patches/e889d46924085ca0fe38a2847da973dfe6ea100e.patch $SRC_DIR
 ADD patches/f9e97031b56ab5747b5d73629198331a6daacdfd.patch $SRC_DIR
 ADD patches/pinctrl-adapt-ovs-compose-nd-ns.patch $SRC_DIR
 ADD patches/physical-refresh-localnet-on-gateway-move.patch $SRC_DIR
+ADD patches/3215840483930b603b362a528bc309db929f1312.patch $SRC_DIR
+ADD patches/358b1dd53dcd9dde28f47caa21ea19e755323705.patch $SRC_DIR
 
 RUN apt update && apt install -y git curl
 
 # The support for AVX-512 depends on your build machine's CPU. judge it support the avx512 use the command 'cat /proc/cpuinfo | grep avx512'
-RUN cd /usr/src/ && \
-    git clone -b branch-3.5 --depth=1 https://github.com/openvswitch/ovs.git && \
-    cd ovs && \
+# branch-3.5, pinned so that a rebuild gets the same OVS
+ARG OVS_COMMIT=e14d395ec273eadd81d0e5f1dafae9ba50c7550d
+RUN git init -q /usr/src/ovs && cd /usr/src/ovs && \
+    git fetch -q --depth=1 https://github.com/openvswitch/ovs.git $OVS_COMMIT && \
+    git checkout -q FETCH_HEAD && \
     # fix memory leak by ofport_usage and trim memory periodically
     git apply $SRC_DIR/4228eab1d722087ba795e310eadc9e25c4513ec1.patch && \
     # increase election timer
@@ -39,6 +44,8 @@ RUN cd /usr/src/ && \
     git apply $SRC_DIR/6b4dcb311f171d81a5d40ea51a273fc356c123db.patch && \
     # fdb: fix mac learning in environments with hairpin enabled
     git apply $SRC_DIR/f627b7721ec282f2edaf798913b1559b939687f0.patch && \
+    # fdb: a patch port takes back a MAC which the uplink learned from the other gateway chassis
+    git apply $SRC_DIR/fdb-patch-port-takes-mac-back.patch && \
     # ovsdb-tool: add optional server id parameter for "join-cluster" command
     git apply $SRC_DIR/3f3e3a436ff5eb2eaafbeeae8ea9dc0c514fe8a3.patch && \
     # fix memory leak in qos
@@ -56,8 +63,11 @@ RUN cd /usr/src/ && \
     ovs_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?openvswitch\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovs_commit}\2\3/" configure.ac
 
-RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-org/ovn.git && \
-    cd ovn && \
+# branch-25.03, pinned so that a rebuild gets the same OVN
+ARG OVN_COMMIT=6fae2c5159047ec089d25b859d86aece60e776fa
+RUN git init -q /usr/src/ovn && cd /usr/src/ovn && \
+    git fetch -q --depth=1 https://github.com/ovn-org/ovn.git $OVN_COMMIT && \
+    git checkout -q FETCH_HEAD && \
     # modify src route priority
     git apply $SRC_DIR/9ee66bd91be65605cffb9a490b4dba3bc13358e9.patch && \
     # fix reaching resubmit limit in underlay
@@ -68,6 +78,11 @@ RUN cd /usr/src/ && git clone -b branch-25.03 --depth=1 https://github.com/ovn-o
     git apply $SRC_DIR/pinctrl-adapt-ovs-compose-nd-ns.patch && \
     # refresh localnet chassis-MAC rewrites when a distributed gateway moves
     git apply $SRC_DIR/physical-refresh-localnet-on-gateway-move.patch && \
+    # do not replace the flows in OVS before all SB data has arrived, or a restart
+    # of ovn-controller lets traffic pass which a network policy denies. The first
+    # patch makes "all SB data has arrived" known, the second one waits for it
+    git apply $SRC_DIR/3215840483930b603b362a528bc309db929f1312.patch && \
+    git apply $SRC_DIR/358b1dd53dcd9dde28f47caa21ea19e755323705.patch && \
     ovn_commit=$(git rev-parse --short=12 HEAD) && \
     sed -i -E "s/^(AC_INIT\(\[?ovn\]?, \[?[^],)]+)(\]?)(,.*)$/\1+g${ovn_commit}\2\3/" configure.ac
 
@@ -90,6 +105,17 @@ RUN cd /usr/src/ && \
     ninja -C build install && \
     ldconfig
 
+# The bridge of a gateway must take its router MAC back from the uplink.
+# In a copy, because the Debian build needs an unconfigured tree.
+RUN cp -a /usr/src/ovs /tmp/ovs-test && \
+    cd /tmp/ovs-test && \
+    ./boot.sh && \
+    ./configure && \
+    make -j8 && \
+    (make check TESTSUITEFLAGS="-k 'hairpin guard and patch ports'" || \
+     { cat tests/testsuite.log; exit 1; }) && \
+    rm -rf /tmp/ovs-test
+
 RUN cd /usr/src/ovs && \
     ./boot.sh && \
     ./configure --with-dpdk=shared && \
@@ -110,7 +136,7 @@ RUN cd /usr/src/ovn && \
     OVSDIR=/usr/src/ovs EXTRA_CONFIGURE_OPTS=$CONFIGURE_OPTS DEB_BUILD_OPTIONS='parallel=8 nocheck' fakeroot debian/rules binary
 
 RUN cd /usr/src/ovn && \
-    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite'" || \
+    (make check TESTSUITEFLAGS="-k 'gateway move refreshes chassis MAC rewrite' -k 'ofctrl delay until all monitored updates come'" || \
      { cat tests/testsuite.log; exit 1; })
 
 RUN mkdir /packages/ && \

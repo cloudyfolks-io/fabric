@@ -5,14 +5,15 @@ Subject: [PATCH] change default hash type from dp_hash to hash with field
  src_ip
 
 ---
- lib/actions.c | 8 +++++---
- 1 file changed, 5 insertions(+), 3 deletions(-)
+ lib/actions.c | 9 ++++++---
+ tests/ovn.at  | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 3 deletions(-)
 
 diff --git a/lib/actions.c b/lib/actions.c
 index ed9b70882..12e5e6bb0 100644
 --- a/lib/actions.c
 +++ b/lib/actions.c
-@@ -1653,13 +1653,14 @@ encode_SELECT(const struct ovnact_select *select,
+@@ -1653,13 +1653,15 @@ encode_SELECT(const struct ovnact_select *select,
      struct ofpact_group *og;
  
      struct ds ds = DS_EMPTY_INITIALIZER;
@@ -23,12 +24,51 @@ index ed9b70882..12e5e6bb0 100644
 +        ds_put_format(&ds, "type=select,selection_method=hash,fields(%s)",
 +                      select->hash_fields);
 +    } else {
-+        ds_put_format(&ds, "type=select,selection_method=hash,fields=ip_src");
++        ds_put_format(&ds, "type=select,selection_method=hash,"
++                      "fields(ip_src,ipv6_src)");
      }
  
      if (ovs_feature_is_supported(OVS_DP_HASH_L4_SYM_SUPPORT) &&
          !select->hash_fields) {
          /* Select dp-hash l4_symmetric by setting the upper 32bits of
           * selection_method_param to value 1 (1 << 32): */
+diff --git a/tests/ovn.at b/tests/ovn.at
+index 82219d6..9a20159 100644
+--- a/tests/ovn.at
++++ b/tests/ovn.at
+@@ -44419,3 +44419,33 @@ OVN_CHECK_PACKETS_CONTAIN([hv/br-phys_n1-tx.pcap], [expected_nd_ns])
+ OVN_CLEANUP([hv])
+ AT_CLEANUP
+ ])
++
++OVN_FOR_EACH_NORTHD([
++AT_SETUP([select without hash fields hashes both address families])
++ovn_start
++
++check ovn-nbctl lr-add lr0 \
++    -- lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24 fd00::1/64 \
++    -- ls-add sw0 \
++    -- lsp-add-router-port sw0 sw0-lr0 lr0-sw0 \
++    -- lsp-add sw0 p1 \
++    -- --ecmp lr-route-add lr0 fd01::/64 fd00::2 \
++    -- --ecmp lr-route-add lr0 fd01::/64 fd00::3
++
++net_add n1
++sim_add hv1
++as hv1
++check ovs-vsctl add-br br-phys
++ovn_attach n1 br-phys 192.168.0.1
++check ovs-vsctl add-port br-int vif1 -- \
++    set interface vif1 external-ids:iface-id=p1
++
++wait_for_ports_up
++check ovn-nbctl --wait=hv sync
++
++dnl ip_src alone is not part of an IPv6 packet: all of them took one bucket.
++OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow15 dump-groups br-int | grep -F 'fields(ip_src,ipv6_src)'])
++
++OVN_CLEANUP([hv1])
++AT_CLEANUP
++])
 -- 
 2.43.0

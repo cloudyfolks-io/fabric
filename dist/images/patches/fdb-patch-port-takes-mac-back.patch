@@ -1,0 +1,118 @@
+Subject: [PATCH] fdb: let a patch port take a learned MAC back
+
+The hairpin guard of f627b7721ec2 keeps a learned MAC on its port until
+the entry was idle for 10 s.  A provider bridge learns the MAC of a VPC
+router on its uplink when the other gateway chassis announces the address
+before the router sends anything there, as happens when a restarted
+gateway node takes its gateway back.  The frames of the router then come
+from the patch port to br-int and cannot move the entry, so the bridge
+drops everything for the router for 10 s.
+
+A hairpinned frame comes back on the port which sent it, never on a patch
+port, so a patch port may move the entry.
+
+This applies to every MAC on every patch port.  On a provider bridge, a
+local pod of an underlay subnet which has no port security and sends with
+the MAC of the physical gateway takes that MAC at once, and the uplink gets
+it back only after the pod was quiet for 10 s.  Open vSwitch without the
+guard moves a MAC between any two ports at once.
+
+diff --git a/lib/mac-learning.c b/lib/mac-learning.c
+index a33d3ac..e6e5acc 100644
+--- a/lib/mac-learning.c
++++ b/lib/mac-learning.c
+@@ -491,8 +491,11 @@ is_mac_learning_update_needed(const struct mac_learning *ml,
+             return true;
+         }
+         struct ofbundle* port = mac_entry_get_port(ml, mac);
+-        if (strcmp(port->name, ((struct ofbundle*)in_port)->name)) {
+-            return false;
++        struct ofbundle* new_port = in_port;
++        if (strcmp(port->name, new_port->name)) {
++            /* A hairpinned frame comes back on the port which sent it,
++             * never on a patch port. */
++            return new_port->patch;
+         }
+         return age > 0;
+     }
+diff --git a/ofproto/ofproto-dpif.c b/ofproto/ofproto-dpif.c
+index dfc7b7a..8b3b625 100644
+--- a/ofproto/ofproto-dpif.c
++++ b/ofproto/ofproto-dpif.c
+@@ -3396,6 +3396,7 @@ bundle_add_port(struct ofbundle *bundle, ofp_port_t ofp_port,
+         }
+ 
+         port->bundle = bundle;
++        bundle->patch = netdev_vport_is_patch(port->up.netdev);
+         ovs_list_push_back(&bundle->ports, &port->bundle_node);
+         if (port->up.pp.config & OFPUTIL_PC_NO_FLOOD
+             || netdev_get_pt_mode(port->up.netdev) == NETDEV_PT_LEGACY_L3
+@@ -3488,6 +3489,7 @@ bundle_set(struct ofproto *ofproto_, void *aux,
+         bundle->bond = NULL;
+ 
+         bundle->floodable = true;
++        bundle->patch = false;
+         bundle->protected = false;
+         mbridge_register_bundle(ofproto->mbridge, bundle);
+     }
+diff --git a/ofproto/ofproto-dpif.h b/ofproto/ofproto-dpif.h
+index ec09203..0cd4c3b 100644
+--- a/ofproto/ofproto-dpif.h
++++ b/ofproto/ofproto-dpif.h
+@@ -91,6 +91,7 @@ struct ofbundle {
+ 
+     /* Status. */
+     bool floodable;          /* True if no port has OFPUTIL_PC_NO_FLOOD set. */
++    bool patch;              /* True if the member is a patch port. */
+ };
+ 
+ struct rule_dpif {
+diff --git a/tests/ofproto-dpif.at b/tests/ofproto-dpif.at
+index 70c3af1..f43cfb6 100644
+--- a/tests/ofproto-dpif.at
++++ b/tests/ofproto-dpif.at
+@@ -8172,6 +8172,44 @@ AT_CHECK_UNQUOTED([ovs-appctl fdb/show br1 | sed 's/[[0-9]]\{1,\}$/?/'], [0], [d
+ OVS_VSWITCHD_STOP
+ AT_CLEANUP
+ 
++AT_SETUP([ofproto-dpif - MAC learning hairpin guard and patch ports])
++OVS_VSWITCHD_START([set bridge br0 fail-mode=standalone \
++    -- add-br br1 -- set bridge br1 datapath-type=dummy fail-mode=standalone \
++    -- add-port br0 patch0 -- set interface patch0 type=patch options:peer=patch1 ofport_request=10 \
++    -- add-port br1 patch1 -- set interface patch1 type=patch options:peer=patch0])
++add_of_ports br0 1 2
++add_of_ports br1 3
++
++mac=50:54:00:00:00:05
++arp="eth_type(0x0806),arp(sip=192.168.0.1,tip=192.168.0.1,op=1,sha=$mac,tha=00:00:00:00:00:00)"
++send () {
++    AT_CHECK([ovs-appctl ofproto/trace ovs-dummy "in_port($1),eth(src=$mac,dst=ff:ff:ff:ff:ff:ff),$arp" -generate], [0], [ignore])
++}
++port_of_mac () {
++    ovs-appctl fdb/show br0 | awk -v mac=$mac '$3 == mac {print $1}'
++}
++
++# A gratuitous ARP of the other gateway chassis arrives on the uplink first.
++send 1
++AT_CHECK([port_of_mac], [0], [1
++])
++
++# The router moved to this chassis.  Its frames come through the patch port
++# and take the entry back at once.
++send 3
++AT_CHECK([port_of_mac], [0], [10
++])
++
++# A frame which a hairpin switch sends back does not move it to the uplink,
++# and no frame moves it between other ports.
++send 1
++send 2
++AT_CHECK([port_of_mac], [0], [10
++])
++
++OVS_VSWITCHD_STOP
++AT_CLEANUP
++
+ AT_SETUP([ofproto-dpif - MAC table overflow])
+ OVS_VSWITCHD_START(
+   [set bridge br0 fail-mode=standalone other-config:mac-table-size=10])

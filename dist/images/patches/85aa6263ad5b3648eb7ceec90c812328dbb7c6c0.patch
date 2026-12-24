@@ -7,7 +7,8 @@ Signed-off-by: zhangzujian <zhangzujian.7@gmail.com>
 ---
  northd/en-global-config.c |  5 ++++
  northd/northd.c           | 51 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 56 insertions(+)
+ tests/ovn-northd.at       | 21 +++++++++++++++++++++
+ 3 files changed, 77 insertions(+)
 
 diff --git a/northd/en-global-config.c b/northd/en-global-config.c
 index 23d559f27d..6be1991330 100644
@@ -101,3 +102,32 @@ index 4a4d75415b..fe895ea151 100644
      /* deprecated, use --event instead */
      controller_event_en = smap_get_bool(input_data->nb_options,
                                          "controller_event", false);
+diff --git a/tests/ovn-northd.at b/tests/ovn-northd.at
+index bed6070..9cd054e 100644
+--- a/tests/ovn-northd.at
++++ b/tests/ovn-northd.at
+@@ -17843,3 +17843,24 @@ check grep -q 'The ECMP route "192.168.10.0/24" contains "discard" route, the wh
+ OVN_CLEANUP_NORTHD
+ AT_CLEANUP
+ ])
++
++OVN_FOR_EACH_NORTHD_NO_HV([
++AT_SETUP([Node local DNS stays tracked with ACLs])
++ovn_start
++
++check ovn-nbctl set NB_Global . options:node_local_dns_ip="169.254.20.10,fd00::10"
++check ovn-nbctl ls-add sw0
++check ovn-nbctl lb-add lb0 10.0.0.1:80 10.0.0.2:80
++check ovn-nbctl ls-lb-add sw0 lb0
++check ovn-nbctl acl-add sw0 to-lport 1000 ip drop
++check ovn-nbctl --wait=sb acl-add sw0 from-lport 1000 ip allow-related
++
++ovn-sbctl lflow-list sw0 > lflows
++AT_CHECK([grep ls_in_pre_lb lflows | grep -c 'ip4.dst == 169.254.20.10.*action=(next;)'], [0], [1
++])
++dnl An untracked reply hits the drop ACL, so the ACL stages must track DNS.
++AT_CHECK([grep -E 'ls_(in|out)_pre_acl' lflows | grep -E '169.254.20.10|fd00::10'], [1])
++
++OVN_CLEANUP_NORTHD
++AT_CLEANUP
++])

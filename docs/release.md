@@ -24,6 +24,115 @@ run builds and pushes the new base tags before it builds the `fabric` image.
 Pull request CI builds the base image only when the base inputs change.
 Other CI runs pull the published tags with `make pull-base`.
 
+## ovs-ovn rollout
+
+A new ovs-ovn pod takes over the daemons of its node. When it crash loops,
+that node has no traffic until a good version runs, and the rollout stops
+there: the pod it replaces reports ready while the new pod exists, and a new
+pod counts as available after 30 s.
+
+Go back first, with `helm rollback` or with `helm upgrade` to a good version.
+The pre-upgrade hook skips a pod whose database does not answer. Do not delete
+the crash looping pod and do not restart its node before that. The DaemonSet
+controller then no longer counts the node against `maxSurge` and can put the
+bad version on a second node. With `ovsOvn.updateStrategy.maxSurge=0` and
+`maxUnavailable=1` the bad version stays on one node also then, but every
+upgrade stops the traffic of a node for longer, because the old pod stops
+before the new one starts.
+
+Not covered:
+
+- The rollout which installs this health check, because the running pods still
+  have the old one. Only `maxSurge=0` with `maxUnavailable=1` holds it.
+- The `ovs-ovn-dpdk` DaemonSet. Only the 30 s apply to it.
+
+## Upgrade from v1.2.9 to v1.2.10
+
+The numbers below come from kind clusters of three nodes, all of them masters,
+on a shared and busy host. OVS stays 3.5.6 and OVN stays 25.03.4 at the same
+commits, so no database schema changes.
+
+### Before
+
+- `helm upgrade` waits for the ovs-ovn rollout. It took about 45 s for each
+  node and up to three minutes for three nodes. Give `--timeout` enough time for all
+  nodes.
+- This rollout is not guarded against a new ovs-ovn pod which crash loops,
+  because the running pods have the old health check. It can reach a second
+  node. Watch the first node. `ovsOvn.updateStrategy.maxSurge=0` with
+  `maxUnavailable=1` holds a bad version on one node, with a longer traffic
+  stop on each node.
+- v1.2.9 can leave the old VLAN tag on a localnet port when the `vlan` of its
+  subnet changes, for example when the subnet goes back to a Vlan which it used
+  before. v1.2.10 moves such a port to the VLAN of its subnet when the new
+  fabric-controller starts, and the subnet loses its network if the switches or
+  the hosts still expect the old tag. Compare the `tag` of each
+  port `localnet.<subnet>` with the `id` of the Vlan of that subnet. An `id` of
+  0 means no tag, shown as `[]`.
+
+  ```bash
+  kubectl ko nbctl --columns=name,tag find logical_switch_port type=localnet
+  kubectl get subnet -o custom-columns=NAME:.metadata.name,VLAN:.spec.vlan
+  kubectl get vlan -o custom-columns=NAME:.metadata.name,ID:.spec.id
+  ```
+
+  Where they differ, make the network ready for the VLAN of the subnet, or set
+  the `vlan` of the subnet to a Vlan which has the tag of the port.
+- A NetworkPolicy rule with a port name opens nothing when the pods give that
+  name more than one port number or protocol. Give such ports one number, or
+  name the number in the policy.
+- The base allow ACLs of security groups (ARP, neighbour discovery, DHCP) move
+  from priority 2005 to 18484. A subnet ACL with a priority between 2006 and
+  18483 no longer overrides them on the ports of a security group.
+- The chart grants the rights to approve and sign certificate requests only
+  with `features.enableOvnIpsec`.
+
+### During
+
+- `helm upgrade` replaces ovn-central, fabric-controller and fabric-cni at the
+  same time, and ovs-ovn node by node.
+- A new pod can wait up to 40 s for its network while the controller restarts.
+- Long connections stopped for up to 1.9 s in two upgrades from v1.2.9.
+  Upgrades from a later build of the 1.2 line reached 3.8 s, once on every
+  connection of one node.
+- A gateway which moves to a node that still runs v1.2.9 can have the long stop
+  of v1.2.9, up to 17 s in tests. v1.2.9 also has the
+  [gateway hold](#move-the-vpc-gateways-off-a-node-before-maintenance), but a
+  planned move can stop traffic for about 7 s there.
+
+### After
+
+- With a node-local DNS address set, DNS traffic of a subnet which has a network
+  policy or another ACL goes through conntrack. v1.2.9 drops the DNS replies to
+  a pod whose policy has ingress rules.
+- An IPv6 ECMP route or policy route takes all its next hops once
+  ovn-controller runs the new version. Connections can move to another next hop
+  at that time. The next hop depends on the source address only.
+- A VPC with `bfdPort` orders the nodes of `bfd@<vpc>` by name. The active node
+  can move once at the first sync. Without a node selector the members are the
+  first three nodes by name which have an OVN chassis, so they can change too.
+
+### Way back
+
+Use `helm rollback`. A `helm upgrade` to the v1.2.9 chart runs its old
+pre-upgrade hook, which fails when the daemons of a node are down. The rollback
+took 90 s on three nodes, and long connections stopped for up to 1.9 s. While
+it runs and afterwards, the faults of v1.2.9 are back: a restarting
+ovn-controller can let denied connections through, a gateway restart can stop
+traffic for 17 s, and the node-local DNS and IPv6 ECMP faults above return.
+
+v1.2.10 sets `tag_request` on each localnet port with a VLAN tag, and v1.2.9
+does not change it. After a rollback, a new VLAN id of a Vlan, or a new `vlan`
+of a subnet, has no effect on the tag of these ports. Clear it on each of them:
+
+```bash
+kubectl ko nbctl --bare --columns=name find logical_switch_port type=localnet
+kubectl ko nbctl clear logical_switch_port localnet.<subnet> tag_request
+```
+
+A change which was made before that needs the tag set by hand:
+`kubectl ko nbctl set logical_switch_port localnet.<subnet> tag=<id>`.
+
 ## x86 E2E gate rollout
 
 1. Drain gate and dispatcher runs from the old revision, including queued
@@ -183,6 +292,13 @@ switches learn the new location at once.
   left as it is. Turning the announcement off removes only the pair above.
 - A distributed FIP is announced with its own MAC from the chassis that hosts
   its port, the same place that answers ARP for it today.
+- A provider bridge lets the patch port to `br-int` take a learned MAC back at
+  once. Another port takes a MAC over only after the entry was idle for 10 s,
+  so a frame that a hairpin switch sends back does not move it.
+- This also covers the frames of local pods on an underlay subnet, which use
+  the same patch port. A pod without port security that sends with the MAC of
+  the physical gateway takes that MAC on its node at once. Turn on port
+  security for pods that you do not trust.
 
 Check on real switches: the hardware test T9 in the datacenter readiness plan.
 
@@ -221,6 +337,48 @@ Limits:
 - Detection takes up to 1 s, then the label, the VPC sync, northd and
   ovn-controller: measure the total on real switches (S1-27 of the switch
   simulation plan).
+
+## Move the VPC gateways off a node before maintenance
+
+Move the external gateways away before you restart `ovs-ovn` on a gateway node,
+drain it or reboot it. A drain alone does not move them, and it does not stop
+`ovs-ovn`. Another external gateway node must be Ready.
+
+1. Hold the gateways off the node. Any value except `not-ready` keeps the hold
+   until you change it.
+
+   ```bash
+   kubectl label node <node> fabric.cloudyfolks.io/gateway-hold=maintenance
+   ```
+
+2. Wait until the chassis of the node lists no `cr-` port other than the ones
+   that the hold does not move (see the list below).
+
+   ```bash
+   kubectl ko sbctl show
+   ```
+
+3. Do the maintenance.
+4. Give the hold to `fabric-daemon`. It removes the label after the node has
+   been able to carry gateways for `--gateway-ready-hold` (30 s), and the
+   gateways move back.
+
+   ```bash
+   kubectl label node <node> fabric.cloudyfolks.io/gateway-hold=not-ready --overwrite
+   ```
+
+The hold does not move:
+
+- The gateways of a router port with BFD sessions (a VPC with `enableBfd`),
+  whose priorities follow those sessions. Their `cr-<vpc>-<subnet>` ports stay.
+- The BFD port of a VPC with `bfdPort`. Its `cr-bfd@<vpc>` port stays on the
+  nodes of that port: those of `bfdPort.nodeSelector`, or three nodes without
+  a selector.
+- A centralized subnet gateway of the default VPC (`gatewayNode`).
+- A distributed FIP, which its VM's node serves.
+
+A restart of `ovs-ovn` on the active gateway without the hold moves the gateway
+to another node and back.
 
 ## Cut a release
 
