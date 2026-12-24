@@ -2,27 +2,20 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
-	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	gatewayv1 "github.com/cloudyfolks-io/fabric/pkg/apis/gateway/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/addresses"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/all"
@@ -43,25 +36,13 @@ func (c *Controller) networkClientConfig() *rest.Config {
 	return cfg
 }
 
-func networkScheme() (*runtime.Scheme, error) {
-	scheme := runtime.NewScheme()
-	err := errors.Join(
-		clientgoscheme.AddToScheme(scheme),
-		fabricv1.AddToScheme(scheme),
-		netv1.AddToScheme(scheme),
-		gatewayv1.AddToScheme(scheme),
-		gwv1.Install(scheme),
-	)
-	return scheme, err
-}
-
 // restoreNetworkClaims takes the addresses that public objects hold into IPAM.
 func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	restorers := netapi.Restorers()
 	if len(restorers) == 0 {
 		return nil
 	}
-	scheme, err := networkScheme()
+	scheme, err := netapi.NewScheme()
 	if err != nil {
 		return err
 	}
@@ -75,7 +56,7 @@ func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 // startNetworkAPI runs the controllers of the public network API. Without a
 // controller that is built it starts nothing.
 func (c *Controller) startNetworkAPI(ctx context.Context) error {
-	scheme, err := networkScheme()
+	scheme, err := netapi.NewScheme()
 	if err != nil {
 		return err
 	}
