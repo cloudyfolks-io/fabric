@@ -2,6 +2,10 @@
 set -eux
 export PS4='+ $(date "+%Y-%m-%d %H:%M:%S")\011 '
 
+# the policies would refuse to delete the records
+kubectl delete --ignore-not-found validatingadmissionpolicybinding fabric-records fabric-record-name
+kubectl delete --ignore-not-found validatingadmissionpolicy fabric-records fabric-record-name
+
 kubectl delete --ignore-not-found -n kube-system ds fabric-pinger
 # ensure fabric-pinger has been deleted
 while :; do
@@ -153,7 +157,7 @@ done
 
 # wait for all pods to be deleted before deleting serviceaccount/clusterrole/clusterrolebinding
 kubectl delete --ignore-not-found sa ovn ovn-ovs fabric-cni fabric-app -n kube-system
-kubectl delete --ignore-not-found clusterrole system:ovn system:ovn-ovs system:fabric-cni system:fabric-app
+kubectl delete --ignore-not-found clusterrole system:ovn system:ovn-ovs system:fabric-cni system:fabric-app fabric-network-edit fabric-network-view
 kubectl delete --ignore-not-found clusterrolebinding ovn ovn ovn-ovs fabric-cni fabric-app
 kubectl delete --ignore-not-found rolebinding -n kube-system ovn fabric-cni fabric-app
 

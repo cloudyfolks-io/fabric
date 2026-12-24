@@ -269,6 +269,35 @@ false
 		</tr>
 	</tbody>
 </table>
+<h3>Network API</h3>
+<table>
+	<thead>
+		<th>Key</th>
+		<th>Type</th>
+		<th>Default</th>
+		<th>Description</th>
+	</thead>
+	<tbody>
+		<tr>
+			<td>api</td>
+			<td>object</td>
+			<td><pre lang="">
+"{}"
+</pre>
+</td>
+			<td>The API network.cloudyfolks.io.</td>
+		</tr>
+		<tr>
+			<td>api.lockRecords</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them.</td>
+		</tr>
+	</tbody>
+</table>
 <h3>API Network Attachment Definition configuration</h3>
 <table>
 	<thead>

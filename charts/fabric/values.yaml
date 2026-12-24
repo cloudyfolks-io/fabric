@@ -52,6 +52,13 @@ masterNodes: []
 masterNodesLabels:
   fabric/role: master
 
+# -- The API network.cloudyfolks.io.
+# @section -- Network API
+api:
+  # -- Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them.
+  # @section -- Network API
+  lockRecords: true
+
 # -- General configuration of the network created by fabric.
 # @section -- Network parameters of the CNI
 # @default -- "{}"
