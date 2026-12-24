@@ -96,6 +96,10 @@ func TestAdoption(t *testing.T) {
 	require.Equal(t, "bond1", untouched.Spec.DefaultInterface)
 	require.Empty(t, untouched.Labels)
 
+	// The Vlans of a record that the object never owned do not keep it.
+	vlan := &fabricv1.Vlan{ObjectMeta: metav1.ObjectMeta{Name: "pn-wrong-vlan"}, Spec: fabricv1.VlanSpec{ID: 6, Provider: "pn-wrong"}}
+	api.Create(t, vlan)
+	t.Cleanup(func() { require.NoError(t, client.IgnoreNotFound(api.Client.Delete(ctx, vlan))) })
 	require.NoError(t, api.Client.Delete(ctx, wrong))
 	require.Eventually(t, func() bool { return gone(api, wrong) }, wait, tick)
 	require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(untouched), untouched))

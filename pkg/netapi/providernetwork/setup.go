@@ -211,7 +211,8 @@ func (r *reconciler) delete(ctx context.Context, pn *netv1.ProviderNetwork) (rec
 	return reconcile.Result{}, client.IgnoreNotFound(r.client.Update(ctx, pn))
 }
 
-// users are the ExternalNetworks of the ProviderNetwork and, when there are none, the Vlans of its record.
+// users are the ExternalNetworks of the ProviderNetwork and, when there are none, the Vlans
+// of the record that goes with it.
 func (r *reconciler) users(ctx context.Context, pn *netv1.ProviderNetwork) ([]string, error) {
 	externals := &netv1.ExternalNetworkList{}
 	if err := r.reader.List(ctx, externals); err != nil {
@@ -225,6 +226,14 @@ func (r *reconciler) users(ctx context.Context, pn *netv1.ProviderNetwork) ([]st
 	}
 	if len(users) != 0 {
 		return users, nil
+	}
+	record := &fabricv1.ProviderNetwork{}
+	if err := r.reader.Get(ctx, types.NamespacedName{Name: RecordName(pn)}, record); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	// A refused object never owned the record, so its Vlans do not keep the object.
+	if record.Labels[netv1.LabelOwnerKind] != kind || record.Labels[netv1.LabelOwnerName] != pn.Name {
+		return nil, nil
 	}
 	vlans := &fabricv1.VlanList{}
 	if err := r.reader.List(ctx, vlans); err != nil {
