@@ -120,9 +120,11 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 	if existing != nil && foreignRecord(existing, subnet) {
 		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("the record %s belongs to another object", name)}
 	}
-	// A record without an owner is taken over only when it is the same switch.
-	if existing != nil && existing.Labels[netv1.LabelOwnerUID] == "" && !sameSwitch(existing, desired) {
-		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("the record %s has another router or other ranges", name)}
+	// A record without an owner is what runs: it is taken over only when nothing of it changes.
+	if existing != nil && existing.Labels[netv1.LabelOwnerUID] == "" {
+		if fields := adoptionChanges(existing, desired); len(fields) != 0 {
+			return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("taking over the record %s would change %s", name, strings.Join(fields, ", "))}
+		}
 	}
 	if err := r.checkRanges(ctx, cfg, subnet, network, existing != nil && sameSwitch(existing, desired)); err != nil {
 		return ctrl.Result{}, err
@@ -330,6 +332,30 @@ func foreignRecord(record *fabricv1.Subnet, subnet *netv1.Subnet) bool {
 	l := record.Labels
 	return l[netv1.LabelOwnerUID] != "" &&
 		(l[netv1.LabelOwnerKind] != kind || l[netv1.LabelOwnerNamespace] != subnet.Namespace || l[netv1.LabelOwnerName] != subnet.Name)
+}
+
+// adoptionChanges names what taking over the record would change on the running switch.
+func adoptionChanges(existing, desired *fabricv1.Subnet) []string {
+	have, want := existing.Spec, desired.Spec
+	var out []string
+	for _, field := range []struct {
+		name    string
+		changes bool
+	}{
+		{"vpc", have.Vpc != want.Vpc},
+		{"cidrBlock", have.CIDRBlock != want.CIDRBlock},
+		{"gateway", have.Gateway != want.Gateway},
+		{"excludeIps", !covered(have.ExcludeIps, want.ExcludeIps)},
+		{"enableDHCP", have.EnableDHCP != want.EnableDHCP},
+		{"dhcpV4Options", have.DHCPv4Options != want.DHCPv4Options},
+		{"dhcpV6Options", have.DHCPv6Options != want.DHCPv6Options},
+		{"mtu", have.Mtu != want.Mtu},
+	} {
+		if field.changes {
+			out = append(out, field.name)
+		}
+	}
+	return out
 }
 
 func sameSwitch(existing, desired *fabricv1.Subnet) bool {

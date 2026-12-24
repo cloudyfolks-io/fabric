@@ -36,19 +36,6 @@ type libraries struct {
 	isolated map[string]isolation
 }
 
-type isolation struct {
-	owner      netapi.Owner
-	gateways   []netip.Addr
-	exceptions netv1.IsolationExceptions
-}
-
-func (l *libraries) of(name string) (isolation, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	i, ok := l.isolated[name]
-	return i, ok
-}
-
 func (l *libraries) setup() subnet.Libraries {
 	return subnet.Libraries{
 		CheckRange: func(cidr netip.Prefix, p rangepolicy.Policy, others []rangepolicy.Named) *netapi.Refusal {
@@ -349,15 +336,43 @@ func TestAdopt(t *testing.T) {
 	h.f.SetConfig(cfg)
 	name := h.ns + "-old"
 	r := h.bedrockRecord(t, name)
+	// The record excludes less than the object, and one range in two adjacent ones.
+	r.Spec.ExcludeIps = []string{"10.0.1.1", "10.0.1.50..10.0.1.60"}
+	require.NoError(t, h.Client.Update(context.Background(), r))
 	s := adopting(h, name)
+	s.Spec.DHCP = &netv1.DHCP{Enabled: true, MTU: 1400}
+	s.Spec.ExcludeIPs = []string{"10.0.1.50..10.0.1.55", "10.0.1.56..10.0.1.70"}
 	h.Create(t, s)
 	h.engine(t, name, 1, 200)
 	h.Eventually(t, s, func() bool { return ready(s) })
 	require.Equal(t, name, s.Status.OVNName)
+	h.Eventually(t, r, func() bool { return r.Labels[netv1.LabelOwnerUID] == string(s.UID) })
 
-	// DHCP is off in the object, so what the old writer set goes.
+	// Once it is the record of the Subnet, the object decides.
+	h.update(t, s, func() { s.Spec.DHCP = nil })
 	h.Eventually(t, r, func() bool { return !r.Spec.EnableDHCP && r.Spec.DHCPv4Options == "" && r.Spec.Mtu == 0 })
-	require.Equal(t, string(s.UID), r.Labels[netv1.LabelOwnerUID])
+}
+
+func TestAdoptRefusesAChange(t *testing.T) {
+	h := start(t)
+	ctx := context.Background()
+	name := h.ns + "-old"
+	r := h.bedrockRecord(t, name)
+	r.Spec.Gateway = "10.0.1.254"
+	r.Spec.ExcludeIps = []string{"10.0.1.254", "10.0.1.50..10.0.1.60"}
+	r.Spec.DHCPv4Options = "mtu=1400,dns_server=10.0.1.53,lease_time=600"
+	require.NoError(t, h.Client.Update(ctx, r))
+	live := r.Spec
+
+	s := adopting(h, name)
+	s.Spec.ExcludeIPs = []string{"10.0.1.50..10.0.1.59"}
+	h.Create(t, s)
+	h.Eventually(t, s, func() bool { c := accepted(s); return c != nil && c.Reason == netv1.ReasonConflict })
+	require.Equal(t, "taking over the record "+name+" would change gateway, excludeIps, enableDHCP, dhcpV4Options, mtu", accepted(s).Message)
+	require.Empty(t, s.Status.OVNName)
+	h.Eventually(t, r, func() bool { return true })
+	require.Equal(t, live, r.Spec)
+	require.Empty(t, r.Labels[netv1.LabelOwnerUID])
 }
 
 func TestAdoptRefusesAnotherSwitch(t *testing.T) {

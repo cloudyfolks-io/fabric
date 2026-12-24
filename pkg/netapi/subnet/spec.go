@@ -101,17 +101,11 @@ func (r addressRange) contains(a netip.Addr) bool {
 func excludeIPs(entries []string, prefixes []netip.Prefix, gateways []netip.Addr) ([]string, error) {
 	parsed := make([]addressRange, 0, len(entries))
 	for _, entry := range entries {
-		from, to, isRange := strings.Cut(entry, "..")
-		if !isRange {
-			to = from
-		}
-		first, firstErr := netip.ParseAddr(from)
-		last, lastErr := netip.ParseAddr(to)
-		if firstErr != nil || lastErr != nil || last.Less(first) ||
-			!slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(first) && p.Contains(last) }) {
+		r, ok := parseRange(entry)
+		if !ok || !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(r.first) && p.Contains(r.last) }) {
 			return nil, fmt.Errorf("excludeIPs entry %q must be an address or an ascending range inside cidrs", entry)
 		}
-		parsed = append(parsed, addressRange{first, last})
+		parsed = append(parsed, r)
 	}
 	slices.SortFunc(parsed, func(a, b addressRange) int { return a.first.Compare(b.first) })
 	var merged []addressRange
@@ -135,6 +129,44 @@ func excludeIPs(entries []string, prefixes []netip.Prefix, gateways []netip.Addr
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// covered says whether every address of the entries of excludeIPs stays excluded by by.
+// The ranges of by may be adjacent.
+func covered(entries, by []string) bool {
+	ranges := make([]addressRange, 0, len(by))
+	for _, entry := range by {
+		if r, ok := parseRange(entry); ok {
+			ranges = append(ranges, r)
+		}
+	}
+	slices.SortFunc(ranges, func(a, b addressRange) int { return a.first.Compare(b.first) })
+	for _, entry := range entries {
+		want, ok := parseRange(entry)
+		if !ok {
+			return false
+		}
+		next := want.first
+		for _, r := range ranges {
+			if next.IsValid() && r.contains(next) {
+				next = r.last.Next()
+			}
+		}
+		if next.IsValid() && !want.last.Less(next) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRange(entry string) (addressRange, bool) {
+	from, to, isRange := strings.Cut(entry, "..")
+	if !isRange {
+		to = from
+	}
+	first, firstErr := netip.ParseAddr(from)
+	last, lastErr := netip.ParseAddr(to)
+	return addressRange{first, last}, firstErr == nil && lastErr == nil && !last.Less(first)
 }
 
 type dhcpSettings struct {
