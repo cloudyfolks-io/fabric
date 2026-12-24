@@ -2,12 +2,14 @@ package netapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -19,14 +21,32 @@ import (
 // FieldOwner is the field manager of the records.
 const FieldOwner = "fabric-netapi"
 
+// ErrRecordTaken says that a record belongs to another public object. The caller refuses
+// its object with ReasonConflict.
+var ErrRecordTaken = errors.New("the record belongs to another object")
+
 // ApplyRecord writes a record of owner with server-side apply. obj holds only what the
 // caller owns. A field of the spec that the type serialises also when empty is not sent
 // when empty, so it stays with its writer, or goes when the caller set it before.
+// A record without an owner is taken over, one of another object is ErrRecordTaken. The
+// owner is compared by name, because an object restored from a backup has another UID.
 func ApplyRecord(ctx context.Context, c client.Client, owner Owner, obj client.Object) error {
 	gvk, err := apiutil.GVKForObject(obj, c.Scheme())
 	if err != nil {
 		return err
 	}
+	current := &metav1.PartialObjectMetadata{}
+	current.SetGroupVersionKind(gvk)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	takeOver := ""
+	if l := current.Labels; l[netv1.LabelOwnerUID] == "" {
+		takeOver = current.ResourceVersion
+	} else if l[netv1.LabelOwnerKind] != owner.Kind || l[netv1.LabelOwnerNamespace] != owner.Namespace || l[netv1.LabelOwnerName] != owner.Name {
+		return fmt.Errorf("record %s %s: %w", gvk.Kind, obj.GetName(), ErrRecordTaken)
+	}
+
 	labels := map[string]string{}
 	maps.Copy(labels, obj.GetLabels())
 	labels[netv1.LabelOwnerKind] = owner.Kind
@@ -47,6 +67,10 @@ func ApplyRecord(ctx context.Context, c client.Client, owner Owner, obj client.O
 	// A typed object carries an empty status and creation time, which the caller does not own.
 	unstructured.RemoveNestedField(u.Object, "status")
 	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
+	if takeOver != "" {
+		// Of two objects that take over the same record at once, one gets a conflict.
+		u.SetResourceVersion(takeOver)
+	}
 	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership)
 }
 

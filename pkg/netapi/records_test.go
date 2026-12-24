@@ -44,6 +44,28 @@ func TestRecords(t *testing.T) {
 		require.Equal(t, "node1", got.Spec.GatewayNode)
 	})
 
+	t.Run("takes over a record without an owner, never one of another object", func(t *testing.T) {
+		record := func() *fabricv1.Vpc {
+			return &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "records-taken"}}
+		}
+		require.NoError(t, api.Client.Create(ctx, record()))
+		t.Cleanup(func() { require.NoError(t, client.IgnoreNotFound(api.Client.Delete(ctx, record()))) })
+		require.NoError(t, netapi.ApplyRecord(ctx, api.Client, owner, record()))
+
+		thief := netapi.Owner{Kind: "Subnet", Namespace: "b", Name: "s", UID: "u2"}
+		require.ErrorIs(t, netapi.ApplyRecord(ctx, api.Client, thief, record()), netapi.ErrRecordTaken)
+		got := record()
+		require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(got), got))
+		require.Equal(t, "u1", got.Labels[netv1.LabelOwnerUID])
+
+		// The same object, made again from a backup, has another UID.
+		restored := owner
+		restored.UID = "u3"
+		require.NoError(t, netapi.ApplyRecord(ctx, api.Client, restored, record()))
+		require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(got), got))
+		require.Equal(t, "u3", got.Labels[netv1.LabelOwnerUID])
+	})
+
 	t.Run("writes a Vpc without a BFD port and takes a field back", func(t *testing.T) {
 		record := func(external bool) *fabricv1.Vpc {
 			return &fabricv1.Vpc{
