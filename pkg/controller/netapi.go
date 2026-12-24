@@ -85,13 +85,12 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 	c.publicAPI = publicAPI{reader: reader, config: config}
 
 	added, err := all.Setup(mgr, &netapi.Deps{
-		NB:           c.OVNNbClient,
-		Program:      program.New(c.OVNNbClient, config),
-		Addresses:    addresses.New(c.ipam),
-		Router:       routerports.New(c.OVNNbClient, c.ipam),
-		GatewayNodes: netapi.GatewayNodes,
-		Config:       config,
-		Recorder:     c.recorder,
+		NB:        c.OVNNbClient,
+		Program:   program.New(c.OVNNbClient, config),
+		Addresses: addresses.New(c.ipam),
+		Router:    routerports.New(c.OVNNbClient, c.ipam),
+		Config:    config,
+		Recorder:  c.recorder,
 	})
 	if err != nil || added == 0 {
 		return err
