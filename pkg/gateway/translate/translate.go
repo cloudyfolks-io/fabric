@@ -28,7 +28,7 @@ type Input struct {
 	Secrets            []corev1.Secret
 	ConfigMaps         []corev1.ConfigMap
 	// Endpoints is BackendResolver.Endpoints.
-	Endpoints func(BackendKey) ([]netip.AddrPort, *netapi.Refusal)
+	Endpoints func(BackendKey) (Backends, *netapi.Refusal)
 }
 
 // Statuses is what the objects report, and the backends that the routes need.
@@ -53,10 +53,19 @@ type BackendKey struct {
 	Port               int32
 }
 
+// Backends is where Envoy reaches one BackendKey.
+type Backends struct {
+	Addresses []netip.AddrPort
+	// VPC is ir.Cluster.VPC of these addresses.
+	VPC string
+}
+
 // BackendResolver makes the backends of routes reachable for Envoy.
 type BackendResolver interface {
 	// Sync makes the given backends reachable and removes all others.
 	Sync(ctx context.Context, want []BackendKey) error
 	// Endpoints returns the addresses that Envoy must use.
-	Endpoints(k BackendKey) ([]netip.AddrPort, *netapi.Refusal)
+	Endpoints(k BackendKey) (Backends, *netapi.Refusal)
+	// Sources returns the address that the Envoy pod of the node uses for each VPC.
+	Sources(node string) map[string]netip.Addr
 }
