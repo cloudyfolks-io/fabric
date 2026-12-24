@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -78,46 +80,81 @@ func (r *reconciler) deleteRecord(ctx context.Context, record client.Object) err
 
 // users are what claims an address of the network or needs the network itself.
 func (r *reconciler) users(ctx context.Context, en *netv1.ExternalNetwork, subnet *fabricv1.Subnet) ([]string, error) {
-	var (
-		eips      netv1.ElasticIPList
-		networks  netv1.NetworkList
-		gateways  netv1.EgressGatewayList
-		externals netv1.ExternalNetworkList
-	)
-	for _, list := range []client.ObjectList{&eips, &networks, &gateways, &externals} {
-		if err := r.reader.List(ctx, list); err != nil {
-			return nil, err
-		}
+	// Only the addresses of a record that goes with the object are lost.
+	if subnet != nil && !ownedBy(subnet, en.Name) {
+		subnet = nil
 	}
-	var users []string
-	for _, e := range eips.Items {
-		if e.Status.ExternalNetwork == en.Name && len(e.Status.Addresses) != 0 {
-			users = append(users, "ElasticIP "+e.Namespace+"/"+e.Name)
-		}
+	users, err := r.claims(ctx, en, subnet)
+	if err != nil {
+		return nil, err
 	}
-	for _, n := range networks.Items {
-		if slices.ContainsFunc(n.Status.ExternalAddresses, func(a netv1.ExternalAddress) bool { return a.ExternalNetwork == en.Name }) ||
-			slices.ContainsFunc(n.Status.SharedServices, func(a netv1.SharedServicesAttachment) bool { return a.ExternalNetwork == en.Name }) {
-			users = append(users, "Network "+n.Namespace+"/"+n.Name)
-		}
-	}
-	for _, g := range gateways.Items {
-		if g.Spec.ExternalNetworkRef.Name == en.Name || g.Spec.ViaRef.Name == en.Name {
-			users = append(users, "EgressGateway "+g.Name)
-		}
+	externals := &netv1.ExternalNetworkList{}
+	if err := r.reader.List(ctx, externals); err != nil {
+		return nil, err
 	}
 	for _, o := range externals.Items {
 		if ref := o.Spec.BGPTransitRef; ref != nil && ref.Name == en.Name && o.Name != en.Name {
 			users = append(users, "ExternalNetwork "+o.Name)
 		}
 	}
-	// Ports and Services take addresses without a public object of this API.
-	if subnet != nil && ownedBy(subnet, en.Name) {
-		if used := count(subnet.Status.V4UsingIPs, subnet.Status.V6UsingIPs); used != 0 {
-			users = append(users, fmt.Sprintf("%d addresses of the Subnet %s", used, subnet.Name))
+	return users, nil
+}
+
+// claims are what holds an address of the network. Without a record there is no address
+// that a port or a Service can lose.
+func (r *reconciler) claims(ctx context.Context, en *netv1.ExternalNetwork, subnet *fabricv1.Subnet) ([]string, error) {
+	var (
+		eips     netv1.ElasticIPList
+		networks netv1.NetworkList
+		gateways netv1.EgressGatewayList
+		services corev1.ServiceList
+	)
+	for _, list := range []client.ObjectList{&eips, &networks, &gateways, &services} {
+		if err := r.reader.List(ctx, list); err != nil {
+			return nil, err
 		}
 	}
-	return users, nil
+	var claims []string
+	for _, e := range eips.Items {
+		if e.Status.ExternalNetwork == en.Name && len(e.Status.Addresses) != 0 {
+			claims = append(claims, "ElasticIP "+e.Namespace+"/"+e.Name)
+		}
+	}
+	for _, n := range networks.Items {
+		if slices.ContainsFunc(n.Status.ExternalAddresses, func(a netv1.ExternalAddress) bool { return a.ExternalNetwork == en.Name }) ||
+			slices.ContainsFunc(n.Status.SharedServices, func(a netv1.SharedServicesAttachment) bool { return a.ExternalNetwork == en.Name }) {
+			claims = append(claims, "Network "+n.Namespace+"/"+n.Name)
+		}
+	}
+	for _, g := range gateways.Items {
+		if g.Spec.ExternalNetworkRef.Name == en.Name || g.Spec.ViaRef.Name == en.Name {
+			claims = append(claims, "EgressGateway "+g.Name)
+		}
+	}
+	if subnet == nil {
+		return claims, nil
+	}
+	// A Service holds its address in IPAM only, which no count of the Subnet has.
+	cidrs := append(strings.Split(subnet.Spec.CIDRBlock, ","), en.Spec.CIDRs...)
+	for _, svc := range services.Items {
+		if svc.Spec.Type == corev1.ServiceTypeLoadBalancer &&
+			slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(i corev1.LoadBalancerIngress) bool { return contains(cidrs, i.IP) }) {
+			claims = append(claims, "Service "+svc.Namespace+"/"+svc.Name)
+		}
+	}
+	// Ports take addresses without a public object of this API.
+	if used := count(subnet.Status.V4UsingIPs, subnet.Status.V6UsingIPs); used != 0 {
+		claims = append(claims, fmt.Sprintf("%d addresses of the Subnet %s", used, subnet.Name))
+	}
+	return claims, nil
+}
+
+func contains(cidrs []string, ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && slices.ContainsFunc(cidrs, func(c string) bool {
+		prefix, err := netip.ParsePrefix(c)
+		return err == nil && prefix.Contains(addr)
+	})
 }
 
 // releaseVlans deletes the Vlans of the ExternalNetwork. One that another Subnet uses

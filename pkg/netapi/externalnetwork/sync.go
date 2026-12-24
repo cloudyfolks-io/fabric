@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +40,15 @@ func (r *reconciler) sync(ctx context.Context, en *netv1.ExternalNetwork, dryRun
 	}
 	if err := mayWrite(current, en, ranges); err != nil {
 		return err
+	}
+	if current != nil && (current.Spec.CIDRBlock != ranges.cidr || current.Spec.Gateway != ranges.gateway) {
+		claims, err := r.claims(ctx, en, current)
+		if err != nil {
+			return err
+		}
+		if len(claims) != 0 {
+			return refuse(netv1.ReasonInUse, "cidrs and gateways cannot change while in use by %s", strings.Join(claims, ", "))
+		}
 	}
 	var vlan *fabricv1.Vlan
 	writeVlan := false
@@ -149,15 +160,20 @@ func mayWrite(current *fabricv1.Subnet, en *netv1.ExternalNetwork, ranges ranges
 	if !owned(current) && (current.Spec.Default || current.Spec.CIDRBlock != ranges.cidr || (current.Spec.Vlan != "") != (en.Spec.ProviderNetworkRef != nil)) {
 		return refuse(netv1.ReasonConflict, "the Subnet %s exists and is another network", current.Name)
 	}
-	used := count(current.Status.V4UsingIPs, current.Status.V6UsingIPs)
-	if used != 0 && (current.Spec.CIDRBlock != ranges.cidr || current.Spec.Gateway != ranges.gateway) {
-		return refuse(netv1.ReasonInUse, "cidrs and gateways cannot change while %d addresses are in use", used)
-	}
 	return nil
 }
 
+// sameWiring says whether two provider networks put the same interfaces of the same nodes
+// on their bridge. Only then a Vlan of one serves the other.
+func sameWiring(a, b fabricv1.ProviderNetworkSpec) bool {
+	return a.DefaultInterface == b.DefaultInterface &&
+		equality.Semantic.DeepEqual(a.CustomInterfaces, b.CustomInterfaces) &&
+		equality.Semantic.DeepEqual(a.NodeSelector, b.NodeSelector) &&
+		equality.Semantic.DeepEqual(a.ExcludeNodes, b.ExcludeNodes)
+}
+
 // vlan returns the Vlan of the ExternalNetwork and whether to write it. One VLAN of one
-// interface has one Vlan, and a Vlan that exists never changes its provider.
+// wiring has one Vlan, and a Vlan that exists never changes its provider.
 func (r *reconciler) vlan(ctx context.Context, en *netv1.ExternalNetwork, subnet *fabricv1.Subnet, dryRun bool) (*fabricv1.Vlan, bool, error) {
 	pn := &netv1.ProviderNetwork{}
 	err := r.reader.Get(ctx, types.NamespacedName{Name: en.Spec.ProviderNetworkRef.Name}, pn)
@@ -171,14 +187,14 @@ func (r *reconciler) vlan(ctx context.Context, en *netv1.ExternalNetwork, subnet
 	if err := r.reader.List(ctx, providers); err != nil {
 		return nil, false, err
 	}
-	interfaces := map[string]string{}
+	specs := map[string]fabricv1.ProviderNetworkSpec{}
 	for _, p := range providers.Items {
-		interfaces[p.Name] = p.Spec.DefaultInterface
+		specs[p.Name] = p.Spec
 	}
 	provider := providernetwork.RecordName(pn)
-	iface, found := interfaces[provider]
+	own, found := specs[provider]
 	// A dry run adopts records that no ProviderNetwork has taken over.
-	if !found || (!dryRun && iface != pn.Spec.DefaultInterface) {
+	if !found || (!dryRun && own.DefaultInterface != pn.Spec.DefaultInterface) {
 		return nil, false, refuse(netv1.ReasonPending, "the ProviderNetwork %s is not programmed yet", pn.Name)
 	}
 
@@ -188,7 +204,7 @@ func (r *reconciler) vlan(ctx context.Context, en *netv1.ExternalNetwork, subnet
 	}
 	id := int(en.Spec.VlanID)
 	matches := func(v *fabricv1.Vlan) bool {
-		return v.Spec.ID == id && (v.Spec.Provider == provider || interfaces[v.Spec.Provider] == iface)
+		return v.Spec.ID == id && (v.Spec.Provider == provider || sameWiring(specs[v.Spec.Provider], own))
 	}
 	named := func(name string) *fabricv1.Vlan {
 		if i := slices.IndexFunc(vlans.Items, func(v fabricv1.Vlan) bool { return v.Name == name }); i >= 0 {

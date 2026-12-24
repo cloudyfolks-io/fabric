@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -125,6 +126,109 @@ func TestSharedVlan(t *testing.T) {
 
 	require.NoError(t, api.Client.Delete(ctx, second))
 	require.Eventually(t, func() bool { return gone(api, second) && gone(api, sb) && gone(api, v) }, wait, tick)
+}
+
+func TestVlanIsSharedOnlyBetweenTheSameWiring(t *testing.T) {
+	api := start(t)
+	rackA := netapitest.ProviderNetwork("wire-a")
+	rackB := netapitest.ProviderNetwork("wire-b")
+	twin := netapitest.ProviderNetwork("wire-twin")
+	for _, pn := range []*netv1.ProviderNetwork{rackA, rackB, twin} {
+		pn.Spec.DefaultInterface = "bond7"
+		pn.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"rack": "a"}}
+	}
+	rackB.Spec.NodeSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"rack": "b"}}
+	api.Create(t, rackA, rackB, twin, external("wire-net-a", "wire-a", "198.19.20.0/24", "198.19.20.1", 30))
+	first := subnet("wire-net-a")
+	api.Eventually(t, first, func() bool { return first.Spec.Vlan == "wire-net-a" })
+
+	api.Create(t, external("wire-net-b", "wire-b", "198.19.21.0/24", "198.19.21.1", 30))
+	other := subnet("wire-net-b")
+	api.Eventually(t, other, func() bool { return other.Spec.Vlan != "" })
+	require.Equal(t, "wire-net-b", other.Spec.Vlan)
+	v := vlan("wire-net-b")
+	get(t, api, v)
+	require.Equal(t, "wire-b", v.Spec.Provider)
+
+	api.Create(t, external("wire-net-t", "wire-twin", "198.19.22.0/24", "198.19.22.1", 30))
+	same := subnet("wire-net-t")
+	api.Eventually(t, same, func() bool { return same.Spec.Vlan != "" })
+	require.Equal(t, "wire-net-a", same.Spec.Vlan)
+}
+
+func loadBalancer(t *testing.T, api *netapitest.API, ns, name, ip string) *corev1.Service {
+	t.Helper()
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, Ports: []corev1.ServicePort{{Port: 80}}},
+	}
+	api.Create(t, svc)
+	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: ip}}
+	require.NoError(t, api.Client.Status().Update(context.Background(), svc))
+	return svc
+}
+
+func TestRangesStayWhileAddressesAreClaimed(t *testing.T) {
+	ctx := context.Background()
+	api := start(t)
+	ns := api.Namespace(t)
+	en := external("chg-net", "chg-pn", "198.19.23.0/24", "198.19.23.1", 31)
+	api.Create(t, netapitest.ProviderNetwork("chg-pn"), en)
+	s := subnet("chg-net")
+	api.Eventually(t, s, func() bool { return s.Spec.CIDRBlock != "" })
+	eip := netapitest.ElasticIP(ns, "e")
+	api.Create(t, eip)
+	eip.Status.ExternalNetwork, eip.Status.Addresses = "chg-net", []string{"198.19.23.5"}
+	require.NoError(t, api.Client.Status().Update(ctx, eip))
+	svc := loadBalancer(t, api, ns, "lb", "198.19.23.10")
+
+	get(t, api, en)
+	en.Spec.CIDRs, en.Spec.Gateways = []string{"198.19.24.0/24"}, []string{"198.19.24.1"}
+	require.NoError(t, api.Client.Update(ctx, en))
+	api.Eventually(t, en, reason(en, netv1.ConditionAccepted, netv1.ReasonInUse))
+	require.Equal(t, "cidrs and gateways cannot change while in use by ElasticIP "+ns+"/e, Service "+ns+"/lb",
+		meta.FindStatusCondition(en.Status.Conditions, netv1.ConditionAccepted).Message)
+	get(t, api, s)
+	require.Equal(t, "198.19.23.0/24", s.Spec.CIDRBlock)
+
+	require.NoError(t, api.Client.Delete(ctx, eip))
+	require.NoError(t, api.Client.Delete(ctx, svc))
+	// Nothing watches Services, so a change of the object asks again.
+	get(t, api, en)
+	en.Spec.ExcludeIPs = []string{"198.19.24.9"}
+	require.NoError(t, api.Client.Update(ctx, en))
+	api.Eventually(t, s, func() bool { return s.Spec.CIDRBlock == "198.19.24.0/24" })
+}
+
+func TestDeletionWaitsForServices(t *testing.T) {
+	ctx := context.Background()
+	api := start(t)
+	ns := api.Namespace(t)
+	en := external("svc-net", "svc-pn", "198.19.25.0/24", "198.19.25.1", 32)
+	api.Create(t, netapitest.ProviderNetwork("svc-pn"), en)
+	s := subnet("svc-net")
+	api.Eventually(t, s, func() bool { return s.Spec.CIDRBlock != "" })
+	svc := loadBalancer(t, api, ns, "lb", "198.19.25.10")
+	loadBalancer(t, api, ns, "elsewhere", "198.19.26.10")
+
+	// An object that does not own the record takes no address with it.
+	refused := external("svc-other", "svc-pn", "198.19.25.0/24", "198.19.25.1", 33)
+	refused.Annotations = map[string]string{netv1.AnnotationRecordName: "svc-net"}
+	api.Create(t, refused)
+	api.Eventually(t, refused, func() bool { return meta.IsStatusConditionFalse(refused.Status.Conditions, netv1.ConditionAccepted) })
+	require.NoError(t, api.Client.Delete(ctx, refused))
+	require.Eventually(t, func() bool { return gone(api, refused) }, wait, tick)
+
+	require.NoError(t, api.Client.Delete(ctx, en))
+	api.Eventually(t, en, func() bool {
+		c := meta.FindStatusCondition(en.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonInUse && c.Message == "waits for Service "+ns+"/lb"
+	})
+	get(t, api, s)
+	require.True(t, s.DeletionTimestamp.IsZero())
+
+	require.NoError(t, api.Client.Delete(ctx, svc))
+	require.Eventually(t, func() bool { return gone(api, en) && gone(api, s) }, wait, tick)
 }
 
 // What the region has: a Vlan and a Subnet with acls, made by another writer.
