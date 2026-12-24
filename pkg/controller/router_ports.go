@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -118,8 +119,12 @@ func (c *Controller) ensureVpcExternalPorts(vpc *fabricv1.Vpc) error {
 		if !known {
 			continue
 		}
+		// A claim that fails does so on every retry, and must not stop the steps that
+		// move the gateway.
 		if err := c.claimRouterPort(vpc.Name+"-"+subnet, subnet, port.IP, port.MAC); err != nil {
-			return err
+			klog.Error(err)
+			c.recorder.Event(vpc, corev1.EventTypeWarning, "ClaimRouterPortFailed", err.Error())
+			continue
 		}
 		if err := c.recordVpcExternalPort(vpc.Name, port); err != nil {
 			return err

@@ -120,7 +120,13 @@ func (c *Controller) handleDelVpc(vpc *fabricv1.Vpc) error {
 		return err
 	}
 
-	for _, subnet := range vpc.Status.ExtraExternalSubnets {
+	extra := slices.Clone(vpc.Status.ExtraExternalSubnets)
+	for _, port := range vpc.Status.ExternalPorts {
+		if port.Subnet != c.config.ExternalGatewaySwitch && !slices.Contains(extra, port.Subnet) {
+			extra = append(extra, port.Subnet)
+		}
+	}
+	for _, subnet := range extra {
 		klog.Infof("disconnect external network %s to vpc %s", subnet, vpc.Name)
 		if err := c.handleDelVpcExternalSubnet(vpc.Name, subnet); err != nil {
 			klog.Error(err)
@@ -534,7 +540,7 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		}
 	}
 
-	if vpc.Spec.EnableExternal || vpc.Status.EnableExternal {
+	if vpcHasExternal(cachedVpc) {
 		if err = c.handleUpdateVpcExternal(cachedVpc, externalSubnetExist, externalSubnetGW); err != nil {
 			klog.Errorf("failed to handle update external subnet for vpc %s, %v", key, err)
 			return err

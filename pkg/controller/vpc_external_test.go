@@ -274,3 +274,78 @@ func TestReconcileRouterPortGateways(t *testing.T) {
 
 	fc.fakeController.reconcileRouterPortGateways()
 }
+
+func TestAFailedConnectIsGivenBack(t *testing.T) {
+	stored := []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}
+	for name, extra := range map[string][]string{"extra subnet": {"public"}, "default subnet": nil} {
+		t.Run(name, func(t *testing.T) {
+			vpc := &fabricv1.Vpc{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
+				Spec:       fabricv1.VpcSpec{ExtraExternalSubnets: extra},
+				Status:     fabricv1.VpcStatus{ExternalPorts: stored},
+			}
+			defaultSubnet := "other"
+			if extra == nil {
+				defaultSubnet = "public"
+			}
+
+			connect, disconnect := planVpcExternalSubnetChanges(vpc, defaultSubnet, true, false)
+
+			require.Empty(t, connect)
+			require.Equal(t, []string{"public"}, disconnect)
+			require.True(t, vpcHasExternal(vpc))
+		})
+	}
+}
+
+func TestDelVpcReleasesThePortOfAFailedConnect(t *testing.T) {
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
+		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
+	}
+	fc := newExternalPortController(t, vpc)
+	c := fc.fakeController
+	c.vpcKeyMutex = keymutex.NewHashed(1)
+	c.vpcLastPoliciesMap = xsync.NewMap[string, string]()
+	c.config.ExternalGatewaySwitch = "external"
+	_, _, _, err := c.ipam.GetStaticAddress("vpc1-public", "vpc1-public", "192.0.2.66", nil, "public", true)
+	require.NoError(t, err)
+	ovn := fc.mockOvnClient
+	ovn.EXPECT().RemoveLogicalPatchPort(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+	ovn.EXPECT().DeleteBFDByDstIP(gomock.Any(), "").Return(nil).Times(2)
+	ovn.EXPECT().DeleteLogicalRouter(gomock.Any()).Return(nil)
+	ovn.EXPECT().ListAddressSets(gomock.Any()).Return(nil, nil).AnyTimes()
+	ovn.EXPECT().DeleteAddressSets(gomock.Any()).Return(nil).AnyTimes()
+
+	require.NoError(t, c.handleDelVpc(vpc))
+
+	require.Empty(t, c.ipam.GetPodAddress("vpc1-public"))
+}
+
+// The status update of a deleted Vpc finds no object, so the release queues the subnet itself.
+func TestDelVpcExternalSubnetUpdatesTheSubnetOfADeletedVpc(t *testing.T) {
+	fc := newExternalPortController(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}})
+	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().RemoveLogicalPatchPort("public-gone", "gone-public").Return(nil)
+	fc.mockOvnClient.EXPECT().DeleteBFDByDstIP("gone-public", "").Return(nil)
+
+	require.NoError(t, c.handleDelVpcExternalSubnet("gone", "public"))
+
+	require.Equal(t, 1, c.updateSubnetStatusQueue.Len())
+}
+
+// An address that cannot be claimed must not stop the sync, which moves the gateway.
+func TestEnsureVpcExternalPortsGoesOnAfterAFailedClaim(t *testing.T) {
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
+		Spec:       fabricv1.VpcSpec{EnableExternal: true, ExtraExternalSubnets: []string{"public"}},
+	}
+	fc := newExternalPortController(t, vpc)
+	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc1-public", true).
+		Return(&ovnnb.LogicalRouterPort{Name: "vpc1-public", MAC: externalPortMAC, Networks: []string{"198.51.100.5/24"}}, nil)
+
+	require.NoError(t, c.ensureVpcExternalPorts(vpc))
+
+	require.Empty(t, storedExternalPorts(t, c, "vpc1"))
+}

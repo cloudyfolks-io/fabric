@@ -16,7 +16,7 @@ import (
 )
 
 func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, defaultExternalSubnetExist bool, externalSubnetGW string) error {
-	if !vpc.Spec.EnableExternal && !vpc.Status.EnableExternal {
+	if !vpcHasExternal(vpc) {
 		return nil
 	}
 
@@ -77,6 +77,12 @@ func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, defaultExternalS
 		return err
 	}
 	return nil
+}
+
+// vpcHasExternal is true for a router that wants, has or still has to give back a port on
+// an external subnet. A connect that failed leaves only the port in the status.
+func vpcHasExternal(vpc *fabricv1.Vpc) bool {
+	return vpc.Spec.EnableExternal || vpc.Status.EnableExternal || len(vpc.Status.ExternalPorts) != 0
 }
 
 func vpcExternalSubnets(vpc *fabricv1.Vpc, defaultSubnet string) []string {
@@ -315,6 +321,12 @@ func planVpcExternalSubnetChanges(vpc *fabricv1.Vpc, defaultSubnet string, defau
 			disconnect = append(disconnect, subnet)
 		}
 	}
+	for _, port := range vpc.Status.ExternalPorts {
+		wanted := slices.Contains(wantExtra, port.Subnet) || (wantDefault && port.Subnet == defaultSubnet)
+		if !wanted && !slices.Contains(disconnect, port.Subnet) {
+			disconnect = append(disconnect, port.Subnet)
+		}
+	}
 	return connect, disconnect
 }
 
@@ -394,6 +406,8 @@ func (c *Controller) handleDelVpcExternalSubnet(key, subnet string) error {
 		return err
 	}
 	c.ipam.ReleaseAddressByPod(lrpName, subnet)
+	// the Vpc may be gone, and then its status update queues nothing
+	c.updateSubnetStatusQueue.Add(subnet)
 	if err := c.removeVpcExternalPort(key, subnet); err != nil {
 		klog.Errorf("failed to remove external port %s from vpc %s, %v", subnet, key, err)
 		return err
