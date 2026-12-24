@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -95,14 +96,20 @@ func (c *Controller) getHealthCheckVip(subnetName, frontendIP string) (string, e
 }
 
 // releaseHealthCheckSource frees the source of a deleting subnet, which would otherwise
-// keep its finalizer for ever.
+// keep its finalizer for ever. The Vip that is named like the subnet held the source before.
 func (c *Controller) releaseHealthCheckSource(name string) error {
 	subnets := c.config.FabricClient.FabricV1().Subnets()
 	subnet, err := subnets.Get(context.Background(), name, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
-	if subnet.Annotations[util.HealthCheckSourceAnnotation] == "" {
+	recorded := subnet.Annotations[util.HealthCheckSourceAnnotation] != ""
+	_, err = c.virtualIpsLister.Get(name)
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	vipHolds := err == nil && c.vipHolds(name, name)
+	if !recorded && !vipHolds {
 		return nil
 	}
 	checks, err := c.OVNNbClient.ListLoadBalancerHealthChecks(func(check *ovnnb.LoadBalancerHealthCheck) bool {
@@ -116,10 +123,15 @@ func (c *Controller) releaseHealthCheckSource(name string) error {
 		c.addOrUpdateSubnetQueue.AddAfter(name, time.Minute)
 		return nil
 	}
-	if err = util.PatchAnnotations(subnets, name, util.KVPatch{util.HealthCheckSourceAnnotation: nil}); err != nil {
-		return err
+	if recorded {
+		if err = util.PatchAnnotations(subnets, name, util.KVPatch{util.HealthCheckSourceAnnotation: nil}); err != nil {
+			return err
+		}
+		c.ipam.ReleaseAddressByPod(healthCheckSourceKey(name), name)
 	}
-	c.ipam.ReleaseAddressByPod(healthCheckSourceKey(name), name)
+	if vipHolds {
+		c.ipam.ReleaseAddressByPod(name, name)
+	}
 	c.updateSubnetStatusQueue.AddAfter(name, 300*time.Millisecond)
 	return nil
 }

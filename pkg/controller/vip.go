@@ -3,13 +3,17 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ipam"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -97,6 +101,44 @@ func (c *Controller) holdVipByName(name string) error {
 	}
 	c.holdVip(vip)
 	return nil
+}
+
+// vipHolds tells whether the Vip of this name holds an address of the subnet under its own
+// name. A pod that takes a Vip, or the health check source, takes over its claim.
+func (c *Controller) vipHolds(name, subnet string) bool {
+	return slices.ContainsFunc(c.ipam.GetPodAddress(name), func(a *ipam.SubnetAddress) bool { return a.Subnet.Name == subnet })
+}
+
+func (c *Controller) vipsHolding(subnet string) (int, error) {
+	vips, err := c.virtualIpsLister.List(labels.Everything())
+	if err != nil {
+		return 0, fmt.Errorf("list vips: %w", err)
+	}
+	count := 0
+	for _, vip := range vips {
+		if c.vipHolds(vip.Name, subnet) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// releaseDeletedVip is all that the engine does for a Vip that goes away.
+func (c *Controller) releaseDeletedVip(obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	vip, ok := obj.(*fabricv1.Vip)
+	if !ok {
+		klog.Warningf("unexpected object type: %T", obj)
+		return
+	}
+	// without a subnet the release would reach every claim of this name
+	if vip.Spec.Subnet == "" {
+		return
+	}
+	c.ipam.ReleaseAddressByPod(vip.Name, vip.Spec.Subnet)
+	c.updateSubnetStatusQueue.Add(vip.Spec.Subnet)
 }
 
 // acquireVipAddress gives the pod the addresses of the Vip that its annotation names.

@@ -4,15 +4,18 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
@@ -43,6 +46,14 @@ func claimFixture(t *testing.T, subnet *fabricv1.Subnet, vips ...*fabricv1.Vip) 
 	require.NoError(t, err)
 	c := fc.fakeController
 	c.config.DynamicClient = vipObjects(t, vips...)
+	for _, vip := range vips {
+		_, err := c.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip.DeepCopy(), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool {
+		cached, err := c.virtualIpsLister.List(labels.Everything())
+		return err == nil && len(cached) == len(vips)
+	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps))
 	return fc
 }
@@ -144,6 +155,47 @@ func TestSubnetStatusCountsTheHealthCheckSource(t *testing.T) {
 	users, err := c.subnetUsersBesidesGatewayPorts(tenantSubnet(map[string]string{util.HealthCheckSourceAnnotation: "10.0.0.9"}))
 	require.NoError(t, err)
 	require.True(t, users.EqualInt64(1))
+}
+
+func deletingSubnet(annotations map[string]string) *fabricv1.Subnet {
+	subnet := tenantSubnet(annotations)
+	subnet.DeletionTimestamp = new(metav1.Now())
+	subnet.Finalizers = []string{util.FabricControllerFinalizer}
+	return subnet
+}
+
+func TestADeletingSubnetWaitsForTheVipsThatHoldAnAddress(t *testing.T) {
+	vip := probeVip("db-vip", "10.0.0.50")
+	c := claimFixture(t, deletingSubnet(nil), vip).fakeController
+	require.NoError(t, c.InitIPAM())
+
+	subnet, err := c.calcSubnetStatusIP(deletingSubnet(nil))
+	require.NoError(t, err)
+	require.True(t, subnet.Status.V4UsingIPs.EqualInt64(1))
+	require.False(t, readyToRemoveFinalizer(subnet))
+	require.NoError(t, c.releaseDeletingSubnetAddresses(subnet))
+	require.Equal(t, []string{"10.0.0.50"}, heldAddresses(c, "db-vip"))
+
+	for c.updateSubnetStatusQueue.Len() > 0 {
+		item, _ := c.updateSubnetStatusQueue.Get()
+		c.updateSubnetStatusQueue.Done(item)
+	}
+	c.releaseDeletedVip(cache.DeletedFinalStateUnknown{Obj: vip})
+	require.Empty(t, heldAddresses(c, "db-vip"))
+	require.Equal(t, 1, c.updateSubnetStatusQueue.Len())
+	users, err := c.subnetUsersBesidesGatewayPorts(deletingSubnet(nil))
+	require.NoError(t, err)
+	require.True(t, users.EqualInt64(0))
+}
+
+func TestDeletingSubnetReleasesTheVipNamedLikeIt(t *testing.T) {
+	fc := claimFixture(t, deletingSubnet(nil), probeVip(claimSubnet, "10.0.0.77"))
+	c := fc.fakeController
+	require.NoError(t, c.InitIPAM())
+	fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
+
+	require.NoError(t, c.releaseDeletingSubnetAddresses(deletingSubnet(nil)))
+	require.Empty(t, heldAddresses(c, claimSubnet))
 }
 
 func TestDeletingSubnetReleasesItsHealthCheckSource(t *testing.T) {

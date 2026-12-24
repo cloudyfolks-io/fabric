@@ -801,6 +801,12 @@ func Run(ctx context.Context, config *Configuration) {
 		util.LogFatalAndExit(err, "failed to add security group event handler")
 	}
 
+	if _, err = virtualIPInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		DeleteFunc: controller.releaseDeletedVip,
+	}); err != nil {
+		util.LogFatalAndExit(err, "failed to add vip event handler")
+	}
+
 	if _, err = ovnEipInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    controller.enqueueAddOvnEip,
 		UpdateFunc: controller.enqueueUpdateOvnEip,
