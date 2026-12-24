@@ -43,7 +43,7 @@ class FastPathTest(unittest.TestCase):
         self.assertEqual(workflow.count('if [ "$CI_MEMORY_CHECK" = true ]; then'), 6)
         self.assertIn("CI_MEMORY_CHECK: ${{ github.event_name == 'schedule' }}", workflow)
         self.assertIn("sourceSHA: ${{ steps.source.outputs.sha }}", workflow)
-        self.assertEqual(workflow.count("*restore-e2e-binaries"), 18)
+        self.assertEqual(workflow.count("*restore-e2e-binaries"), 19)
 
     def test_temporary_x86_artifacts_expire_after_one_day(self):
         import re
@@ -250,7 +250,7 @@ runs:
         self.assertIn("path: test/e2e/source", checkout)
         base_suites = {name: job for name, job in jobs.items()
                        if name != "build-e2e-binaries" and "working-directory: ${{ env.E2E_DIR }}" in job}
-        self.assertEqual(len(base_suites), 21)
+        self.assertEqual(len(base_suites), 22)
         source_only = set()
         for name, job in base_suites.items():
             with self.subTest(name=name):

@@ -81,6 +81,7 @@ e2e-build:
 	$(GINKGO_E2E_BUILD) ./test/e2e/single-replica
 	$(GINKGO_E2E_BUILD) ./test/e2e/kamaji
 	$(GINKGO_E2E_BUILD) ./test/e2e/ipsec
+	$(GINKGO_E2E_BUILD) ./test/e2e/network
 
 .PHONY: k8s-conformance-e2e
 k8s-conformance-e2e:
@@ -180,6 +181,17 @@ vpc-dynamic-routing-e2e:
 	E2E_IP_FAMILY=$(E2E_IP_FAMILY) \
 	$(GINKGO_E2E_RUN_PARALLEL) --timeout=30m --fail-on-empty \
 		--focus=CNI:fabric ./test/e2e/vpc-dynamic-routing/vpc-dynamic-routing.test -- $(TEST_BIN_ARGS)
+
+.PHONY: fabric-network-e2e
+fabric-network-e2e:
+	$(call kind_load_image,fabric,quay.io/frrouting/frr:10.7.0,1)
+	$(call kind_load_image,fabric,$(AGNHOST_IMAGE),1)
+	$(GINKGO_E2E_BUILD) ./test/e2e/network
+	E2E_BRANCH=$(E2E_BRANCH) \
+	E2E_IP_FAMILY=ipv4 \
+	E2E_NETWORK_MODE=overlay \
+	$(GINKGO_E2E_RUN_PARALLEL) --timeout=40m --fail-on-empty \
+		--focus=CNI:fabric ./test/e2e/network/network.test -- $(TEST_BIN_ARGS)
 
 .PHONY: ovn-vpc-nat-gw-conformance-e2e
 ovn-vpc-nat-gw-conformance-e2e:
