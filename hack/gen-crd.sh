@@ -11,6 +11,9 @@ mkdir -p ./yamls/gen
 rm -f ./yamls/gen/*.yaml
 
 "${CONTROLLER_GEN_BIN}" crd:allowDangerousTypes=true paths=./pkg/apis/fabric/v1 output:crd:artifacts:config=./yamls/gen
+# The public network API is a module of its own.
+(cd api && "${CONTROLLER_GEN_BIN}" crd paths=./network/v1 output:crd:artifacts:config=../yamls/gen)
+"${CONTROLLER_GEN_BIN}" crd paths=./pkg/apis/gateway/v1 output:crd:artifacts:config=./yamls/gen
 
 GEN_DIR="yamls/gen"
 BUNDLE_FILE="yamls/gen/fabric-crd.yaml"

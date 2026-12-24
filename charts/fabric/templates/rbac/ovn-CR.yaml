@@ -8,6 +8,19 @@ metadata:
   name: system:ovn
 rules:
   - apiGroups:
+      - "network.cloudyfolks.io"
+      - "gateway.network.cloudyfolks.io"
+    resources:
+      - "*"
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
       - "fabric.cloudyfolks.io"
     resources:
       - vpcs
