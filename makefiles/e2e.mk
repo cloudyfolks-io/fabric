@@ -11,34 +11,11 @@ E2E_CILIUM_CHAINING = $(shell echo $${E2E_CILIUM_CHAINING:-false})
 PAUSE_IMAGE = ghcr.io/kubeovn/pause:3.9
 AGNHOST_IMAGE = ghcr.io/kubeovn/agnhost:2.47
 
-K8S_CONFORMANCE_E2E_FOCUS = "sig-network.*Conformance" "sig-network.*Feature:NoSNAT"
+K8S_CONFORMANCE_E2E_FOCUS = "sig-network.*Conformance" "sig-network.*Feature:NoSNAT" "sig-network.*Networking.*Feature:SCTPConnectivity"
 K8S_CONFORMANCE_E2E_SKIP =
 K8S_NETPOL_E2E_FOCUS = "sig-network.*Feature:NetworkPolicy"
 K8S_NETPOL_E2E_SKIP = "sig-network.*NetworkPolicyLegacy"
 K8S_NETPOL_LEGACY_E2E_FOCUS = "sig-network.*NetworkPolicyLegacy"
-
-VER_MAJOR = 999
-VER_MINOR = 999
-
-ifeq ($(shell echo $(E2E_BRANCH) | grep -o ^release-),release-)
-VERSION_NUM = $(subst release-,,$(E2E_BRANCH))
-VER_MAJOR = $(shell echo $(VERSION_NUM) | cut -f1 -d.)
-VER_MINOR = $(shell echo $(VERSION_NUM) | cut -f2 -d.)
-ifeq ($(shell test $(VER_MAJOR) -lt 1 -o \( $(VER_MAJOR) -eq 1 -a $(VER_MINOR) -lt 14 \) && echo true),true)
-K8S_CONFORMANCE_E2E_SKIP += "sig-network.*EndpointSlice"
-endif
-ifeq ($(shell test $(VER_MAJOR) -lt 1 -o \( $(VER_MAJOR) -eq 1 -a $(VER_MINOR) -lt 13 \) && echo true),true)
-K8S_CONFORMANCE_E2E_SKIP += "sig-network.*ServiceCIDR and IPAddress API"
-endif
-ifeq ($(shell test $(VER_MAJOR) -lt 1 -o \( $(VER_MAJOR) -eq 1 -a $(VER_MINOR) -lt 12 \) && echo true),true)
-K8S_CONFORMANCE_E2E_SKIP += "sig-network.*Services.*session affinity"
-K8S_CONFORMANCE_E2E_SKIP += "sig-network.*Feature:SCTPConnectivity"
-else
-K8S_CONFORMANCE_E2E_FOCUS += "sig-network.*Networking.*Feature:SCTPConnectivity"
-endif
-else
-K8S_CONFORMANCE_E2E_FOCUS += "sig-network.*Networking.*Feature:SCTPConnectivity"
-endif
 
 ifneq ($(E2E_IP_FAMILY),ipv6)
 K8S_CONFORMANCE_E2E_FOCUS += "sig-network.*Feature:Networking-IPv4"
@@ -57,10 +34,6 @@ ifeq ($(E2E_CILIUM_CHAINING),true)
 # This means that when defining services, the targetPort MUST equal the port,
 # otherwise the packet will be dropped.
 K8S_CONFORMANCE_E2E_SKIP += "sig-network.*Networking.*Feature:SCTPConnectivity"
-ifeq ($(shell test $(VER_MAJOR) -lt 1 -o \( $(VER_MAJOR) -eq 1 -a $(VER_MINOR) -lt 14 \) && echo true),true)
-# https://github.com/cilium/cilium/issues/9207
-K8S_CONFORMANCE_E2E_SKIP += "sig-network.*Services.*should serve endpoints on same port and different protocols"
-endif
 endif
 
 GINKGO_OUTPUT_OPT =

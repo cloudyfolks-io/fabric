@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 	"time"
 
 	nad "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
@@ -83,16 +82,9 @@ func (f *Framework) parseEnv() {
 	f.ClusterIPFamily = os.Getenv("E2E_IP_FAMILY")
 	f.ClusterNetworkMode = os.Getenv("E2E_NETWORK_MODE")
 
-	envBranch := os.Getenv("E2E_BRANCH")
-	if !strings.HasPrefix(envBranch, "release-") {
-		f.FabricVersion = versionutil.MustParseMajorMinor("999.999")
-	} else {
-		var err error
-		if f.FabricVersion, err = versionutil.ParseMajorMinor(strings.TrimPrefix(envBranch, "release-")); err != nil {
-			defer ginkgo.GinkgoRecover()
-			ginkgo.Fail(fmt.Sprintf("Failed to parse fabric version %q", envBranch))
-		}
-	}
+	// The version checks of the tests name releases of Kube-OVN. Every branch of
+	// Fabric starts from one that has all of it, and holds its own tests.
+	f.FabricVersion = versionutil.MustParseMajorMinor("999.999")
 }
 
 func dumpEvents(ctx context.Context, f *framework.Framework, namespace string) {
