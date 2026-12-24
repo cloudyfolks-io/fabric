@@ -18,6 +18,8 @@ type Rule struct {
 
 // Sync makes the forwards of the owner exactly these. The load balancers named by replaces
 // are removed in the same transaction.
+//
+//nolint:revive // the names are the contract of the stub
 func Sync(_ ovs.NbClient, _ netapi.Owner, router string, external netip.Addr, rules []Rule, replaces []string) error {
 	return netapi.NotBuilt("portforward.Sync")
 }

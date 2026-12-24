@@ -3,6 +3,7 @@ package nic
 
 import (
 	"fmt"
+	"strconv"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
@@ -33,7 +34,7 @@ func Annotations(provider string, r Result) map[string]any {
 		if rate == 0 {
 			return nil
 		}
-		return fmt.Sprint(rate)
+		return strconv.Itoa(int(rate))
 	}
 	return map[string]any{
 		fmt.Sprintf(util.EffectiveIngressRateAnnotationTemplate, provider): annotation(r.Effective.Ingress),

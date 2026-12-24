@@ -3,6 +3,7 @@ package netapi
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -24,9 +25,7 @@ func ApplyRecord(ctx context.Context, c client.Client, owner Owner, obj client.O
 		return err
 	}
 	labels := map[string]string{}
-	for k, v := range obj.GetLabels() {
-		labels[k] = v
-	}
+	maps.Copy(labels, obj.GetLabels())
 	labels[netv1.LabelOwnerKind] = owner.Kind
 	labels[netv1.LabelOwnerNamespace] = owner.Namespace
 	labels[netv1.LabelOwnerName] = owner.Name
