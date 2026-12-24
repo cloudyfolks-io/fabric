@@ -662,6 +662,9 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 		podNet.Subnet = subnet
 		admitted, err := c.admitPodNet(pod, podNet)
 		if err != nil {
+			// A refused pod holds no address of the Subnet, or it could use up another tenant's.
+			c.ipam.ReleaseAddressByNic(cache.NewObjectName(namespace, podName).String(),
+				ovs.PodNameToPortName(podName, namespace, podNet.ProviderName), subnet.Name)
 			recordFailure("admitPodNet", err)
 			return nil, err
 		}
