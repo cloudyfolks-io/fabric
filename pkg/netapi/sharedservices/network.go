@@ -182,8 +182,7 @@ func (r *networkReconciler) identity(ctx context.Context, n *netv1.Network, ext 
 		}
 		return legs, nil
 	}
-	// A duplicate stays until there is an identity that replaces it.
-	// The condition says that the network is closed between its members and that its
+	// A duplicate stays until there is an identity that replaces it. The condition says that the network is closed between its members and that its
 	// ranges can be used.
 	ready := meta.FindStatusCondition(ext.Status.Conditions, netv1.ConditionSharedServicesReady)
 	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != ext.Generation {
