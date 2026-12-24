@@ -17,7 +17,8 @@ const steps = `
    changed since this plan.
 2. Stop the old fabric-controller: scale its Deployment to 0. Nothing moves the network
    from here on. Running workloads keep their connections.
-3. Upgrade the CRDs. Keep the CRDs of the old kinds.
+3. Upgrade the CRDs. Keep the CRDs of the old kinds and their objects: check that the
+   installer does not remove a CRD that left its chart.
 4. Set ` + "`dry-run: \"true\"`" + ` in the ConfigMap kube-system/fabric-network-config.
 5. Apply this plan: ` + "`netconvert apply -plan DIR -dry-run`" + `, then without -dry-run.
 6. Start the new fabric-controller. It is in dry run. Read its log: it must not delete or
