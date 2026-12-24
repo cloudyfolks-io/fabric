@@ -69,7 +69,7 @@ func WithMonitors(m Monitors) Option {
 
 // New returns the Programmer over the northbound database.
 func New(nb ovs.NbClient, config func() netapi.Config, options ...Option) netapi.Programmer {
-	// Every client of pkg/ovs is one; a nil client of a test that programs nothing is not.
+	// The client of pkg/ovs is a database; with a mock, Apply says that there is none.
 	db, _ := nb.(database)
 	p := &programmer{db: db, config: config}
 	for _, option := range options {
