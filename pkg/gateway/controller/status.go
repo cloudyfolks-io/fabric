@@ -123,41 +123,45 @@ func conditions(current, desired []metav1.Condition) []metav1.Condition {
 }
 
 func parents(current, desired []gwv1.RouteParentStatus) []gwv1.RouteParentStatus {
-	out := []gwv1.RouteParentStatus{}
-	for _, p := range current {
-		if p.ControllerName != gateway.ControllerName {
-			out = append(out, p)
-		}
-	}
-	for _, p := range desired {
-		var was []metav1.Condition
-		if i := slices.IndexFunc(current, func(o gwv1.RouteParentStatus) bool {
-			return o.ControllerName == gateway.ControllerName && reflect.DeepEqual(o.ParentRef, p.ParentRef)
-		}); i >= 0 {
-			was = current[i].Conditions
-		}
-		p.Conditions = conditions(was, p.Conditions)
-		out = append(out, p)
-	}
-	return out
+	return merge(current, desired,
+		func(p *gwv1.RouteParentStatus) (gwv1.GatewayController, gwv1.ParentReference, *[]metav1.Condition) {
+			return p.ControllerName, p.ParentRef, &p.Conditions
+		})
 }
 
 func ancestors(current, desired []gwv1.PolicyAncestorStatus) []gwv1.PolicyAncestorStatus {
-	out := []gwv1.PolicyAncestorStatus{}
-	for _, a := range current {
-		if a.ControllerName != gateway.ControllerName {
-			out = append(out, a)
+	return merge(current, desired,
+		func(a *gwv1.PolicyAncestorStatus) (gwv1.GatewayController, gwv1.ParentReference, *[]metav1.Condition) {
+			return a.ControllerName, a.AncestorRef, &a.Conditions
+		})
+}
+
+// merge puts our entries in place of the ones we wrote before. Those of others keep
+// their place, so that two controllers do not reorder each other's without end.
+func merge[T any](current, desired []T, parts func(*T) (gwv1.GatewayController, gwv1.ParentReference, *[]metav1.Condition)) []T {
+	out := []T{}
+	used := make([]bool, len(desired))
+	for _, entry := range current {
+		controller, ref, was := parts(&entry)
+		if controller != gateway.ControllerName {
+			out = append(out, entry)
+			continue
+		}
+		for i, next := range desired {
+			if _, nextRef, now := parts(&next); !used[i] && reflect.DeepEqual(ref, nextRef) {
+				used[i] = true
+				*now = conditions(*was, *now)
+				out = append(out, next)
+				break
+			}
 		}
 	}
-	for _, a := range desired {
-		var was []metav1.Condition
-		if i := slices.IndexFunc(current, func(o gwv1.PolicyAncestorStatus) bool {
-			return o.ControllerName == gateway.ControllerName && reflect.DeepEqual(o.AncestorRef, a.AncestorRef)
-		}); i >= 0 {
-			was = current[i].Conditions
+	for i, next := range desired {
+		if !used[i] {
+			_, _, now := parts(&next)
+			*now = conditions(nil, *now)
+			out = append(out, next)
 		}
-		a.Conditions = conditions(was, a.Conditions)
-		out = append(out, a)
 	}
 	return out
 }
