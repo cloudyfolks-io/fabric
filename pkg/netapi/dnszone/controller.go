@@ -36,8 +36,9 @@ type attachment struct {
 	vpcs map[string]types.NamespacedName
 	// reason and message say why a Network of a Subnet is not among them.
 	reason, message string
-	// pending is a Network without a Vpc yet. Its record, if it has one, stays.
-	pending bool
+	// pending has the Vpcs that Networks without status.ovnName are going to have.
+	// A record in one of them stays as it is.
+	pending map[string]bool
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
@@ -100,11 +101,9 @@ func (r *reconciler) program(ctx context.Context, zone *netv1.DNSZone, dryRun bo
 		return reconcile.Result{}, err
 	}
 	var unwanted []fabricv1.DNSZone
-	if !at.pending {
-		for _, record := range owned {
-			if !slices.ContainsFunc(wanted, func(w fabricv1.DNSZone) bool { return w.Name == record.Name }) {
-				unwanted = append(unwanted, record)
-			}
+	for _, record := range owned {
+		if !at.pending[record.Spec.Vpc] && !slices.ContainsFunc(wanted, func(w fabricv1.DNSZone) bool { return w.Name == record.Name }) {
+			unwanted = append(unwanted, record)
 		}
 	}
 
@@ -120,6 +119,10 @@ func (r *reconciler) program(ctx context.Context, zone *netv1.DNSZone, dryRun bo
 			return reconcile.Result{RequeueAfter: dryRunRequeue}, nil
 		}
 	} else {
+		// First, so that a refused record does not keep a dropped one alive.
+		if err := r.delete(ctx, unwanted); err != nil {
+			return reconcile.Result{}, err
+		}
 		owner := netapi.Owner{Kind: kind, Namespace: zone.Namespace, Name: zone.Name, UID: zone.UID}
 		for _, record := range wanted {
 			err := r.apply(ctx, owner, record.DeepCopy())
@@ -130,9 +133,6 @@ func (r *reconciler) program(ctx context.Context, zone *netv1.DNSZone, dryRun bo
 			if err != nil {
 				return reconcile.Result{}, err
 			}
-		}
-		if err := r.delete(ctx, unwanted); err != nil {
-			return reconcile.Result{}, err
 		}
 	}
 
@@ -155,7 +155,7 @@ func networkOf(s *netv1.Subnet) types.NamespacedName {
 }
 
 func (r *reconciler) attachment(ctx context.Context, zone *netv1.DNSZone) (attachment, error) {
-	at := attachment{vpcs: map[string]types.NamespacedName{}}
+	at := attachment{vpcs: map[string]types.NamespacedName{}, pending: map[string]bool{}}
 	var subnets netv1.SubnetList
 	if err := r.client.List(ctx, &subnets, client.InNamespace(zone.Namespace)); err != nil {
 		return at, err
@@ -168,28 +168,21 @@ func (r *reconciler) attachment(ctx context.Context, zone *netv1.DNSZone) (attac
 	}
 	slices.SortFunc(networks, func(a, b types.NamespacedName) int { return strings.Compare(a.String(), b.String()) })
 	for _, key := range slices.Compact(networks) {
+		// Every port of a Network resolves its zones, so another namespace gets no say,
+		// also when it may attach to the Network.
+		if key.Namespace != zone.Namespace {
+			at.reason, at.message = netv1.ReasonNotPermitted, fmt.Sprintf("Network %s is of another namespace; a zone resolves only in Networks of its own", key)
+			continue
+		}
 		network := &netv1.Network{}
 		if err := r.client.Get(ctx, key, network); k8serrors.IsNotFound(err) {
 			at.reason, at.message = netv1.ReasonRefNotFound, "there is no Network "+key.String()
-			continue
 		} else if err != nil {
 			return at, err
-		}
-		// A Subnet of another namespace alone gives no say in what the Network resolves.
-		permitted := key.Namespace == zone.Namespace
-		if !permitted {
-			var err error
-			if permitted, err = netapi.Permitted(ctx, r.client, key.Namespace, network.Spec.AllowedNamespaces, zone.Namespace); err != nil {
-				return at, err
-			}
-		}
-		switch {
-		case !permitted:
-			at.reason, at.message = netv1.ReasonNotPermitted, fmt.Sprintf("Network %s does not allow this namespace", key)
-		case network.Status.OVNName == "":
-			at.pending = true
+		} else if network.Status.OVNName == "" {
+			at.pending[netapi.OVNName(network, "", netv1.RecordName)] = true
 			at.reason, at.message = netv1.ReasonPending, "waiting for Network "+key.String()
-		default:
+		} else {
 			at.vpcs[network.Status.OVNName] = key
 		}
 	}

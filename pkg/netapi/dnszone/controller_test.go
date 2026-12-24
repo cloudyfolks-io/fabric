@@ -186,23 +186,43 @@ func TestNotAttachedAndNetworkWithoutVpc(t *testing.T) {
 func TestNetworkOfAnotherNamespace(t *testing.T) {
 	e := start(t)
 	other := e.Namespace(t)
-	n := e.network(t, other, "shared", e.ns+"-shared", "")
+	// Pods of the namespace may attach, which gives its zones no say in the Network.
+	e.network(t, other, "shared", e.ns+"-shared", netv1.NamespacesFromAll)
 	z := e.zone(t, "z", "z.test")
 	e.subnet(t, "s", other, "shared", "z")
 	e.waitCondition(t, z, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonNotPermitted)
 	require.Empty(t, e.records(t, "z"))
 
-	e.update(t, n, func() { n.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll })
-	e.waitRecords(t, "z", e.ns+"-shared")
-
-	// A Network that does not allow the namespace keeps the zone from being Ready.
 	e.network(t, e.ns, "own", e.ns+"-own", "")
 	e.subnet(t, "s2", "", "own", "z")
-	e.program(t, e.waitRecords(t, "z", e.ns+"-shared", e.ns+"-own"))
-	e.waitCondition(t, z, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
-	e.update(t, n, func() { n.Spec.AllowedNamespaces.From = netv1.NamespacesFromSame })
-	e.waitRecords(t, "z", e.ns+"-own")
+	e.program(t, e.waitRecords(t, "z", e.ns+"-own"))
 	e.waitCondition(t, z, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonNotPermitted)
+}
+
+func TestNetworkWithoutVpcKeepsOnlyItsRecord(t *testing.T) {
+	e := start(t)
+	vpcA, vpcB := netv1.RecordName(e.ns, "a"), netv1.RecordName(e.ns, "b")
+	e.network(t, e.ns, "a", vpcA, "")
+	b := e.network(t, e.ns, "b", vpcB, "")
+	z := e.zone(t, "z", "z.test", record("db", "10.0.1.5"))
+	s1 := e.subnet(t, "s1", "", "a", "z")
+	e.subnet(t, "s2", "", "b", "z")
+	before := e.waitRecords(t, "z", vpcA, vpcB)
+
+	// As after a restore, and beside it a Network that never gets a Vpc.
+	e.update(t, b, func() {})
+	b.Status.OVNName = ""
+	require.NoError(t, e.Client.Status().Update(context.Background(), b))
+	e.network(t, e.ns, "never", "", "")
+	e.subnet(t, "s3", "", "never", "z")
+	e.Eventually(t, z, func() bool {
+		c := meta.FindStatusCondition(z.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonPending
+	})
+
+	e.update(t, s1, func() { s1.Spec.DNSZoneRefs = nil })
+	got := e.waitRecords(t, "z", vpcB)
+	require.Equal(t, before[vpcB].UID, got[vpcB].UID)
 }
 
 func TestAdoptRecord(t *testing.T) {
@@ -246,6 +266,27 @@ func TestRecordOfAnotherZone(t *testing.T) {
 	e.waitCondition(t, second, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonConflict)
 	require.Equal(t, string(first.UID), e.records(t, "first")[e.ns+"-a"].Labels[netv1.LabelOwnerUID])
 	require.Empty(t, e.records(t, "second"))
+
+	require.NoError(t, e.Client.Delete(context.Background(), first))
+	e.waitRecords(t, "second", e.ns+"-a")
+}
+
+func TestRefusedRecordDoesNotKeepADroppedOne(t *testing.T) {
+	e := start(t)
+	e.network(t, e.ns, "a", e.ns+"-a", "")
+	e.network(t, e.ns, "b", e.ns+"-b", "")
+	e.zone(t, "first", "z.test", record("db", "10.0.1.5"))
+	e.subnet(t, "s1", "", "a", "first")
+	taken := e.waitRecords(t, "first", e.ns+"-a")[e.ns+"-a"]
+	second := e.zone(t, "second", "other.test")
+	s2 := e.subnet(t, "s2", "", "b", "second")
+	e.waitRecords(t, "second", e.ns+"-b")
+
+	e.update(t, second, func() { second.Annotations = map[string]string{netv1.AnnotationRecordName: taken.Name} })
+	e.subnet(t, "s3", "", "a", "second")
+	e.waitCondition(t, second, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonConflict)
+	e.update(t, s2, func() { s2.Spec.DNSZoneRefs = nil })
+	e.waitRecords(t, "second")
 }
 
 func TestNameOutsideTheZone(t *testing.T) {

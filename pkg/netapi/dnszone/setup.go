@@ -4,7 +4,6 @@ package dnszone
 import (
 	"context"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -28,8 +27,7 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 		For(&netv1.DNSZone{}).
 		Watches(&netv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(zonesOfSubnet)).
 		Watches(&netv1.Network{}, handler.EnqueueRequestsFromMapFunc(r.zonesOfNetwork)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.zonesOfNamespace)).
-		Watches(&fabricv1.DNSZone{}, handler.EnqueueRequestsFromMapFunc(zonesOfRecord)).
+		Watches(&fabricv1.DNSZone{}, handler.EnqueueRequestsFromMapFunc(r.zonesOfRecord)).
 		Complete(r)
 }
 
@@ -65,24 +63,22 @@ func (r *reconciler) zonesOfNetwork(ctx context.Context, obj client.Object) []re
 	return out
 }
 
-// zonesOfNamespace follows the labels that allowedNamespaces of a Network selects.
-func (r *reconciler) zonesOfNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
-	var zones netv1.DNSZoneList
-	if err := r.client.List(ctx, &zones, client.InNamespace(obj.GetName())); err != nil {
-		klog.Errorf("list dns zones of namespace %s: %v", obj.GetName(), err)
-		return nil
-	}
+// zonesOfRecord has the owner of the record and the zones that want to adopt it: one that
+// was refused gets the record when its owner lets go of it.
+func (r *reconciler) zonesOfRecord(ctx context.Context, obj client.Object) []reconcile.Request {
 	var out []reconcile.Request
+	if labels := obj.GetLabels(); labels[netv1.LabelOwnerKind] == kind {
+		out = append(out, request(labels[netv1.LabelOwnerNamespace], labels[netv1.LabelOwnerName]))
+	}
+	var zones netv1.DNSZoneList
+	if err := r.client.List(ctx, &zones); err != nil {
+		klog.Errorf("list dns zones of record %s: %v", obj.GetName(), err)
+		return out
+	}
 	for _, z := range zones.Items {
-		out = append(out, request(z.Namespace, z.Name))
+		if z.Annotations[netv1.AnnotationRecordName] == obj.GetName() {
+			out = append(out, request(z.Namespace, z.Name))
+		}
 	}
 	return out
-}
-
-func zonesOfRecord(_ context.Context, obj client.Object) []reconcile.Request {
-	labels := obj.GetLabels()
-	if labels[netv1.LabelOwnerKind] != kind {
-		return nil
-	}
-	return []reconcile.Request{request(labels[netv1.LabelOwnerNamespace], labels[netv1.LabelOwnerName])}
 }
