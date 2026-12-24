@@ -905,6 +905,14 @@ spec:
           status:
             description: The observed state.
             properties:
+              addresses:
+                description: |-
+                  The pool addresses that the gateway holds. They are written before anything uses them,
+                  and they stay while a change is refused or not programmed yet.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               conditions:
                 description: Accepted and Ready.
                 items:

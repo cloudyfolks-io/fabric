@@ -30,17 +30,18 @@ const (
 	dryRunRetry = time.Minute
 )
 
+// How often a gateway whose addresses are refused tries again: the holder of an address
+// can be of any kind, so no watch says when it is free.
+var claimRetry = time.Minute
+
 type reconciler struct {
 	client client.Client
 	deps   *netapi.Deps
-	// The pool addresses that each gateway holds, to release those that it drops. After a
-	// restart IPAM has only what the restorer took, which is what the specs name.
-	held map[string][]netapi.Claim
 }
 
 // Setup adds the controller to the manager.
 func Setup(mgr manager.Manager, d *netapi.Deps) error {
-	r := &reconciler{client: mgr.GetClient(), deps: d, held: map[string][]netapi.Claim{}}
+	r := &reconciler{client: mgr.GetClient(), deps: d}
 	all := handler.EnqueueRequestsFromMapFunc(r.all)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&netv1.EgressGateway{}).
@@ -114,10 +115,30 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			fmt.Sprintf("%s is on: router %s%s with %d source blocks is not written", netapi.ConfigDryRun, routerPrefix, gateway.Name, len(p.blocks)))
 		return ctrl.Result{RequeueAfter: dryRunRetry}, publish()
 	}
-	if err := r.claim(ctx, gateway, p.pool); err != nil {
-		return refuse(err)
+	recorded := gateway.Status.Addresses
+	added, err := r.claim(ctx, gateway, p.pool)
+	if err != nil {
+		result, err := refuse(err)
+		if err == nil {
+			result.RequeueAfter = claimRetry
+		}
+		return result, err
+	}
+	wanted := slices.Sorted(slices.Values(gateway.Spec.Addresses))
+	if len(recorded) != 0 && !slices.Equal(slices.Sorted(slices.Values(recorded)), wanted) {
+		r.deps.Recorder.Event(gateway, corev1.EventTypeWarning, "BlocksMoved", "the addresses changed, so Networks can leave with another address")
 	}
 	netapi.Accept(status, gateway.Generation)
+	// The record comes before the first write to OVN: the restorer and a dry run read it.
+	// A dropped address stays in it while the NAT still uses it.
+	held := slices.Concat(recorded, wanted)
+	slices.Sort(held)
+	gateway.Status.Addresses = slices.Compact(held)
+	if err := publish(); err != nil {
+		r.release(added...)
+		return ctrl.Result{}, err
+	}
+	before = gateway.DeepCopy()
 
 	if err := r.program(ctx, gateway, owner, p); err != nil {
 		netapi.NotReady(status, gateway.Generation, netv1.ReasonNotProgrammed, err.Error())
@@ -128,11 +149,21 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	gateway.Status.Networks = served
+	gateway.Status.Addresses = wanted
 	netapi.Ready(status, gateway.Generation)
 	if others > 0 {
 		meta.FindStatusCondition(status.Conditions, netv1.ConditionReady).Message = fmt.Sprintf("%d selected Networks are served by an older EgressGateway", others)
 	}
-	return ctrl.Result{}, publish()
+	if err := publish(); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Nothing uses the dropped addresses now and the status no longer names them.
+	for _, address := range recorded {
+		if !slices.Contains(wanted, address) {
+			r.release(claimOf(p.pool, gateway.Name, address))
+		}
+	}
+	return ctrl.Result{}, nil
 }
 
 // plan resolves the references. A Refusal says why the spec is not accepted.
@@ -212,38 +243,27 @@ func (r *reconciler) plan(ctx context.Context, g *netv1.EgressGateway) (plan, er
 	return p, nil
 }
 
-// claim takes the pool addresses and releases those that the gateway no longer names. On
-// an error it keeps what it held before.
-func (r *reconciler) claim(ctx context.Context, g *netv1.EgressGateway, pool string) error {
-	before := r.held[g.Name]
-	claims := make([]netapi.Claim, 0, len(g.Spec.Addresses))
-	has := func(list []netapi.Claim, c netapi.Claim) bool {
-		return slices.ContainsFunc(list, func(o netapi.Claim) bool { return o.Pool == c.Pool && o.Key == c.Key })
-	}
+// claim takes the addresses of the spec and returns those that the status does not name.
+// It releases none that the status names: the NAT still uses them.
+func (r *reconciler) claim(ctx context.Context, g *netv1.EgressGateway, pool string) ([]netapi.Claim, error) {
+	var added []netapi.Claim
 	for _, address := range g.Spec.Addresses {
 		c := claimOf(pool, g.Name, address)
 		if _, err := r.deps.Addresses.Claim(ctx, c); err != nil {
-			for _, taken := range claims {
-				if !has(before, taken) {
-					r.deps.Addresses.Release(taken.Pool, taken.Key)
-				}
-			}
-			return err
+			r.release(added...)
+			return nil, err
 		}
-		claims = append(claims, c)
-	}
-	moved := false
-	for _, old := range before {
-		if !has(claims, old) {
-			r.deps.Addresses.Release(old.Pool, old.Key)
-			moved = true
+		if !slices.Contains(g.Status.Addresses, address) {
+			added = append(added, c)
 		}
 	}
-	if moved || (len(before) != 0 && len(before) != len(claims)) {
-		r.deps.Recorder.Event(g, corev1.EventTypeWarning, "BlocksMoved", "the addresses changed, so Networks can leave with another address")
+	return added, nil
+}
+
+func (r *reconciler) release(claims ...netapi.Claim) {
+	for _, c := range claims {
+		r.deps.Addresses.Release(c.Pool, c.Key)
 	}
-	r.held[g.Name] = claims
-	return nil
 }
 
 // program makes the router, its two legs and its rows.
@@ -329,8 +349,8 @@ func (r *reconciler) remove(ctx context.Context, g *netv1.EgressGateway, owner n
 		return ctrl.Result{}, nil
 	}
 	if r.deps.Config().DryRun {
-		// Without a router address nothing was written.
-		if g.Status.RouterAddress != "" {
+		// Nothing is written before the status names the addresses.
+		if len(g.Status.Addresses) != 0 {
 			return ctrl.Result{RequeueAfter: dryRunRetry}, nil
 		}
 	} else {
@@ -346,7 +366,7 @@ func (r *reconciler) remove(ctx context.Context, g *netv1.EgressGateway, owner n
 		if err := r.deps.Router.DeleteRouter(router, owner); err != nil {
 			return ctrl.Result{}, fmt.Errorf("delete router %s: %w", router, err)
 		}
-		if err := r.release(ctx, g); err != nil {
+		if err := r.releaseAll(ctx, g); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -354,22 +374,15 @@ func (r *reconciler) remove(ctx context.Context, g *netv1.EgressGateway, owner n
 	return ctrl.Result{}, r.client.Update(ctx, g)
 }
 
-func (r *reconciler) release(ctx context.Context, g *netv1.EgressGateway) error {
-	claims := r.held[g.Name]
-	// After a restart the claims are those of the restorer.
+// releaseAll gives back every address of a gateway whose rows are gone.
+func (r *reconciler) releaseAll(ctx context.Context, g *netv1.EgressGateway) error {
 	external := &netv1.ExternalNetwork{}
-	err := r.client.Get(ctx, types.NamespacedName{Name: g.Spec.ExternalNetworkRef.Name}, external)
-	if client.IgnoreNotFound(err) != nil {
-		return err
+	if err := r.client.Get(ctx, types.NamespacedName{Name: g.Spec.ExternalNetworkRef.Name}, external); err != nil {
+		// The pool went with its ExternalNetwork.
+		return client.IgnoreNotFound(err)
 	}
-	if err == nil && external.Status.OVNName != "" {
-		for _, address := range g.Spec.Addresses {
-			claims = append(claims, claimOf(external.Status.OVNName, g.Name, address))
-		}
+	for _, address := range slices.Concat(g.Status.Addresses, g.Spec.Addresses) {
+		r.release(claimOf(external.Status.OVNName, g.Name, address))
 	}
-	for _, c := range claims {
-		r.deps.Addresses.Release(c.Pool, c.Key)
-	}
-	delete(r.held, g.Name)
 	return nil
 }

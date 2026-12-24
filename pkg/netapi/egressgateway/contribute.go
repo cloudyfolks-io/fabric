@@ -91,7 +91,9 @@ func contribute(ctx context.Context, c client.Reader, n *netv1.Network) (netapi.
 	return parts, nil
 }
 
-// restoreClaims gives IPAM the pool addresses of the accepted gateways.
+// restoreClaims gives IPAM the pool addresses that the gateways hold. The status names
+// them, not the spec or a condition: a spec that was never claimed can name the address of
+// another object, and IPAM does not start on two claims of one address.
 func restoreClaims(ctx context.Context, c client.Reader) ([]netapi.Claim, error) {
 	gateways := &netv1.EgressGatewayList{}
 	if err := c.List(ctx, gateways); err != nil {
@@ -102,7 +104,7 @@ func restoreClaims(ctx context.Context, c client.Reader) ([]netapi.Claim, error)
 	}
 	var claims []netapi.Claim
 	for _, g := range gateways.Items {
-		if !meta.IsStatusConditionTrue(g.Status.Conditions, netv1.ConditionAccepted) {
+		if len(g.Status.Addresses) == 0 {
 			continue
 		}
 		external := &netv1.ExternalNetwork{}
@@ -115,7 +117,7 @@ func restoreClaims(ctx context.Context, c client.Reader) ([]netapi.Claim, error)
 		if external.Status.OVNName == "" {
 			continue
 		}
-		for _, address := range g.Spec.Addresses {
+		for _, address := range g.Status.Addresses {
 			claims = append(claims, claimOf(external.Status.OVNName, g.Name, address))
 		}
 	}

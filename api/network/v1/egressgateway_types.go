@@ -42,6 +42,11 @@ type EgressGatewayStatus struct {
 	// The address of the egress router on the shared network. A value in the status never changes.
 	// +optional
 	RouterAddress string `json:"routerAddress,omitempty"`
+	// The pool addresses that the gateway holds. They are written before anything uses them,
+	// and they stay while a change is refused or not programmed yet.
+	// +listType=set
+	// +optional
+	Addresses []string `json:"addresses,omitempty"`
 	// The number of Networks served.
 	// +optional
 	Networks int32 `json:"networks,omitempty"`

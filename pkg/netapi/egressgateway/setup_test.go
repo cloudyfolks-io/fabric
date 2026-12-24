@@ -2,6 +2,7 @@ package egressgateway_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -9,16 +10,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	netaddresses "github.com/cloudyfolks-io/fabric/pkg/netapi/addresses"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/egressgateway"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 )
@@ -61,6 +65,17 @@ func newFixture(t *testing.T, name string) *fixture {
 	f.Router.SetAddresses(netip.MustParseAddr("100.66.0.2"))
 	// The fake of RouterPorts makes no router.
 	require.NoError(t, f.OVN.CreateLogicalRouter(f.router))
+	// The next manager must not find the gateways of this test: its IPAM restored nothing,
+	// so it can give two of them one address. Runs after the manager has stopped.
+	t.Cleanup(func() {
+		gateways := &netv1.EgressGatewayList{}
+		require.NoError(t, f.api.Client.List(context.Background(), gateways))
+		for _, g := range gateways.Items {
+			g.Finalizers = nil
+			require.NoError(t, f.api.Client.Update(context.Background(), &g))
+			require.NoError(t, client.IgnoreNotFound(f.api.Client.Delete(context.Background(), &g)))
+		}
+	})
 	return f
 }
 
@@ -295,4 +310,128 @@ func TestEgressGatewayClaimsAreRestored(t *testing.T) {
 	for _, a := range []string{"192.0.2.10", "192.0.2.11"} {
 		require.Contains(t, claims, netapi.Claim{Pool: f.external.Name, Key: f.claimKey(a), Addresses: []string{a}})
 	}
+}
+
+// restored is what IPAM holds after a restart of the controller.
+func (f *fixture) restored(t *testing.T) []string {
+	t.Helper()
+	a := &netapitest.Addresses{}
+	require.NoError(t, netaddresses.Restore(context.Background(), f.api.Client, a, netapi.Restorers()))
+	var held []string
+	for _, address := range []string{"192.0.2.10", "192.0.2.11"} {
+		if _, ok := a.Held(f.external.Name, f.claimKey(address)); ok {
+			held = append(held, address)
+		}
+	}
+	return held
+}
+
+func (f *fixture) setAddresses(t *testing.T, addresses ...string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, f.api.Client.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), f.gateway))
+		f.gateway.Spec.Addresses = addresses
+		require.NoError(c, f.api.Client.Update(context.Background(), f.gateway))
+	}, waitFor, tick)
+}
+
+func (f *fixture) held(address string) bool {
+	_, ok := f.Addresses.Held(f.external.Name, f.claimKey(address))
+	return ok
+}
+
+// A dry run accepts two gateways with one address. A restart must survive that.
+func TestEgressGatewayDryRunLeavesNoClaimToRestore(t *testing.T) {
+	f := newFixture(t, "dry-conflict")
+	cfg := netapi.DefaultConfig()
+	cfg.DryRun = true
+	f.SetConfig(cfg)
+	f.networks(t)
+	other := netapitest.EgressGateway(f.name+"-other", f.external.Name, f.via.Name, "192.0.2.10")
+	f.api.Create(t, f.gateway)
+	f.api.Create(t, other)
+	f.api.Run(t, f.Deps, egressgateway.Setup)
+
+	f.condition(t, netv1.ConditionAccepted, metav1.ConditionTrue, netv1.ReasonAccepted)
+	f.api.Eventually(t, other, func() bool { return meta.IsStatusConditionTrue(other.Status.Conditions, netv1.ConditionAccepted) })
+	require.Empty(t, f.restored(t))
+}
+
+func TestEgressGatewayRefusedChangeKeepsItsClaims(t *testing.T) {
+	f := newFixture(t, "refused-change")
+	f.networks(t)
+	f.api.Create(t, f.gateway)
+	f.api.Run(t, f.Deps, egressgateway.Setup)
+	f.condition(t, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
+
+	f.setAddresses(t, "192.0.2.10", "198.51.100.1")
+	f.condition(t, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonAddressInUse)
+	require.Equal(t, []string{"192.0.2.10", "192.0.2.11"}, f.restored(t))
+}
+
+func TestEgressGatewayKeepsADroppedAddressWhileTheNATUsesIt(t *testing.T) {
+	f := newFixture(t, "drop")
+	f.networks(t)
+	f.api.Create(t, f.gateway)
+	f.api.Run(t, f.Deps, egressgateway.Setup)
+	f.condition(t, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
+
+	f.Program.Fail(errors.New("northbound down"))
+	f.setAddresses(t, "192.0.2.10")
+	f.condition(t, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonNotProgrammed)
+	require.True(t, f.held("192.0.2.11"))
+	require.Equal(t, []string{"192.0.2.10", "192.0.2.11"}, f.restored(t))
+
+	f.Program.Fail(nil)
+	f.api.Eventually(t, f.gateway, func() bool { return slices.Equal([]string{"192.0.2.10"}, f.gateway.Status.Addresses) })
+	require.Eventually(t, func() bool { return !f.held("192.0.2.11") }, waitFor, tick)
+}
+
+func TestEgressGatewayTriesARefusedAddressAgain(t *testing.T) {
+	f := newFixture(t, "retry")
+	f.networks(t)
+	_, err := f.Addresses.Claim(context.Background(), netapi.Claim{Pool: f.external.Name, Key: "ElasticIP/a/b", Addresses: []string{"192.0.2.11"}})
+	require.NoError(t, err)
+	retry := *egressgateway.ClaimRetry
+	*egressgateway.ClaimRetry = 200 * time.Millisecond
+	// Registered before the manager starts, so it runs after the manager has stopped.
+	t.Cleanup(func() { *egressgateway.ClaimRetry = retry })
+	f.api.Create(t, f.gateway)
+	f.api.Run(t, f.Deps, egressgateway.Setup)
+	f.condition(t, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonAddressInUse)
+
+	// No watched object changes.
+	f.Addresses.Release(f.external.Name, "ElasticIP/a/b")
+	f.condition(t, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
+}
+
+func TestEgressGatewayDryRunKeepsAHalfProgrammedGateway(t *testing.T) {
+	f := newFixture(t, "half")
+	f.networks(t)
+	f.Program.Fail(errors.New("northbound down"))
+	f.api.Create(t, f.gateway)
+	f.api.Run(t, f.Deps, egressgateway.Setup)
+	f.condition(t, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonNotProgrammed)
+	require.Empty(t, f.gateway.Status.RouterAddress)
+
+	cfg := netapi.DefaultConfig()
+	cfg.DryRun = true
+	f.SetConfig(cfg)
+	f.Program.Fail(nil)
+	require.NoError(t, f.api.Client.Delete(context.Background(), f.gateway))
+	gone := func() bool {
+		return k8serrors.IsNotFound(f.api.Client.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), &netv1.EgressGateway{}))
+	}
+	require.Never(t, gone, 2*time.Second, tick)
+	_, exists := f.Router.Router(f.router)
+	require.True(t, exists)
+
+	f.SetConfig(netapi.DefaultConfig())
+	// A change of a watched object, so that the test does not wait for the retry.
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: f.api.Namespace(t)}}
+	require.NoError(t, f.api.Client.Patch(context.Background(), namespace, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"poke":"1"}}}`))))
+	require.Eventually(t, gone, waitFor, tick)
+	_, exists = f.Router.Router(f.router)
+	require.False(t, exists)
+	require.False(t, f.held("192.0.2.10"))
 }
