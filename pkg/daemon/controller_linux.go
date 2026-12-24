@@ -343,32 +343,7 @@ func (c *Controller) reconcileRouters(event *subnetEvent) error {
 		joinIPv4, joinIPv6 = util.SplitStringIP(node.Annotations[util.IPAddressAnnotation])
 	}
 
-	joinCIDR := make([]string, 0, 2)
-	cidrs := make([]string, 0, len(subnets)*2)
-	for _, subnet := range subnets {
-		if subnet.Spec.Vpc != c.config.ClusterRouter ||
-			(subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway && (!subnet.Spec.U2OInterconnection || (subnet.Spec.EnableLb != nil && *subnet.Spec.EnableLb))) ||
-			!subnet.Status.IsValidated() {
-			continue
-		}
-
-		for cidrBlock := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
-			if _, ipNet, err := net.ParseCIDR(cidrBlock); err != nil {
-				klog.Errorf("%s is not a valid cidr block", cidrBlock)
-			} else {
-				if nodeIPv4 != "" && util.CIDRContainIP(cidrBlock, nodeIPv4) {
-					continue
-				}
-				if nodeIPv6 != "" && util.CIDRContainIP(cidrBlock, nodeIPv6) {
-					continue
-				}
-				cidrs = append(cidrs, ipNet.String())
-				if subnet.Name == c.config.NodeSwitch {
-					joinCIDR = append(joinCIDR, ipNet.String())
-				}
-			}
-		}
-	}
+	cidrs, joinCIDR := c.getNodeRouteCIDRs(subnets, nodeIPv4, nodeIPv6)
 
 	gateway, ok := node.Annotations[util.GatewayAnnotation]
 	if !ok {

@@ -168,6 +168,38 @@ func (c *Controller) getDefaultVpcSubnetsCIDR(subnets []*fabricv1.Subnet, protoc
 	return ret, subnetMap
 }
 
+// getNodeRouteCIDRs are the CIDRs that a node routes through its node NIC, and among them
+// those of the join subnet.
+func (c *Controller) getNodeRouteCIDRs(subnets []*fabricv1.Subnet, nodeIPv4, nodeIPv6 string) (cidrs, joinCIDR []string) {
+	joinCIDR = make([]string, 0, 2)
+	cidrs = make([]string, 0, len(subnets)*2)
+	for _, subnet := range subnets {
+		if subnet.Spec.Vpc != c.config.ClusterRouter || subnet.Spec.Transit ||
+			(subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway && (!subnet.Spec.U2OInterconnection || (subnet.Spec.EnableLb != nil && *subnet.Spec.EnableLb))) ||
+			!subnet.Status.IsValidated() {
+			continue
+		}
+
+		for cidrBlock := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
+			if _, ipNet, err := net.ParseCIDR(cidrBlock); err != nil {
+				klog.Errorf("%s is not a valid cidr block", cidrBlock)
+			} else {
+				if nodeIPv4 != "" && util.CIDRContainIP(cidrBlock, nodeIPv4) {
+					continue
+				}
+				if nodeIPv6 != "" && util.CIDRContainIP(cidrBlock, nodeIPv6) {
+					continue
+				}
+				cidrs = append(cidrs, ipNet.String())
+				if subnet.Name == c.config.NodeSwitch {
+					joinCIDR = append(joinCIDR, ipNet.String())
+				}
+			}
+		}
+	}
+	return cidrs, joinCIDR
+}
+
 func (c *Controller) getOtherNodes(protocol string) ([]string, error) {
 	nodes, err := c.nodesLister.List(labels.Everything())
 	if err != nil {
