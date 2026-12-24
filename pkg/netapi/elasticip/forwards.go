@@ -50,6 +50,25 @@ func (r *reconciler) forwards(ctx context.Context, eip *netv1.ElasticIP, externa
 	return out, problem, nil
 }
 
+// serving says whether the router of the forwards has load balancers that carry them: our
+// own, or those of the engine that they take over.
+func (r *reconciler) serving(owner netapi.Owner, f forwarding) (bool, error) {
+	replaces, err := r.engineRules(f)
+	if err != nil || len(replaces) != 0 {
+		return len(replaces) != 0, err
+	}
+	router, err := r.deps.NB.GetLogicalRouter(f.router, true)
+	if err != nil || router == nil {
+		return false, err
+	}
+	own, err := r.deps.NB.ListLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
+		writer, o, err := netapi.ParseOwner(lb.ExternalIDs[netapi.OwnerKey])
+		return err == nil && writer == netapi.WriterPortForward && o.Kind == owner.Kind &&
+			o.Namespace == owner.Namespace && o.Name == owner.Name && slices.Contains(router.LoadBalancer, lb.UUID)
+	})
+	return len(own) != 0, err
+}
+
 // engineRules are the load balancers of the engine that already do what the forwards want:
 // an OvnDnatRule was one. The library replaces them without cutting a connection.
 func (r *reconciler) engineRules(f forwarding) ([]string, error) {

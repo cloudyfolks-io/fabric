@@ -257,7 +257,8 @@ func (r *reconciler) plan(ctx context.Context, eip *netv1.ElasticIP, network *ne
 		return nil, forwards, problem, err
 	}
 	for _, u := range users {
-		if u.Kind != kindGateway {
+		// As for a target, what works stays.
+		if u.Kind != kindGateway || !u.ready {
 			continue
 		}
 		gatewayNetwork := &netv1.Network{}
@@ -267,7 +268,14 @@ func (r *reconciler) plan(ctx context.Context, eip *netv1.ElasticIP, network *ne
 			}
 			continue
 		}
-		if netapi.OVNName(gatewayNetwork, gatewayNetwork.Status.OVNName, netv1.RecordName) != forwards.router {
+		if netapi.OVNName(gatewayNetwork, gatewayNetwork.Status.OVNName, netv1.RecordName) == forwards.router {
+			continue
+		}
+		serving, err := r.serving(ownerOf(eip), forwards)
+		if err != nil {
+			return nil, forwarding{}, nil, err
+		}
+		if !serving {
 			return nil, forwarding{}, nil, refusal(netv1.ReasonConflict, "the InternetGateway %s of another Network uses the address", u.Name)
 		}
 	}
