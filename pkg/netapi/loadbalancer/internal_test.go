@@ -133,5 +133,5 @@ func TestRestoreHealthSources(t *testing.T) {
 
 	claims, err := restoreHealthSources(ctx, e.api.Client)
 	require.NoError(t, err)
-	require.Contains(t, claims, netapi.Claim{Pool: e.record, Key: "HealthSource//" + e.record, Addresses: []string{"10.0.1.200"}})
+	require.Contains(t, claims, netapi.Claim{Pool: e.record, Key: "Subnet//" + e.record, Addresses: []string{"10.0.1.200"}})
 }

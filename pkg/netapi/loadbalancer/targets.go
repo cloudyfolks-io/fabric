@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -29,12 +30,15 @@ const kubevirtVMNameLabel = "vm.kubevirt.io/name"
 
 func init() { netapi.RegisterRestorer(restoreHealthSources) }
 
-// podInterface is one interface of a pod that Fabric has given an address.
+// podInterface is one interface of a pod that has an address.
 type podInterface struct {
-	provider, logicalSwitch, router, addresses string
+	provider, logicalSwitch string
+	// router and addresses come from the records, see placement.recorded.
+	router, addresses string
 }
 
-// interfacesOf returns the interfaces of a pod, the default one first.
+// interfacesOf returns the interfaces that the annotations of a pod name, the default one
+// first.
 func interfacesOf(pod *corev1.Pod) []podInterface {
 	suffix := strings.TrimPrefix(util.AllocatedAnnotationTemplate, "%s")
 	var providers []string
@@ -57,21 +61,63 @@ func interfacesOf(pod *corev1.Pod) []podInterface {
 		out[i] = podInterface{
 			provider:      provider,
 			logicalSwitch: pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, provider)],
-			router:        pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, provider)],
-			addresses:     pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, provider)],
 		}
 	}
 	return out
 }
 
-// portName is the logical switch port of an interface, which is named after the VM when
-// the address stays with it.
-func portName(pod *corev1.Pod, provider string) string {
-	name := pod.Annotations[fmt.Sprintf(util.VMAnnotationTemplate, provider)]
-	if name == "" {
-		name = pod.Name
+// portOwner is what the logical switch port of an interface is named after: the VM when
+// the address stays with it, else the pod.
+func portOwner(pod *corev1.Pod, provider string) string {
+	if vm := pod.Annotations[fmt.Sprintf(util.VMAnnotationTemplate, provider)]; vm != "" {
+		return vm
 	}
-	return ovs.PodNameToPortName(name, pod.Namespace, provider)
+	return pod.Name
+}
+
+func portName(pod *corev1.Pod, provider string) string {
+	return ovs.PodNameToPortName(portOwner(pod, provider), pod.Namespace, provider)
+}
+
+// recorded keeps the interfaces on public Subnets that the pod really has. Whoever writes a
+// pod writes its annotations, so they only say where to look: the IP record, which Fabric
+// alone writes, has the switch and the address, and the Subnet record has the router.
+func (p placement) recorded(ctx context.Context, c client.Reader, cfg netapi.Config, pod *corev1.Pod, interfaces []podInterface) ([]podInterface, error) {
+	var out []podInterface
+	for _, i := range interfaces {
+		subnet := p.public[i.logicalSwitch]
+		if subnet == nil {
+			continue
+		}
+		ip := &fabricv1.IP{}
+		if err := c.Get(ctx, types.NamespacedName{Name: portName(pod, i.provider)}, ip); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return nil, err
+			}
+			continue
+		}
+		// A port name can be read two ways, because pod names have dots.
+		if ip.Spec.Namespace != pod.Namespace || ip.Spec.PodName != portOwner(pod, i.provider) || ip.Spec.Subnet != i.logicalSwitch {
+			continue
+		}
+		allowed, err := netapi.MayAttach(ctx, c, cfg, pod.Namespace, subnet)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			continue
+		}
+		record := &fabricv1.Subnet{}
+		if err := c.Get(ctx, types.NamespacedName{Name: i.logicalSwitch}, record); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return nil, err
+			}
+			continue
+		}
+		i.router, i.addresses = record.Spec.Vpc, ip.Spec.IPAddress
+		out = append(out, i)
+	}
+	return out, nil
 }
 
 func answers(pod *corev1.Pod) bool {
@@ -128,8 +174,8 @@ func candidates(ctx context.Context, c client.Reader, namespace string, targets 
 
 // placement says which interface of a target serves a listener.
 type placement struct {
-	// public holds the switches of the public Subnets: only their ports are targets.
-	public map[string]bool
+	// public holds the public Subnets by their switch: only their ports are targets.
+	public map[string]*netv1.Subnet
 	// frontend is the switch of an internal frontend, router its router.
 	frontend, router string
 	// strict takes only the interface on the frontend: it is in another namespace.
@@ -139,7 +185,7 @@ type placement struct {
 func (p placement) choose(interfaces []podInterface, subnet string) (podInterface, bool) {
 	usable := func(i podInterface) bool {
 		switch {
-		case i.router == "" || !p.public[i.logicalSwitch]:
+		case i.router == "":
 			return false
 		case subnet != "":
 			return i.logicalSwitch == subnet
@@ -164,10 +210,10 @@ func placementOf(ctx context.Context, c client.Reader, d *netapi.Deps, lb *netv1
 	if err := c.List(ctx, &subnets); err != nil {
 		return placement{}, err
 	}
-	p := placement{public: map[string]bool{}}
-	for _, s := range subnets.Items {
-		if s.Status.OVNName != "" {
-			p.public[s.Status.OVNName] = true
+	p := placement{public: map[string]*netv1.Subnet{}}
+	for i := range subnets.Items {
+		if s := &subnets.Items[i]; s.Status.OVNName != "" {
+			p.public[s.Status.OVNName] = s
 		}
 	}
 	if lb.Spec.Frontend.Internal == nil {
@@ -211,7 +257,11 @@ func resolveTargets(ctx context.Context, c client.Client, d *netapi.Deps, lb *ne
 				continue
 			}
 		}
-		i, ok := p.choose(interfacesOf(t.pod), subnet)
+		interfaces, err := p.recorded(ctx, c, d.Config(), t.pod, interfacesOf(t.pod))
+		if err != nil {
+			return "", nil, nil, err
+		}
+		i, ok := p.choose(interfaces, subnet)
 		if !ok {
 			continue
 		}
@@ -257,8 +307,9 @@ func switchOf(ctx context.Context, c client.Reader, namespace, name string) (str
 }
 
 // healthSourceClaim is the one claim of a Subnet record for the source of health checks.
+// The engine uses the same key and annotation for the checks of Services.
 func healthSourceClaim(record string, addresses []string) netapi.Claim {
-	return netapi.Claim{Pool: record, Key: "HealthSource//" + record, Addresses: addresses}
+	return netapi.Claim{Pool: record, Key: "Subnet//" + record, Addresses: addresses}
 }
 
 // healthSource returns the addresses that health checks of the ports of a switch come
@@ -268,26 +319,69 @@ func healthSource(ctx context.Context, c client.Client, d *netapi.Deps, record s
 	if err := c.Get(ctx, types.NamespacedName{Name: record}, s); err != nil {
 		return nil, fmt.Errorf("record of Subnet %s: %w", record, err)
 	}
-	if v := s.Annotations[util.HealthSourceAnnotation]; v != "" {
+	if v := s.Annotations[util.HealthCheckSourceAnnotation]; v != "" {
 		return strings.Split(v, ","), nil
 	}
-	claim, err := d.Addresses.Claim(ctx, healthSourceClaim(record, nil))
-	if err != nil {
-		return nil, err
-	}
-	if d.Config().DryRun {
-		return claim.Addresses, nil
+	addresses, err := claimHealthSource(ctx, c, d, record)
+	if err != nil || d.Config().DryRun {
+		return addresses, err
 	}
 	before := s.DeepCopy()
 	s.Annotations = maps.Clone(s.Annotations)
 	if s.Annotations == nil {
 		s.Annotations = map[string]string{}
 	}
-	s.Annotations[util.HealthSourceAnnotation] = strings.Join(claim.Addresses, ",")
+	s.Annotations[util.HealthCheckSourceAnnotation] = strings.Join(addresses, ",")
 	if err := c.Patch(ctx, s, client.MergeFrom(before)); err != nil {
 		return nil, fmt.Errorf("keep the health check source of Subnet %s: %w", record, err)
 	}
+	return addresses, nil
+}
+
+// claimHealthSource takes over the address of the Vip that is named like the Subnet record,
+// which an earlier release probed from, and else allocates one.
+func claimHealthSource(ctx context.Context, c client.Reader, d *netapi.Deps, record string) ([]string, error) {
+	existing, err := probeVip(ctx, c, record)
+	if err != nil || (len(existing) != 0 && d.Config().DryRun) {
+		return existing, err
+	}
+	if len(existing) != 0 {
+		// The engine holds the address under the name of the Vip.
+		d.Addresses.Release(record, record)
+	}
+	claim, err := d.Addresses.Claim(ctx, healthSourceClaim(record, existing))
+	if err != nil {
+		if len(existing) != 0 {
+			if _, held := d.Addresses.Claim(ctx, netapi.Claim{Pool: record, Key: record, Addresses: existing}); held != nil {
+				ctrl.LoggerFrom(ctx).Error(held, "hold the address of the Vip again", "vip", record)
+			}
+		}
+		return nil, err
+	}
 	return claim.Addresses, nil
+}
+
+// probeVip returns the addresses of the Vip of the name, when it is on the Subnet record of
+// that name. It reads the object untyped: the kind goes away.
+func probeVip(ctx context.Context, c client.Reader, record string) ([]string, error) {
+	vip := &unstructured.Unstructured{}
+	vip.SetGroupVersionKind(fabricv1.SchemeGroupVersion.WithKind("Vip"))
+	if err := c.Get(ctx, types.NamespacedName{Name: record}, vip); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, client.IgnoreNotFound(err)
+	}
+	if subnet, _, _ := unstructured.NestedString(vip.Object, "spec", "subnet"); subnet != record {
+		return nil, nil
+	}
+	var addresses []string
+	for _, field := range []string{"v4ip", "v6ip"} {
+		if address, _, _ := unstructured.NestedString(vip.Object, "status", field); address != "" {
+			addresses = append(addresses, address)
+		}
+	}
+	return addresses, nil
 }
 
 func restoreHealthSources(ctx context.Context, c client.Reader) ([]netapi.Claim, error) {
@@ -300,31 +394,42 @@ func restoreHealthSources(ctx context.Context, c client.Reader) ([]netapi.Claim,
 	}
 	var claims []netapi.Claim
 	for _, s := range records.Items {
-		if v := s.Annotations[util.HealthSourceAnnotation]; v != "" {
+		if v := s.Annotations[util.HealthCheckSourceAnnotation]; v != "" {
 			claims = append(claims, healthSourceClaim(s.Name, strings.Split(v, ",")))
 		}
 	}
 	return claims, nil
 }
 
-// watchTargets looks again at the balancers of a namespace when one of its pods changes.
+// watchTargets looks again at the balancers of a namespace when one of its pods changes,
+// or the IP record of one, which may reach the cache after the pod.
 func watchTargets(c client.Reader) func(*builder.Builder) {
+	balancersOf := func(ctx context.Context, namespace string) []reconcile.Request {
+		var list netv1.LoadBalancerList
+		if err := c.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "list the load balancers")
+			return nil
+		}
+		var requests []reconcile.Request
+		for i := range list.Items {
+			if slices.ContainsFunc(list.Items[i].Spec.Listeners, func(l netv1.Listener) bool {
+				return l.Targets.Selector != nil || len(l.Targets.Members) != 0
+			}) {
+				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+			}
+		}
+		return requests
+	}
 	return func(b *builder.Builder) {
 		b.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, pod client.Object) []reconcile.Request {
-			var list netv1.LoadBalancerList
-			if err := c.List(ctx, &list, client.InNamespace(pod.GetNamespace())); err != nil {
-				ctrl.LoggerFrom(ctx).Error(err, "list the load balancers")
+			return balancersOf(ctx, pod.GetNamespace())
+		}))
+		b.Watches(&fabricv1.IP{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+			ip, ok := o.(*fabricv1.IP)
+			if !ok || ip.Spec.Namespace == "" {
 				return nil
 			}
-			var requests []reconcile.Request
-			for i := range list.Items {
-				if slices.ContainsFunc(list.Items[i].Spec.Listeners, func(l netv1.Listener) bool {
-					return l.Targets.Selector != nil || len(l.Targets.Members) != 0
-				}) {
-					requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
-				}
-			}
-			return requests
+			return balancersOf(ctx, ip.Spec.Namespace)
 		}))
 	}
 }

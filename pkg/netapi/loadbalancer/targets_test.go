@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -16,6 +17,7 @@ import (
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -55,14 +57,27 @@ func (e targetsEnv) subnet(t *testing.T, ns, name, network, record, cidr string)
 	s.Status.OVNName = record
 	netapi.Accept(&s.Status.Status, s.Generation)
 	require.NoError(t, e.api.Client.Status().Update(context.Background(), s))
-	e.api.Create(t, &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: record}, Spec: fabricv1.SubnetSpec{CIDRBlock: cidr}})
+	n := &netv1.Network{}
+	require.NoError(t, e.api.Client.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: network}, n))
+	e.api.Create(t, &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: record}, Spec: fabricv1.SubnetSpec{CIDRBlock: cidr, Vpc: n.Status.OVNName}})
+}
+
+// ipRecord is what Fabric writes for a port that it gave an address.
+func (e targetsEnv) ipRecord(t *testing.T, namespace, owner, provider, logicalSwitch, ip string) {
+	t.Helper()
+	err := e.api.Client.Create(context.Background(), &fabricv1.IP{
+		ObjectMeta: metav1.ObjectMeta{Name: ovs.PodNameToPortName(owner, namespace, provider)},
+		Spec:       fabricv1.IPSpec{Namespace: namespace, PodName: owner, Subnet: logicalSwitch, IPAddress: ip},
+	})
+	// The launcher pods of a VM have one record.
+	require.NoError(t, client.IgnoreAlreadyExists(err))
 }
 
 func (e targetsEnv) recordAnnotation(t *testing.T, record string) string {
 	t.Helper()
 	s := &fabricv1.Subnet{}
 	require.NoError(t, e.api.Client.Get(context.Background(), types.NamespacedName{Name: record}, s))
-	return s.Annotations[util.HealthSourceAnnotation]
+	return s.Annotations[util.HealthCheckSourceAnnotation]
 }
 
 type targetsNIC struct{ provider, logicalSwitch, router, ip string }
@@ -71,8 +86,8 @@ func (e targetsEnv) nic(ip string) targetsNIC {
 	return targetsNIC{util.OvnProvider, e.record, e.router, ip}
 }
 
-func (e targetsEnv) pod(t *testing.T, name string, labels map[string]string, change func(*corev1.Pod), nics ...targetsNIC) *corev1.Pod {
-	t.Helper()
+// annotated is a pod with the annotations of the interfaces.
+func (e targetsEnv) annotated(name string, labels map[string]string, nics ...targetsNIC) *corev1.Pod {
 	p := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: name, Labels: labels, Annotations: map[string]string{}},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
@@ -83,8 +98,18 @@ func (e targetsEnv) pod(t *testing.T, name string, labels map[string]string, cha
 		p.Annotations[n.provider+".cloudyfolks.io/logical_router"] = n.router
 		p.Annotations[n.provider+".cloudyfolks.io/ip_address"] = n.ip
 	}
+	return p
+}
+
+// pod is annotated and has the IP records of its interfaces.
+func (e targetsEnv) pod(t *testing.T, name string, labels map[string]string, change func(*corev1.Pod), nics ...targetsNIC) *corev1.Pod {
+	t.Helper()
+	p := e.annotated(name, labels, nics...)
 	if change != nil {
 		change(p)
+	}
+	for _, n := range nics {
+		e.ipRecord(t, e.ns, portOwner(p, n.provider), n.provider, n.logicalSwitch, n.ip)
 	}
 	e.api.Create(t, p)
 	return p
@@ -130,7 +155,7 @@ func TestResolveSelector(t *testing.T) {
 	}, backends)
 	require.Equal(t, map[string]string{"10.0.1.11": "10.0.1.200", "10.0.1.12": "10.0.1.200"}, sources)
 	require.Equal(t, "10.0.1.200", e.recordAnnotation(t, e.record))
-	held, ok := e.f.Addresses.Held(e.record, "HealthSource//"+e.record)
+	held, ok := e.f.Addresses.Held(e.record, "Subnet//"+e.record)
 	require.True(t, ok)
 	require.Equal(t, []string{"10.0.1.200"}, held.Addresses)
 
@@ -290,6 +315,75 @@ func TestResolveFrontendOfAnotherNamespace(t *testing.T) {
 	require.Equal(t, map[string]string{"10.0.9.40": "10.0.9.200"}, sources)
 }
 
+// forged is a pod with annotations that its owner wrote, and no record of its own.
+func (e targetsEnv) forged(t *testing.T, name string, labels map[string]string, nics ...targetsNIC) {
+	t.Helper()
+	e.api.Create(t, e.annotated(name, labels, nics...))
+}
+
+func TestResolveForgedAnnotations(t *testing.T) {
+	e := newTargetsEnv(t)
+	victim := e.api.Namespace(t)
+	router, record := victim+".net", victim+".sub"
+	e.network(t, victim, "net", router)
+	e.subnet(t, victim, "sub", "net", record, "10.0.9.0/24")
+	e.f.Addresses.Add(record, "10.0.9.200")
+	evil := map[string]string{"app": "evil"}
+
+	// A provider that the pod does not have, on the switch of another tenant.
+	e.forged(t, "stranger", evil, targetsNIC{"zz", record, router, "10.0.9.5"})
+	// The same, with a name that reads as the port of a pod of the other tenant.
+	e.ipRecord(t, victim, "dotted."+e.ns, util.OvnProvider, record, "10.0.9.6")
+	e.forged(t, "dotted", evil, targetsNIC{victim, record, router, "10.0.9.6"})
+	// A port that Fabric made, but the Subnet does not take pods of this namespace.
+	e.pod(t, "refused", evil, nil, targetsNIC{util.OvnProvider, record, router, "10.0.9.7"})
+	// A record of another switch than the annotation names.
+	e.ipRecord(t, e.ns, "moved", util.OvnProvider, e.record, "10.0.1.50")
+	e.forged(t, "moved", evil, targetsNIC{util.OvnProvider, record, router, "10.0.9.8"})
+
+	lb, listener := e.balancer(targetsSelector("evil"))
+	got, backends, sources, err := resolveTargets(context.Background(), e.api.Client, e.f.Deps, lb, listener)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.Empty(t, backends)
+	require.Empty(t, sources)
+	require.Empty(t, e.recordAnnotation(t, record))
+
+	// Of a real port, the router and the address are those of the records.
+	real := map[string]string{"app": "real"}
+	e.ipRecord(t, e.ns, "liar", util.OvnProvider, e.record, "10.0.1.60")
+	e.forged(t, "liar", real, targetsNIC{util.OvnProvider, e.record, router, "169.254.169.254"})
+	lb.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "sub"}}}
+	for _, frontend := range []*netv1.LoadBalancer{lb, netapitest.LoadBalancer(e.ns, "public", "ip")} {
+		got, backends, _, err = resolveTargets(context.Background(), e.api.Client, e.f.Deps, frontend, netv1.Listener{TargetPort: 8080, Targets: targetsSelector("real")})
+		require.NoError(t, err)
+		require.Equal(t, e.router, got)
+		require.Equal(t, []netapi.Backend{{Address: "10.0.1.60", Port: 8080, LogicalPort: "liar." + e.ns}}, backends)
+	}
+}
+
+// An earlier release probed from a Vip named like the Subnet record: its address stays.
+func TestResolveKeepsTheSourceOfTheVip(t *testing.T) {
+	e := newTargetsEnv(t)
+	ctx := context.Background()
+	// The kind has no status subresource.
+	e.api.Create(t, &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{Name: e.record},
+		Spec:       fabricv1.VipSpec{Subnet: e.record},
+		Status:     fabricv1.VipStatus{V4ip: "10.0.1.7"},
+	})
+	// The engine holds the address under the name of the Vip.
+	_, err := e.f.Addresses.Claim(ctx, netapi.Claim{Pool: e.record, Key: e.record, Addresses: []string{"10.0.1.7"}})
+	require.NoError(t, err)
+	e.pod(t, "a", map[string]string{"app": "web"}, nil, e.nic("10.0.1.12"))
+
+	_, _, sources := e.resolve(t, targetsSelector("web"))
+	require.Equal(t, map[string]string{"10.0.1.12": "10.0.1.7"}, sources)
+	require.Equal(t, "10.0.1.7", e.recordAnnotation(t, e.record))
+	_, held := e.f.Addresses.Held(e.record, "Subnet//"+e.record)
+	require.True(t, held)
+}
+
 func TestWatchTargets(t *testing.T) {
 	e := newTargetsEnv(t)
 	selecting := netapitest.LoadBalancer(e.ns, "selecting", "ip")
@@ -313,4 +407,7 @@ func TestWatchTargets(t *testing.T) {
 	for len(seen) > 0 {
 		require.Equal(t, "selecting", <-seen)
 	}
+	e.ipRecord(t, e.ns, "late", util.OvnProvider, e.record, "10.0.1.70")
+	require.Eventually(t, func() bool { return len(seen) > 0 }, waitFor, tick)
+	require.Equal(t, "selecting", <-seen)
 }

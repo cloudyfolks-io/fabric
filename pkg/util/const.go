@@ -38,15 +38,13 @@ const (
 	FipFinalizer                 = "fabric.cloudyfolks.io/fip"
 	VipAnnotation                = "fabric.cloudyfolks.io/vip"
 	AAPsAnnotation               = "fabric.cloudyfolks.io/aaps"
+	HealthCheckSourceAnnotation  = "fabric.cloudyfolks.io/health_check_source"
 	ChassisAnnotation            = "fabric.cloudyfolks.io/chassis"
 	VMAnnotation                 = "fabric.cloudyfolks.io/virtualmachine"
 	ActivationStrategyAnnotation = "fabric.cloudyfolks.io/activation_strategy"
 	// BgpRouterIDAnnotation on a Node sets the BGP router id that the
 	// fabric-frr agent of that node renders.
 	BgpRouterIDAnnotation = "fabric.cloudyfolks.io/bgp_router_id"
-
-	// HealthSourceAnnotation is on a Subnet record: the addresses that health checks of its ports come from.
-	HealthSourceAnnotation = "fabric.cloudyfolks.io/health-source"
 
 	VpcEipAnnotation  = "fabric.cloudyfolks.io/vpc_eip"
 	VpcDnatEPortLabel = "fabric.cloudyfolks.io/vpc_dnat_eport"
