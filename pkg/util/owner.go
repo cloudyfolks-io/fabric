@@ -10,3 +10,6 @@ const (
 	EffectiveIngressRateAnnotationTemplate = "%s.cloudyfolks.io/effective_ingress_rate"
 	EffectiveEgressRateAnnotationTemplate  = "%s.cloudyfolks.io/effective_egress_rate"
 )
+
+// RouterPortKey marks a router port that RouterPorts attached. Its value is the external subnet.
+const RouterPortKey = "fabric.cloudyfolks.io/router_port"

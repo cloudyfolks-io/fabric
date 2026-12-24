@@ -7,7 +7,6 @@ import (
 	"slices"
 	"sort"
 
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -28,6 +27,11 @@ func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, custVpcEnableExt
 	}
 
 	if err := c.reconcileVpcExternalSubnetConnections(vpc, defaultExternalSubnetExist); err != nil {
+		return err
+	}
+
+	if err := c.ensureVpcExternalPorts(vpc); err != nil {
+		klog.Errorf("failed to store the external ports of vpc %s: %v", vpc.Name, err)
 		return err
 	}
 
@@ -329,34 +333,35 @@ func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
 		klog.Error(err)
 		return err
 	}
-	lrpEipName := fmt.Sprintf("%s-%s", key, subnet)
-	cachedEip, err := c.ovnEipsLister.Get(lrpEipName)
-	var needCreateEip bool
+	lrpName := fmt.Sprintf("%s-%s", key, subnet)
+	vpc, err := c.config.FabricClient.FabricV1().Vpcs().Get(context.Background(), key, metav1.GetOptions{})
 	if err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Error(err)
-			return err
-		}
-		needCreateEip = true
+		klog.Error(err)
+		return err
 	}
-	var v4ip, v6ip, mac string
-	klog.V(3).Infof("create vpc lrp eip %s", lrpEipName)
-	if needCreateEip {
-		if v4ip, v6ip, mac, err = c.acquireIPAddress(subnet, lrpEipName, lrpEipName); err != nil {
-			klog.Errorf("failed to acquire ip address for lrp eip %s, %v", lrpEipName, err)
-			return err
-		}
-		if err := c.createOrUpdateOvnEipCR(lrpEipName, subnet, v4ip, v6ip, mac, util.OvnEipTypeLRP); err != nil {
-			klog.Errorf("failed to create ovn eip for lrp %s: %v", lrpEipName, err)
-			return err
-		}
+	port, known, err := c.knownExternalPort(vpc, subnet)
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	if known {
+		err = c.claimRouterPort(lrpName, subnet, port.IP, port.MAC)
 	} else {
-		v4ip = cachedEip.Spec.V4Ip
-		v6ip = cachedEip.Spec.V6Ip
-		mac = cachedEip.Spec.MacAddress
+		var v4ip, v6ip string
+		v4ip, v6ip, port.MAC, err = c.acquireIPAddress(subnet, lrpName, lrpName)
+		port.Subnet, port.IP = subnet, util.GetStringIP(v4ip, v6ip)
 	}
-	if (v4ip == "" && v6ip == "") || mac == "" {
-		err := fmt.Errorf("lrp '%s' ip or mac should not be empty", lrpEipName)
+	if err != nil {
+		klog.Errorf("failed to acquire ip address for lrp %s, %v", lrpName, err)
+		return err
+	}
+	if port.IP == "" || port.MAC == "" {
+		err := fmt.Errorf("lrp '%s' ip or mac should not be empty", lrpName)
+		klog.Error(err)
+		return err
+	}
+	// the address is stored before the port exists, so a restart between the two keeps it
+	if err = c.recordVpcExternalPort(key, port); err != nil {
 		klog.Error(err)
 		return err
 	}
@@ -371,15 +376,14 @@ func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
 		return err
 	}
 
-	ipCidr, err := util.GetIPAddrWithMask(util.GetStringIP(v4ip, v6ip), cachedSubnet.Spec.CIDRBlock)
+	ipCidr, err := util.GetIPAddrWithMask(port.IP, cachedSubnet.Spec.CIDRBlock)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
 	lspName := fmt.Sprintf("%s-%s", subnet, key)
-	lrpName := fmt.Sprintf("%s-%s", key, subnet)
 
-	if err := c.OVNNbClient.CreateLogicalPatchPort(subnet, key, lspName, lrpName, ipCidr, mac, chassises...); err != nil {
+	if err := c.OVNNbClient.CreateLogicalPatchPort(subnet, key, lspName, lrpName, ipCidr, port.MAC, chassises...); err != nil {
 		klog.Errorf("failed to connect router '%s' to external: %v", key, err)
 		return err
 	}
@@ -394,11 +398,14 @@ func (c *Controller) handleDelVpcExternalSubnet(key, subnet string) error {
 		klog.Errorf("failed to disconnect router '%s' to external, %v", key, err)
 		return err
 	}
-	if err := c.config.FabricClient.FabricV1().OvnEips().Delete(context.Background(), lrpName, metav1.DeleteOptions{}); err != nil {
-		if !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to delete ovn eip %s, %v", lrpName, err)
-			return err
-		}
+	if err := c.deleteLegacyLrpEip(lrpName); err != nil {
+		klog.Errorf("failed to delete ovn eip %s, %v", lrpName, err)
+		return err
+	}
+	c.ipam.ReleaseAddressByPod(lrpName, subnet)
+	if err := c.removeVpcExternalPort(key, subnet); err != nil {
+		klog.Errorf("failed to remove external port %s from vpc %s, %v", subnet, key, err)
+		return err
 	}
 	if err := c.OVNNbClient.DeleteBFDByDstIP(lrpName, ""); err != nil {
 		klog.Error(err)

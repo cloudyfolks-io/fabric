@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -30,6 +31,7 @@ func TestInitIPAM_RestoresBothFamiliesOfOvnEip(t *testing.T) {
 	require.NoError(t, err)
 	c := fc.fakeController
 
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)
 	require.NoError(t, c.InitIPAM())
 
 	addresses := c.ipam.GetPodAddress("eip")

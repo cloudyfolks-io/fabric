@@ -2514,6 +2514,7 @@ func TestRestartedStatefulSetKeepsItsAddressAfterIPAMRestore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)
 	require.NoError(t, c.InitIPAM())
 	expectNoPortHoldsAddress(fc)
 

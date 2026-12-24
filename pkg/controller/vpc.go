@@ -570,6 +570,7 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		merged.EnableExternal = newVpc.Status.EnableExternal
 		merged.EnableBfd = newVpc.Status.EnableBfd
 		merged.ExtraExternalSubnets = newVpc.Status.ExtraExternalSubnets
+		merged.ExternalPorts = newVpc.Status.ExternalPorts
 		newVpc.Status = merged
 		_, err = c.config.FabricClient.FabricV1().Vpcs().UpdateStatus(context.Background(), newVpc, metav1.UpdateOptions{})
 		return err
