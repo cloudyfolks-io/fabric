@@ -60,6 +60,7 @@ func Translate(in Input) (ir.Config, Statuses, error) {
 	t.certificates()
 	t.routes()
 	cfg := t.config()
+	t.policies(&cfg)
 	t.listenerSetStatuses()
 	t.listenerStatuses()
 	return cfg, t.status, nil
