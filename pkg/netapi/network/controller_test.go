@@ -13,7 +13,9 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -248,6 +250,13 @@ func TestNetworkRefusals(t *testing.T) {
 	h.api.Create(t, missing)
 	h.waitReason(t, missing, netv1.ConditionAccepted, netv1.ReasonRefNotFound)
 
+	// A programmed router does not make a refused Network Ready.
+	h.program(t, h.record(t, missing), nil)
+	require.Never(t, func() bool {
+		require.NoError(t, h.api.Client.Get(context.Background(), client.ObjectKeyFromObject(missing), missing))
+		return condition(missing.Status.Status, netv1.ConditionReady).Status != metav1.ConditionFalse
+	}, 2*time.Second, 50*time.Millisecond)
+
 	first := netapitest.Network(h.ns, "first", "10.0.0.0/16")
 	first.Annotations = map[string]string{netv1.AnnotationRecordName: h.ns + "-shared"}
 	h.api.Create(t, first)
@@ -332,4 +341,126 @@ func TestNetworkDryRunWritesNothing(t *testing.T) {
 	require.Empty(t, network.Finalizers)
 	err := h.api.Client.Get(context.Background(), client.ObjectKey{Name: network.Status.OVNName}, &fabricv1.Vpc{})
 	require.True(t, k8serrors.IsNotFound(err), "%v", err)
+}
+
+func TestNetworkAdoptsAnImplicitRecordAndAddsASwitch(t *testing.T) {
+	h := start(t)
+	other := h.externalNetwork(t, "other", "198.51.100.0/24", "198.51.100.1")
+	record := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: engineExternalSubnet}, Spec: fabricv1.SubnetSpec{CIDRBlock: "203.0.113.0/24", Gateway: "203.0.113.1"}}
+	h.api.Create(t, record)
+	t.Cleanup(func() { require.NoError(t, h.api.Client.Delete(context.Background(), record)) })
+	name := h.ns + "-old"
+	h.api.Create(t, &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: fabricv1.VpcSpec{
+			EnableExternal: true,
+			StaticRoutes:   []*fabricv1.StaticRoute{{Policy: fabricv1.PolicyDst, CIDR: "0.0.0.0/0", NextHopIP: "203.0.113.254"}},
+		},
+	})
+	network := netapitest.Network(h.ns, "n", "10.0.0.0/16")
+	network.Annotations = map[string]string{netv1.AnnotationRecordName: name}
+	network.Spec.ExternalNetworkRefs = []netv1.LocalRef{{Name: other.Name}}
+	h.api.Create(t, network)
+
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	h.api.Eventually(t, vpc, func() bool { return len(vpc.Spec.ExtraExternalSubnets) != 0 })
+	require.Equal(t, []string{engineExternalSubnet, other.Name}, vpc.Spec.ExtraExternalSubnets)
+	require.Equal(t, "203.0.113.254", vpc.Spec.StaticRoutes[0].NextHopIP)
+}
+
+func TestNeedsCountOnlyNamespacesThatTheNetworkAllows(t *testing.T) {
+	api := netapitest.Start(t)
+	ns, other := api.Namespace(t), api.Namespace(t)
+	network := netapitest.Network(ns, "n", "10.0.0.0/16")
+	subnet := netapitest.Subnet(other, "s", "n", "10.0.1.0/24")
+	subnet.Spec.NetworkRef.Namespace = ns
+	address := netapitest.ElasticIP(other, "address")
+	address.Spec.ExternalNetworkRef = &netv1.LocalRef{Name: "by-address"}
+	address.Spec.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadAddress, Address: "10.0.1.5", SubnetRef: &netv1.LocalRef{Name: "s"}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: other, Name: "p", Labels: map[string]string{"app": "p"}, Annotations: map[string]string{
+			"fabric.cloudyfolks.io/logical_router": "record",
+		}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
+	}
+	forged := netapitest.ElasticIP(other, "pod")
+	forged.Spec.ExternalNetworkRef = &netv1.LocalRef{Name: "by-pod"}
+	forged.Spec.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "p"}
+	balanced := netapitest.ElasticIP(other, "balanced")
+	balanced.Spec.ExternalNetworkRef = &netv1.LocalRef{Name: "by-balancer"}
+	balancer := &netv1.LoadBalancer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: other, Name: "b"},
+		Spec: netv1.LoadBalancerSpec{
+			Frontend: netv1.Frontend{ElasticIPRef: &netv1.LocalRef{Name: "balanced"}},
+			Listeners: []netv1.Listener{{
+				Protocol: "TCP", Port: 80, TargetPort: 80,
+				Targets: netv1.Targets{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "p"}}},
+			}},
+		},
+	}
+	api.Create(t, network, subnet, pod, address, forged, balanced, balancer)
+
+	read := func(platform ...string) []string {
+		t.Helper()
+		used, err := needReader{Reader: api.Client, network: network, record: "record", platform: platform}.needsOf(context.Background())
+		require.NoError(t, err)
+		return used.externalNetworks
+	}
+	all := []string{"by-address", "by-balancer", "by-pod"}
+	require.Empty(t, read())
+	require.Equal(t, all, read(other))
+	network.Spec.AllowedNamespaces = netv1.AllowedNamespaces{From: netv1.NamespacesFromAll}
+	require.Equal(t, all, read())
+}
+
+type countingReader struct {
+	client.Reader
+	lists int
+}
+
+func (c *countingReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	c.lists++
+	return c.Reader.List(ctx, list, opts...)
+}
+
+func TestNetworkReadsPastTheCacheOnlyToClaim(t *testing.T) {
+	api := netapitest.Start(t)
+	f := netapitest.NewDeps(t)
+	ns := api.Namespace(t)
+	network := netapitest.Network(ns, "n", "10.0.0.0/16")
+	api.Create(t, network)
+	live := &countingReader{Reader: api.Client}
+	r := newReconciler(api.Client, live, f.Deps)
+	r.checkRange = func(netip.Prefix, rangepolicy.Policy, []rangepolicy.Named) *netapi.Refusal { return nil }
+	reconcile := func(n *netv1.Network) ctrl.Result {
+		t.Helper()
+		result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(n)})
+		require.NoError(t, err)
+		return result
+	}
+
+	reconcile(network)
+	require.Positive(t, live.lists)
+	live.lists = 0
+	require.NoError(t, api.Client.Get(context.Background(), client.ObjectKeyFromObject(network), network))
+	require.NotEmpty(t, network.Status.OVNName)
+	reconcile(network)
+	require.Zero(t, live.lists)
+
+	later := netapitest.Network(ns, "later", "10.0.0.0/16")
+	later.Annotations = map[string]string{netv1.AnnotationRecordName: network.Status.OVNName}
+	api.Create(t, later)
+	require.Equal(t, time.Minute, reconcile(later).RequeueAfter)
+}
+
+func TestExternalChangedIgnoresCounters(t *testing.T) {
+	before := netapitest.ExternalNetwork("e", "pn", "203.0.113.0/24", "203.0.113.1")
+	passes := func(change func(*netv1.ExternalNetwork)) bool {
+		after := before.DeepCopy()
+		change(after)
+		return externalChanged.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})
+	}
+	require.False(t, passes(func(n *netv1.ExternalNetwork) { n.Status.InUse++ }))
+	require.True(t, passes(func(n *netv1.ExternalNetwork) { n.Status.OVNName = "e" }))
+	require.True(t, passes(func(n *netv1.ExternalNetwork) { n.Generation++ }))
 }

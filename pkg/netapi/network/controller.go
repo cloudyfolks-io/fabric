@@ -28,6 +28,8 @@ import (
 
 const (
 	pendingRequeue = 5 * time.Second
+	// What a refusal waits for has no watch, and tenants can make many refused objects.
+	refusedRequeue = time.Minute
 	// The configuration has no watch, so a dry run looks again by itself.
 	dryRunRequeue     = time.Minute
 	remainingShown    = 3
@@ -72,7 +74,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	generation := network.Generation
 	refuse := func(reason, message string) (ctrl.Result, error) {
 		netapi.Refuse(status, generation, reason, message)
-		return ctrl.Result{RequeueAfter: pendingRequeue}, netapi.Publish(ctx, r.client, network, before)
+		return ctrl.Result{RequeueAfter: refusedRequeue}, netapi.Publish(ctx, r.client, network, before)
 	}
 
 	name := netapi.OVNName(network, network.Status.OVNName, netv1.RecordName)
@@ -111,7 +113,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	external, err := r.external(ctx, network, name)
+	external, err := r.external(ctx, network, name, cfg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -152,6 +154,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		netapi.Accept(status, generation)
 	}
 
+	// A refusal already says why the object is not Ready.
+	accepted := meta.IsStatusConditionTrue(status.Conditions, netv1.ConditionAccepted)
 	result := ctrl.Result{}
 	if cfg.DryRun {
 		result.RequeueAfter = dryRunRequeue
@@ -162,7 +166,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			message = "dry run: the Vpc record would change in " + strings.Join(changed, ", ")
 		}
 		klog.Infof("network %s: %s", req, message)
-		netapi.NotReady(status, generation, netv1.ReasonNotProgrammed, message)
+		if accepted {
+			netapi.NotReady(status, generation, netv1.ReasonNotProgrammed, message)
+		}
 	} else {
 		applied, err := r.apply(ctx, network, name, wanted)
 		if errors.Is(err, netapi.ErrRecordTaken) {
@@ -179,10 +185,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if pending := external.pending; pending != nil {
 			missing = pending.Message
 		}
-		if missing != "" {
+		switch {
+		case missing != "" && accepted:
 			result.RequeueAfter = pendingRequeue
 			netapi.NotReady(status, generation, netv1.ReasonPending, missing)
-		} else {
+		case missing != "":
+			result.RequeueAfter = refusedRequeue
+		case accepted:
 			netapi.Ready(status, generation)
 		}
 	}
@@ -202,11 +211,16 @@ func ownerOf(network *netv1.Network) netapi.Owner {
 // holder names another Network that has the router of this name before this one: the one
 // with it in its status, else the older one.
 func (r *reconciler) holder(ctx context.Context, network *netv1.Network, name string) (string, error) {
+	mine := network.Status.OVNName == name
+	// Only a first claim of a name has to see what the cache may not hold yet.
+	reader := r.live
+	if mine {
+		reader = r.client
+	}
 	var all netv1.NetworkList
-	if err := r.live.List(ctx, &all); err != nil {
+	if err := reader.List(ctx, &all); err != nil {
 		return "", err
 	}
-	mine := network.Status.OVNName == name
 	for i := range all.Items {
 		other := &all.Items[i]
 		if other.UID == network.UID || netapi.OVNName(other, other.Status.OVNName, netv1.RecordName) != name {
@@ -260,7 +274,7 @@ type externalPlan struct {
 	pending   *problem // an ExternalNetwork that is not programmed yet
 }
 
-func (r *reconciler) external(ctx context.Context, network *netv1.Network, record string) (externalPlan, error) {
+func (r *reconciler) external(ctx context.Context, network *netv1.Network, record string, cfg netapi.Config) (externalPlan, error) {
 	var list netv1.ExternalNetworkList
 	if err := r.client.List(ctx, &list); err != nil {
 		return externalPlan{}, err
@@ -274,7 +288,7 @@ func (r *reconciler) external(ctx context.Context, network *netv1.Network, recor
 			fallback = n
 		}
 	}
-	reader := needReader{Reader: r.client, network: network, record: record}
+	reader := needReader{Reader: r.client, network: network, record: record, platform: cfg.PlatformNamespaces}
 	if fallback != nil {
 		reader.fallback = fallback.Name
 	}
@@ -380,9 +394,14 @@ func (r *reconciler) vrfID(ctx context.Context, network *netv1.Network, record *
 	for _, reserved := range cfg.ReservedVRFs {
 		used[reserved] = true
 	}
+	// Only a new id has to see what the cache may not hold yet.
+	reader := r.live
+	if held != 0 {
+		reader = r.client
+	}
 	var networks netv1.NetworkList
 	var records fabricv1.VpcList
-	if err := errors.Join(r.live.List(ctx, &networks), r.live.List(ctx, &records)); err != nil {
+	if err := errors.Join(reader.List(ctx, &networks), reader.List(ctx, &records)); err != nil {
 		return 0, err
 	}
 	for i := range networks.Items {

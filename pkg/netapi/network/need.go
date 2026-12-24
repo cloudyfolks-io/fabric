@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
 const (
@@ -34,6 +35,16 @@ type needReader struct {
 	network  *netv1.Network
 	record   string
 	fallback string // the default ExternalNetwork
+	platform []string
+}
+
+// admits says whether objects of the namespace may ask something of the router. Any
+// namespace can name a Network, so what it says counts only when the Network allows it.
+func (n needReader) admits(ctx context.Context, namespace string) (bool, error) {
+	if slices.Contains(n.platform, namespace) {
+		return true, nil
+	}
+	return netapi.Permitted(ctx, n.Reader, n.network.Namespace, n.network.Spec.AllowedNamespaces, namespace)
 }
 
 // needsOf reads the gateways, addresses and balancers that use the Network.
@@ -89,6 +100,13 @@ func (n needReader) needsOf(ctx context.Context) (needs, error) {
 		return out, err
 	}
 	for _, eip := range eips.Items {
+		admitted, err := n.admits(ctx, eip.Namespace)
+		if err != nil {
+			return out, err
+		}
+		if !admitted {
+			continue
+		}
 		var targets []netv1.WorkloadRef
 		if eip.Spec.Target != nil {
 			targets = append(targets, *eip.Spec.Target)
@@ -117,6 +135,13 @@ func (n needReader) needsOf(ctx context.Context) (needs, error) {
 	}
 	for _, balancer := range balancers.Items {
 		if balancer.Spec.Frontend.ElasticIPRef == nil {
+			continue
+		}
+		admitted, err := n.admits(ctx, balancer.Namespace)
+		if err != nil {
+			return out, err
+		}
+		if !admitted {
 			continue
 		}
 		here, err := n.hasTargets(ctx, &balancer)

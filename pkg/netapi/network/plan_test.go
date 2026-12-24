@@ -68,6 +68,17 @@ func TestPlanRouterKeepsARecordOnTheDefaultExternalSwitch(t *testing.T) {
 	require.Equal(t, current, got)
 }
 
+func TestPlanRouterNamesTheDefaultExternalSwitchOfAnImplicitRecord(t *testing.T) {
+	current := fabricv1.VpcSpec{EnableExternal: true, StaticRoutes: []*fabricv1.StaticRoute{dst("0.0.0.0/0", "192.0.2.1")}}
+	got := planRouter(routerInput{current: current, wanted: []carrier{backup}, switches: switches})
+	require.Equal(t, []string{"external", "provider-backup"}, got.ExtraExternalSubnets)
+	require.Equal(t, []*fabricv1.StaticRoute{dst("0.0.0.0/0", "192.0.2.1")}, got.StaticRoutes)
+	require.Equal(t, got, planRouter(routerInput{current: got, wanted: []carrier{backup}, switches: switches}))
+
+	got = planRouter(routerInput{current: current, wanted: []carrier{backup}, switches: switches, detach: map[string]bool{"external": true}})
+	require.Equal(t, []string{"provider-backup"}, got.ExtraExternalSubnets)
+}
+
 func TestPlanRouterBGP(t *testing.T) {
 	got := planRouter(routerInput{wanted: []carrier{transit}, switches: switches, vrf: 1000})
 	require.Equal(t, fabricv1.VpcSpec{

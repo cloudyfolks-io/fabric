@@ -66,8 +66,15 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 			add(name)
 		}
 	}
-	implicit := cur.EnableExternal && len(cur.ExtraExternalSubnets) == 0 && !in.detach[engineExternalSubnet] &&
-		(len(subnets) == 0 || slices.Equal(subnets, []string{engineExternalSubnet}))
+	implicit := cur.EnableExternal && len(cur.ExtraExternalSubnets) == 0 && !in.detach[engineExternalSubnet]
+	if implicit && slices.ContainsFunc(subnets, func(s string) bool { return s != engineExternalSubnet }) {
+		// The list has to name the switch the router is on, or the engine disconnects it.
+		implicit = false
+		if _, exists := in.switches[engineExternalSubnet]; exists {
+			rest := slices.DeleteFunc(subnets, func(s string) bool { return s == engineExternalSubnet })
+			subnets = slices.Insert(rest, 0, engineExternalSubnet)
+		}
+	}
 
 	out := fabricv1.VpcSpec{EnableExternal: implicit || len(subnets) != 0}
 	if !implicit {

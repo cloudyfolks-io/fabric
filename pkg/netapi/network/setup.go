@@ -10,6 +10,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -45,7 +46,8 @@ func add(mgr manager.Manager, r *reconciler) error {
 			}
 			return []reconcile.Request{{NamespacedName: networkOf(subnet)}}
 		})).
-		Watches(&netv1.ExternalNetwork{}, every).
+		// Its counters change with every address, which no Network reads.
+		Watches(&netv1.ExternalNetwork{}, every, builder.WithPredicates(externalChanged)).
 		Watches(&netv1.InternetGateway{}, ofNamespace).
 		Watches(&netv1.ElasticIP{}, ofNamespace).
 		Watches(&netv1.LoadBalancer{}, ofNamespace).
@@ -70,6 +72,13 @@ func add(mgr manager.Manager, r *reconciler) error {
 		return nil
 	}))
 }
+
+// externalChanged passes the changes of an ExternalNetwork that a router can see.
+var externalChanged = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+	before, wasOne := e.ObjectOld.(*netv1.ExternalNetwork)
+	after, isOne := e.ObjectNew.(*netv1.ExternalNetwork)
+	return !wasOne || !isOne || before.Generation != after.Generation || before.Status.OVNName != after.Status.OVNName
+}}
 
 func recordOwner(_ context.Context, obj client.Object) []reconcile.Request {
 	labels := obj.GetLabels()
