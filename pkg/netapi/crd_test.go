@@ -2,43 +2,21 @@ package netapi_test
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	gatewayv1 "github.com/cloudyfolks-io/fabric/pkg/apis/gateway/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 )
 
-func startAPI(t *testing.T) client.Client {
-	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is not set, make ut sets it")
-	}
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{"../../charts/fabric/charts/fabric-crds/templates/crds.yaml"},
-		ErrorIfCRDPathMissing: true,
-	}
-	cfg, err := env.Start()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, env.Stop()) })
-
-	scheme := runtime.NewScheme()
-	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	require.NoError(t, netv1.AddToScheme(scheme))
-	require.NoError(t, gatewayv1.AddToScheme(scheme))
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	require.NoError(t, err)
-	return c
-}
+// TestMain is here for every test of the package that needs the API server.
+func TestMain(m *testing.M) { netapitest.Main(m) }
 
 func meta(name string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: name, Namespace: "default"}
@@ -62,7 +40,10 @@ func check[T client.Object](t *testing.T, c client.Client, valid func() T, creat
 			t.Errorf("create %T: got %v, want %q", obj, err, b.want)
 		}
 	}
-	require.NoError(t, c.Create(ctx, valid()))
+	first := valid()
+	require.NoError(t, c.Create(ctx, first))
+	// The API server is that of the package: -count runs this again.
+	t.Cleanup(func() { require.NoError(t, c.Delete(ctx, first)) })
 	for _, b := range updates {
 		obj := valid()
 		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), obj))
@@ -98,7 +79,7 @@ func many(n int, v string) []string {
 const badName = "DNS label"
 
 func TestCRDs(t *testing.T) {
-	c := startAPI(t)
+	c := netapitest.Start(t).Client
 	long := strings.Repeat("a", 64)
 
 	t.Run("Network", func(t *testing.T) {

@@ -16,7 +16,9 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
 
-// NewNB returns a client of a northbound database in memory, with the real schema.
+// NewNB returns a client of a northbound database in memory, with the real schema and
+// the NB_Global row. The server is the one of libovsdb, in this process: no ovn-northd
+// runs, so nothing sets status columns such as up.
 func NewNB(t testing.TB) *ovs.OVNNbClient {
 	t.Helper()
 	schema := ovnnb.Schema()
@@ -54,5 +56,6 @@ func NewNB(t testing.TB) *ovs.OVNNbClient {
 	nb, err := ovs.NewOvnNbClient("unix:"+socket, 10, 10, 0, 3)
 	require.NoError(t, err)
 	t.Cleanup(nb.Close)
+	require.NoError(t, nb.CreateNbGlobal(&ovnnb.NBGlobal{}))
 	return nb
 }
