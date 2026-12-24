@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/cloudyfolks-io/fabric/pkg/ipam"
@@ -24,7 +25,9 @@ func (addresses) Claim(context.Context, netapi.Claim) (netapi.Claim, error) {
 
 func (addresses) Release(string, string) {}
 
-// Restore takes every claim that the restorers return.
+// Restore takes every claim that the restorers return. A claim that cannot be taken is
+// logged and left to the controller of its object, which reports it: one object must not
+// stop the start of the CNI.
 func Restore(ctx context.Context, reader client.Reader, a netapi.Addresses, restorers []netapi.Restorer) error {
 	for _, restore := range restorers {
 		claims, err := restore(ctx, reader)
@@ -33,7 +36,7 @@ func Restore(ctx context.Context, reader client.Reader, a netapi.Addresses, rest
 		}
 		for _, claim := range claims {
 			if _, err := a.Claim(ctx, claim); err != nil {
-				return fmt.Errorf("restore claim %s of pool %s: %w", claim.Key, claim.Pool, err)
+				klog.Errorf("restore claim %s of pool %s: %v", claim.Key, claim.Pool, err)
 			}
 		}
 	}
