@@ -38,6 +38,7 @@ const (
 	FipFinalizer                 = "fabric.cloudyfolks.io/fip"
 	VipAnnotation                = "fabric.cloudyfolks.io/vip"
 	AAPsAnnotation               = "fabric.cloudyfolks.io/aaps"
+	HealthCheckSourceAnnotation  = "fabric.cloudyfolks.io/health_check_source"
 	ChassisAnnotation            = "fabric.cloudyfolks.io/chassis"
 	VMAnnotation                 = "fabric.cloudyfolks.io/virtualmachine"
 	ActivationStrategyAnnotation = "fabric.cloudyfolks.io/activation_strategy"

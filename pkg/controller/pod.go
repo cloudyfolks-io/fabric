@@ -303,30 +303,6 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 
 	c.enqueueStaticEndpointUpdateInNamespace(oldPod.Namespace)
 
-	if oldPod.Annotations[util.AAPsAnnotation] != "" || newPod.Annotations[util.AAPsAnnotation] != "" {
-		oldAAPs := strings.Split(oldPod.Annotations[util.AAPsAnnotation], ",")
-		newAAPs := strings.Split(newPod.Annotations[util.AAPsAnnotation], ",")
-		var vipNames []string
-		for _, vipName := range oldAAPs {
-			vipNames = append(vipNames, strings.TrimSpace(vipName))
-		}
-		for _, vipName := range newAAPs {
-			vipName = strings.TrimSpace(vipName)
-			if !slices.Contains(vipNames, vipName) {
-				vipNames = append(vipNames, vipName)
-			}
-		}
-		for _, vipName := range vipNames {
-			if vip, err := c.virtualIpsLister.Get(vipName); err == nil {
-				if vip.Spec.Namespace != newPod.Namespace {
-					continue
-				}
-				klog.Infof("enqueue update virtual parents for %s", vipName)
-				c.updateVirtualParentsQueue.Add(vipName)
-			}
-		}
-	}
-
 	if newPod.Spec.HostNetwork || oldPod.ResourceVersion == newPod.ResourceVersion {
 		return
 	}
@@ -431,9 +407,7 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		newSg := newPod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
 		oldVips := oldPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
 		newVips := newPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
-		oldAAPs := oldPod.Annotations[util.AAPsAnnotation]
-		newAAPs := newPod.Annotations[util.AAPsAnnotation]
-		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips || oldAAPs != newAAPs {
+		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips {
 			c.updatePodSecurityQueue.Add(key)
 			break
 		}
@@ -1074,18 +1048,6 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		return nil
 	}
 
-	if aaps := pod.Annotations[util.AAPsAnnotation]; aaps != "" {
-		for vipName := range strings.SplitSeq(aaps, ",") {
-			if vip, err := c.virtualIpsLister.Get(vipName); err == nil {
-				if vip.Spec.Namespace != pod.Namespace {
-					continue
-				}
-				klog.Infof("enqueue update virtual parents for %s", vipName)
-				c.updateVirtualParentsQueue.Add(vipName)
-			}
-		}
-	}
-
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, podName)
 
 	isStsPod, stsName, stsUID := isStatefulSetPod(pod)
@@ -1338,17 +1300,11 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 				c.updateSubnetStatusQueue.Add(podNet.Subnet.Name)
 			}
 		}
-		if pod.Annotations[util.VipAnnotation] != "" {
-			vip, vipErr := c.virtualIpsLister.Get(pod.Annotations[util.VipAnnotation])
-			vipWillChange := vipErr == nil && vip.Labels[util.IPReservedLabel] != ""
-			stage = "releaseVIP"
-			if err = c.releaseVip(pod.Annotations[util.VipAnnotation]); err != nil {
-				klog.Errorf("failed to clean label from vip %s, %v", pod.Annotations[util.VipAnnotation], err)
+		if name := pod.Annotations[util.VipAnnotation]; name != "" {
+			stage = "holdVIP"
+			if err = c.holdVipByName(name); err != nil {
+				klog.Errorf("failed to hold the address of vip %s: %v", name, err)
 				return err
-			}
-			if vipWillChange {
-				changed = true
-				released = append(released, "vip="+pod.Annotations[util.VipAnnotation])
 			}
 		}
 	}
@@ -2350,24 +2306,12 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, str
 		return "", "", "", podNet.Subnet, err
 	}
 
-	var checkVMPod bool
-	isStsPod, _, _ := isStatefulSetPod(pod)
-
-	vipName := pod.Annotations[util.VipAnnotation]
-	if vipName != "" {
-		vip, err := c.virtualIpsLister.Get(vipName)
-		if err != nil {
-			klog.Errorf("failed to get static vip '%s', %v", vipName, err)
-			return "", "", "", podNet.Subnet, err
-		}
-		if c.config.EnableKeepVMIP {
-			checkVMPod, _ = isVMPod(pod)
-		}
-		if err = c.podReuseVip(vipName, portName, isStsPod || checkVMPod); err != nil {
-			return "", "", "", podNet.Subnet, err
-		}
-		return vip.Status.V4ip, vip.Status.V6ip, vip.Status.Mac, podNet.Subnet, nil
+	if vipName := pod.Annotations[util.VipAnnotation]; vipName != "" {
+		v4ip, v6ip, mac, err := c.acquireVipAddress(vipName, key, portName)
+		return v4ip, v6ip, mac, podNet.Subnet, err
 	}
+
+	isStsPod, _, _ := isStatefulSetPod(pod)
 
 	var macPointer *string
 	if podNet.NadName != "" && podNet.NadNamespace != "" && podNet.InterfaceName != "" {
@@ -3057,44 +3001,6 @@ func getPodType(pod *v1.Pod) string {
 
 func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) map[string]string {
 	vipsListMap := make(map[string][]string)
-	var vipNamesList []string
-	for vipName := range strings.SplitSeq(strings.TrimSpace(pod.Annotations[util.AAPsAnnotation]), ",") {
-		if vipName = strings.TrimSpace(vipName); vipName == "" {
-			continue
-		}
-		if !slices.Contains(vipNamesList, vipName) {
-			vipNamesList = append(vipNamesList, vipName)
-		} else {
-			continue
-		}
-		vip, err := c.virtualIpsLister.Get(vipName)
-		if err != nil {
-			klog.Errorf("failed to get vip %s, %v", vipName, err)
-			continue
-		}
-		if vip.Spec.Namespace != pod.Namespace || (vip.Status.V4ip == "" && vip.Status.V6ip == "") {
-			continue
-		}
-		for _, podNet := range podNets {
-			if podNet.Subnet.Name == vip.Spec.Subnet {
-				key := fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)
-				vipsList := vipsListMap[key]
-				if vipsList == nil {
-					vipsList = []string{}
-				}
-
-				if util.IsValidIP(vip.Status.V4ip) {
-					vipsList = append(vipsList, vip.Status.V4ip)
-				}
-				if util.IsValidIP(vip.Status.V6ip) {
-					vipsList = append(vipsList, vip.Status.V6ip)
-				}
-
-				vipsListMap[key] = vipsList
-			}
-		}
-	}
-
 	for _, podNet := range podNets {
 		vipStr := pod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
 		if vipStr == "" {

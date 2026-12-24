@@ -145,14 +145,9 @@ func (c *Controller) calculateUsingIPs(subnet *fabricv1.Subnet, podUsedIPs []*fa
 		}
 	}
 
-	vips, err := c.virtualIpsLister.List(labels.SelectorFromSet(labels.Set{
-		util.SubnetNameLabel: subnet.Name,
-		util.IPReservedLabel: "",
-	}))
-	if err != nil {
-		return internal.BigInt{}, err
+	if subnet.Annotations[util.HealthCheckSourceAnnotation] != "" {
+		usingIPNums++
 	}
-	usingIPNums += len(vips)
 
 	ovnEips, err := c.ovnEipsLister.List(labels.SelectorFromSet(labels.Set{
 		util.SubnetNameLabel: subnet.Name,

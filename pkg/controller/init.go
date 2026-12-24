@@ -488,23 +488,19 @@ func (c *Controller) InitIPAM() error {
 		}
 	}
 
+	klog.Infof("Init IPAM from the health check sources of the subnets")
+	for _, subnet := range subnets {
+		c.restoreHealthCheckSource(subnet)
+	}
+
 	klog.Infof("Init IPAM from vip CR")
-	vips, err := c.virtualIpsLister.List(labels.Everything())
+	vips, err := c.existingVips()
 	if err != nil {
-		klog.Errorf("failed to list vips: %v", err)
+		klog.Error(err)
 		return err
 	}
 	for _, vip := range vips {
-		provider, ok := subnetProviderMaps[vip.Spec.Subnet]
-		if !ok {
-			klog.Errorf("failed to find subnet %s for vip %s", vip.Spec.Subnet, vip.Name)
-			continue
-		}
-		portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, provider)
-		ips, mac := vipIPAMAllocation(vip)
-		if _, _, _, err = c.ipam.GetStaticAddress(vip.Name, portName, ips, &mac, vip.Spec.Subnet, true); err != nil {
-			klog.Errorf("failed to init ipam from vip cr %s: %v", vip.Name, err)
-		}
+		c.holdVip(vip)
 	}
 
 	klog.Infof("Init IPAM from ovn EIP CR")
@@ -981,10 +977,6 @@ func (c *Controller) syncFinalizers() error {
 	}
 	if err := c.syncSubnetFinalizer(cl); err != nil {
 		klog.Errorf("failed to sync subnet finalizer: %v", err)
-		return err
-	}
-	if err := c.syncVipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync vip finalizer: %v", err)
 		return err
 	}
 	klog.Info("sync finalizers done")

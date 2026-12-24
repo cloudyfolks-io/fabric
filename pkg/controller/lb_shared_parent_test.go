@@ -197,7 +197,6 @@ func TestServiceDeletionReleasesByRecordedIdentity(t *testing.T) {
 // opts out. Converters that render an omitted setting as "false" change the
 // behaviour of such a listener.
 func TestOmittedHealthCheckSettingMeansChecked(t *testing.T) {
-	ctx := context.Background()
 	for _, tc := range []struct {
 		name    string
 		setting *string
@@ -238,13 +237,9 @@ func TestOmittedHealthCheckSettingMeansChecked(t *testing.T) {
 			slice := sharedParentSlice(service, map[string]int32{"http": 8080}, "10.0.0.2")
 			slice.Endpoints[0].TargetRef = &corev1.ObjectReference{Kind: util.KindPod, Namespace: "tenant", Name: "app-0"}
 			useSharedParentSlices(t, controller, slice)
-			// A probe VIP that predates managed VIPs: usable, never owned.
-			_, err = controller.config.FabricClient.FabricV1().Vips().Create(ctx, &fabricv1.Vip{
-				ObjectMeta: metav1.ObjectMeta{Name: "tenant-subnet"},
-				Spec:       fabricv1.VipSpec{Subnet: "tenant-subnet"},
-				Status:     fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"},
-			}, metav1.CreateOptions{})
-			require.NoError(t, err)
+			// the probe VIP of an earlier release
+			controller.config.DynamicClient = vipObjects(t, probeVip("tenant-subnet", "10.0.0.10"))
+			require.NoError(t, controller.ipam.AddOrUpdateSubnet("tenant-subnet", "10.0.0.0/24", "10.0.0.1", nil))
 
 			claim := ovs.LoadBalancerVipClaim{Owner: "tenant/slr-app", UID: "app-uid", Backends: []string{"10.0.0.2:8080"}}
 			if tc.checked {

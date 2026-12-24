@@ -2,315 +2,234 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/cache"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-func TestHealthCheckVIPSurvivesOnlyWhileUsed(t *testing.T) {
-	const subnet = "tenant-subnet"
-	ctx := context.Background()
-	switchService := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "slr-app", UID: "switch-service-uid"},
-	}
-	routerService := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rlr-app", UID: "router-service-uid"},
-	}
-	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{switchService, routerService}})
-	require.NoError(t, err)
-	controller := fixture.fakeController
-	vips := controller.config.FabricClient.FabricV1().Vips()
-	services := controller.config.KubeClient.CoreV1().Services("default")
+const claimSubnet = "tenant-subnet"
 
-	_, err = controller.getHealthCheckVip(subnet, "192.0.2.10", switchService)
-	require.ErrorContains(t, err, "is not ready")
-	vip, err := vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"default/slr-app":"switch-service-uid"}`, vip.Annotations[probeVIPUsersAnnotation])
-	vip.Status.V4ip, vip.Status.Mac = "10.0.0.10", "02:00:00:00:00:10"
-	_, err = vips.Update(ctx, vip, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	checkIP, err := controller.getHealthCheckVip(subnet, "198.51.100.10", routerService)
-	require.NoError(t, err)
-	require.Equal(t, "10.0.0.10", checkIP)
-
-	require.NoError(t, services.Delete(ctx, switchService.Name, metav1.DeleteOptions{}))
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	vip, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"default/rlr-app":"router-service-uid"}`, vip.Annotations[probeVIPUsersAnnotation])
-
-	require.NoError(t, services.Delete(ctx, routerService.Name, metav1.DeleteOptions{}))
-	replacement := routerService.DeepCopy()
-	replacement.UID = "replacement-uid"
-	_, err = services.Create(ctx, replacement, metav1.CreateOptions{})
-	require.NoError(t, err)
-
-	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).DoAndReturn(
-		func(matches func(*ovnnb.LoadBalancerHealthCheck) bool) ([]ovnnb.LoadBalancerHealthCheck, error) {
-			remaining := ovnnb.LoadBalancerHealthCheck{ExternalIDs: map[string]string{util.SwitchLBRuleSubnet: subnet}}
-			require.True(t, matches(&remaining))
-			require.False(t, matches(&ovnnb.LoadBalancerHealthCheck{}))
-			return []ovnnb.LoadBalancerHealthCheck{remaining}, nil
-		},
-	)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-
-	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.True(t, k8serrors.IsNotFound(err), "probe VIP remained after losing all Services and OVN rows")
-
-	_, err = controller.getHealthCheckVip(subnet, "198.51.100.10", replacement)
-	require.ErrorContains(t, err, "is not ready")
-	vip, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"default/rlr-app":"replacement-uid"}`, vip.Annotations[probeVIPUsersAnnotation])
-}
-
-func TestHealthCheckVIPLeavesLegacyReservationUnowned(t *testing.T) {
-	const subnet = "tenant-subnet"
-	ctx := context.Background()
-	fixture, err := newFakeControllerWithOptions(t, nil)
-	require.NoError(t, err)
-	controller := fixture.fakeController
-	vips := controller.config.FabricClient.FabricV1().Vips()
-	legacy := &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{Name: subnet},
-		Spec:       fabricv1.VipSpec{Subnet: subnet},
-		Status:     fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"},
-	}
-	_, err = vips.Create(ctx, legacy, metav1.CreateOptions{})
-	require.NoError(t, err)
-	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app", UID: "service-uid"}}
-	checkIP, err := controller.getHealthCheckVip(subnet, "192.0.2.10", service)
-	require.NoError(t, err)
-	require.Equal(t, legacy.Status.V4ip, checkIP)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	current, err := vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Equal(t, legacy, current)
-}
-
-func TestHealthCheckVIPReleasedAfterLastUserDisablesChecks(t *testing.T) {
-	const subnet = "tenant-subnet"
-	ctx := context.Background()
-	first := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "slr-first", UID: "first"},
-	}
-	last := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "slr-last", UID: "last"},
-	}
-	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Services: []*corev1.Service{first, last}})
-	require.NoError(t, err)
-	controller := fixture.fakeController
-	vips := controller.config.FabricClient.FabricV1().Vips()
-	services := controller.config.KubeClient.CoreV1().Services("default")
-	vip := &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        subnet,
-			Annotations: map[string]string{probeVIPUsersAnnotation: `{"default/slr-first":"first","default/slr-last":"last"}`},
-		},
-		Spec:   fabricv1.VipSpec{Subnet: subnet},
-		Status: fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"},
-	}
-	_, err = vips.Create(ctx, vip, metav1.CreateOptions{})
-	require.NoError(t, err)
-	disable := func(service *corev1.Service) {
-		service = service.DeepCopy()
-		service.Annotations = map[string]string{util.ServiceHealthCheck: "false"}
-		_, err := services.Update(ctx, service, metav1.UpdateOptions{})
+func vipObjects(t *testing.T, vips ...*fabricv1.Vip) *dynamicfake.FakeDynamicClient {
+	t.Helper()
+	objects := make([]runtime.Object, 0, len(vips))
+	for _, vip := range vips {
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vip)
 		require.NoError(t, err)
+		u := &unstructured.Unstructured{Object: content}
+		u.SetAPIVersion(fabricv1.SchemeGroupVersion.String())
+		u.SetKind(util.KindVip)
+		objects = append(objects, u)
 	}
-
-	disable(first)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	vip, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.JSONEq(t, `{"default/slr-last":"last"}`, vip.Annotations[probeVIPUsersAnnotation])
-
-	disable(last)
-	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return([]ovnnb.LoadBalancerHealthCheck{{}}, nil)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err, "OVN still uses the VIP")
-
-	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.True(t, k8serrors.IsNotFound(err), "disabled Services still hold the VIP")
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{vipResource: "VipList"}, objects...)
 }
 
-func TestHealthCheckVIPReclaimsUnallocatedReservation(t *testing.T) {
-	const subnet = "tenant-subnet"
-	ctx := context.Background()
-	fixture, err := newFakeControllerWithOptions(t, nil)
+func claimFixture(t *testing.T, subnet *fabricv1.Subnet, vips ...*fabricv1.Vip) *fakeController {
+	t.Helper()
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{subnet}})
 	require.NoError(t, err)
-	controller := fixture.fakeController
-	vips := controller.config.FabricClient.FabricV1().Vips()
-	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app", UID: "gone"}}
-	_, err = controller.getHealthCheckVip(subnet, "192.0.2.10", service)
-	require.ErrorContains(t, err, "is not ready")
-	vip, err := vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Contains(t, vip.Finalizers, util.FabricControllerFinalizer)
-	vip.Status.V4ip = "10.0.0.10"
-	_, err = vips.Update(ctx, vip, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	_, err = controller.getHealthCheckVip(subnet, "192.0.2.10", service)
-	require.ErrorContains(t, err, "is not ready", "an address alone does not make a managed probe ready")
-
-	fixture.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
-	require.NoError(t, controller.gcProbeVIP(subnet))
-	_, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.True(t, k8serrors.IsNotFound(err), "unallocated VIP remained after its Service disappeared")
+	c := fc.fakeController
+	c.config.DynamicClient = vipObjects(t, vips...)
+	require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps))
+	return fc
 }
 
-func TestHealthCheckVIPSkipsAllocationAfterDeletionStarts(t *testing.T) {
-	const subnet = "gone-subnet"
-	ctx := context.Background()
-	fixture, err := newFakeControllerWithOptions(t, nil)
-	require.NoError(t, err)
-	controller := fixture.fakeController
-	vips := controller.config.FabricClient.FabricV1().Vips()
-	cached := &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        subnet,
-			UID:         "vip-uid",
-			Annotations: map[string]string{probeVIPUsersAnnotation: `{"default/app":"service-uid"}`},
-			Finalizers:  []string{util.FabricControllerFinalizer},
-		},
-		Spec: fabricv1.VipSpec{Subnet: subnet},
+func tenantSubnet(annotations map[string]string) *fabricv1.Subnet {
+	return &fabricv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: claimSubnet, Annotations: annotations},
+		Spec:       fabricv1.SubnetSpec{Provider: util.OvnProvider, CIDRBlock: "10.0.0.0/24", Gateway: "10.0.0.1", ExcludeIps: []string{"10.0.0.1"}, Protocol: fabricv1.ProtocolIPv4},
 	}
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, indexer.Add(cached))
-	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
-	terminating := cached.DeepCopy()
-	now := metav1.Now()
-	terminating.DeletionTimestamp = &now
-	_, err = vips.Create(ctx, terminating, metav1.CreateOptions{})
-	require.NoError(t, err)
-
-	// Any attempt to allocate would fail because the subnet no longer exists.
-	require.NoError(t, controller.handleAddVirtualIP(subnet))
 }
 
-func TestHealthCheckVIPInformerAddOnRestart(t *testing.T) {
-	fixture, err := newFakeControllerWithOptions(t, nil)
-	require.NoError(t, err)
-	controller := fixture.fakeController
-	controller.addVirtualIPQueue = newTypedRateLimitingQueue[string]("TestAddVirtualIP", nil)
-	controller.updateVirtualIPQueue = newTypedRateLimitingQueue[string]("TestUpdateVirtualIP", nil)
-	t.Cleanup(controller.addVirtualIPQueue.ShutDown)
-	t.Cleanup(controller.updateVirtualIPQueue.ShutDown)
-
-	now := metav1.Now()
-	terminating := &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "join",
-			Annotations:       map[string]string{probeVIPUsersAnnotation: `{"default/app":"service-uid"}`},
-			DeletionTimestamp: &now,
-		},
-		Spec: fabricv1.VipSpec{Subnet: "join"},
+func probeVip(name, v4ip string) *fabricv1.Vip {
+	return &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       fabricv1.VipSpec{Subnet: claimSubnet},
+		Status:     fabricv1.VipStatus{V4ip: v4ip, Mac: "02:00:00:00:00:10"},
 	}
-	controller.enqueueAddVirtualIP(terminating)
-	require.Equal(t, 1, controller.updateVirtualIPQueue.Len(), "initial informer ADD must resume cleanup")
-	require.Zero(t, controller.addVirtualIPQueue.Len())
-	key, stopped := controller.updateVirtualIPQueue.Get()
-	require.False(t, stopped)
-	require.Equal(t, terminating.Name, key)
-	controller.updateVirtualIPQueue.Done(key)
-
-	pending := terminating.DeepCopy()
-	pending.DeletionTimestamp = nil
-	controller.enqueueAddVirtualIP(pending)
-	require.Equal(t, 1, controller.addVirtualIPQueue.Len(), "a pending VIP must still be allocated on ADD")
-
-	legacy := terminating.DeepCopy()
-	legacy.Name, legacy.Spec.Subnet, legacy.Annotations = "legacy", "legacy", nil
-	controller.enqueueAddVirtualIP(legacy)
-	require.Equal(t, 1, controller.addVirtualIPQueue.Len())
-	require.Equal(t, 1, controller.updateVirtualIPQueue.Len(), "no other event follows for a VIP without the annotation")
 }
 
-func TestHealthCheckVIPDeletionReleasesOnlyItsIPAMReservation(t *testing.T) {
-	const subnet = "join"
-	const probeIP = "10.0.0.10"
-	const unrelatedIP = "10.0.0.11"
-	ctx := context.Background()
-	fixture, err := newFakeControllerWithOptions(t, nil)
+func recordedSource(t *testing.T, c *Controller) string {
+	t.Helper()
+	subnet, err := c.config.FabricClient.FabricV1().Subnets().Get(context.Background(), claimSubnet, metav1.GetOptions{})
 	require.NoError(t, err)
-	controller := fixture.fakeController
-	vips := controller.config.FabricClient.FabricV1().Vips()
-	require.NoError(t, controller.ipam.AddOrUpdateSubnet(subnet, "10.0.0.0/24", "10.0.0.1", nil))
-	// Reserve an address without publishing its status, as after a partial allocation.
-	_, _, _, err = controller.ipam.GetStaticAddress(subnet, "join..default.tenant.fabric", probeIP, nil, subnet, true)
-	require.NoError(t, err)
-	_, _, _, err = controller.ipam.GetStaticAddress(subnet, "join.other-namespace", unrelatedIP, nil, subnet, true)
-	require.NoError(t, err)
-
-	now := metav1.Now()
-	vip := &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              subnet,
-			UID:               "probe-uid",
-			Annotations:       map[string]string{probeVIPUsersAnnotation: `{"default/app":"service-uid"}`},
-			Finalizers:        []string{util.FabricControllerFinalizer, "example.net/another-finalizer"},
-			DeletionTimestamp: &now,
-		},
-		Spec: fabricv1.VipSpec{Subnet: subnet},
-	}
-	live := vip.DeepCopy()
-	live.UID = "replacement-uid"
-	_, err = vips.Create(ctx, live, metav1.CreateOptions{})
-	require.NoError(t, err)
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, indexer.Add(vip))
-	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
-
-	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
-	require.True(t, controller.ipam.ContainAddress(probeIP), "stale UID must not release the replacement's IPAM")
-	current, err := vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Equal(t, live.Finalizers, current.Finalizers)
-
-	require.NoError(t, indexer.Update(live))
-	// No OVN calls are valid for an IPAM-only probe, even when its name is "join".
-	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
-	require.False(t, controller.ipam.ContainAddress(probeIP))
-	require.True(t, controller.ipam.ContainAddress(unrelatedIP))
-	current, err = vips.Get(ctx, subnet, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Equal(t, []string{"example.net/another-finalizer"}, current.Finalizers)
+	return subnet.Annotations[util.HealthCheckSourceAnnotation]
 }
 
-func TestLegacyVIPDeletionStillDeletesVirtualPort(t *testing.T) {
-	const subnet = "legacy-subnet"
-	fixture, err := newFakeControllerWithOptions(t, nil)
-	require.NoError(t, err)
-	controller := fixture.fakeController
-	now := metav1.Now()
-	vip := &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{Name: subnet, DeletionTimestamp: &now},
-		Spec:       fabricv1.VipSpec{Subnet: subnet},
+func heldAddresses(c *Controller, key string) []string {
+	var ips []string
+	for _, address := range c.ipam.GetPodAddress(key) {
+		ips = append(ips, address.IP)
 	}
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, indexer.Add(vip))
-	controller.virtualIpsLister = fabriclister.NewVipLister(indexer)
+	return ips
+}
 
-	fixture.mockOvnClient.EXPECT().DeleteLogicalSwitchPort(subnet).Return(nil)
-	fixture.mockOvnClient.EXPECT().DeleteLogicalSwitchPort("vip:" + subnet + ":ipv6").Return(nil)
-	require.NoError(t, controller.handleUpdateVirtualIP(subnet))
+func TestHealthCheckSourceIsOneClaimOfTheSubnet(t *testing.T) {
+	c := claimFixture(t, tenantSubnet(nil)).fakeController
+
+	first, err := c.getHealthCheckVip(claimSubnet, "192.0.2.10")
+	require.NoError(t, err)
+	require.NotEmpty(t, first)
+	require.Equal(t, first, recordedSource(t, c))
+	require.Equal(t, []string{first}, heldAddresses(c, "Subnet//"+claimSubnet))
+
+	second, err := c.getHealthCheckVip(claimSubnet, "198.51.100.10")
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+
+	vips, err := c.config.FabricClient.FabricV1().Vips().List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, vips.Items)
+}
+
+func TestHealthCheckSourceKeepsTheAddressOfTheVipOfTheSubnet(t *testing.T) {
+	vip := probeVip(claimSubnet, "10.0.0.77")
+	c := claimFixture(t, tenantSubnet(nil), vip).fakeController
+	require.NoError(t, c.InitIPAM())
+	require.Equal(t, []string{"10.0.0.77"}, heldAddresses(c, claimSubnet))
+
+	source, err := c.getHealthCheckVip(claimSubnet, "192.0.2.10")
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.77", source)
+	require.Equal(t, "10.0.0.77", recordedSource(t, c))
+	require.Equal(t, []string{"10.0.0.77"}, heldAddresses(c, "Subnet//"+claimSubnet))
+	require.Empty(t, heldAddresses(c, claimSubnet))
+}
+
+func TestHealthCheckSourceFollowsTheFrontendFamily(t *testing.T) {
+	subnet := tenantSubnet(map[string]string{util.HealthCheckSourceAnnotation: "10.0.0.9,fd00::9"})
+	subnet.Spec = fabricv1.SubnetSpec{Provider: util.OvnProvider, CIDRBlock: "10.0.0.0/24,fd00::/120", Gateway: "10.0.0.1,fd00::1", Protocol: fabricv1.ProtocolDual}
+	c := claimFixture(t, subnet).fakeController
+
+	v4, err := c.getHealthCheckVip(claimSubnet, "192.0.2.10")
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.9", v4)
+	v6, err := c.getHealthCheckVip(claimSubnet, "2001:db8::10")
+	require.NoError(t, err)
+	require.Equal(t, "fd00::9", v6)
+}
+
+func TestADeletingSubnetGetsNoHealthCheckSource(t *testing.T) {
+	subnet := tenantSubnet(nil)
+	subnet.DeletionTimestamp = new(metav1.Now())
+	subnet.Finalizers = []string{util.FabricControllerFinalizer}
+	c := claimFixture(t, subnet).fakeController
+
+	_, err := c.getHealthCheckVip(claimSubnet, "192.0.2.10")
+	require.Error(t, err)
+	require.Empty(t, recordedSource(t, c))
+}
+
+func TestInitIPAMRestoresTheHealthCheckSource(t *testing.T) {
+	c := claimFixture(t, tenantSubnet(map[string]string{util.HealthCheckSourceAnnotation: "10.0.0.9"})).fakeController
+	require.NoError(t, c.InitIPAM())
+	require.Equal(t, []string{"10.0.0.9"}, heldAddresses(c, "Subnet//"+claimSubnet))
+}
+
+func TestSubnetStatusCountsTheHealthCheckSource(t *testing.T) {
+	c := claimFixture(t, tenantSubnet(map[string]string{util.HealthCheckSourceAnnotation: "10.0.0.9"}), probeVip("other", "10.0.0.20")).fakeController
+	users, err := c.subnetUsersBesidesGatewayPorts(tenantSubnet(map[string]string{util.HealthCheckSourceAnnotation: "10.0.0.9"}))
+	require.NoError(t, err)
+	require.True(t, users.EqualInt64(1))
+}
+
+func TestDeletingSubnetReleasesItsHealthCheckSource(t *testing.T) {
+	deleting := func() *fabricv1.Subnet {
+		subnet := tenantSubnet(map[string]string{util.HealthCheckSourceAnnotation: "10.0.0.9"})
+		subnet.DeletionTimestamp = new(metav1.Now())
+		subnet.Finalizers = []string{util.FabricControllerFinalizer}
+		subnet.Status.V4UsingIPs = internal.NewBigInt(1)
+		return subnet
+	}
+
+	t.Run("nothing else uses the subnet", func(t *testing.T) {
+		fc := claimFixture(t, deleting())
+		c := fc.fakeController
+		c.restoreHealthCheckSource(deleting())
+		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).Return(nil, nil)
+
+		require.NoError(t, c.releaseDeletingSubnetAddresses(deleting()))
+		require.Empty(t, recordedSource(t, c))
+		require.Empty(t, heldAddresses(c, "Subnet//"+claimSubnet))
+	})
+
+	t.Run("a health check still refers to the subnet", func(t *testing.T) {
+		fc := claimFixture(t, deleting())
+		c := fc.fakeController
+		fc.mockOvnClient.EXPECT().ListLoadBalancerHealthChecks(gomock.Any()).
+			DoAndReturn(func(filter func(*ovnnb.LoadBalancerHealthCheck) bool) ([]ovnnb.LoadBalancerHealthCheck, error) {
+				check := ovnnb.LoadBalancerHealthCheck{ExternalIDs: map[string]string{util.SwitchLBRuleSubnet: claimSubnet}}
+				require.True(t, filter(&check))
+				return []ovnnb.LoadBalancerHealthCheck{check}, nil
+			})
+
+		require.NoError(t, c.releaseDeletingSubnetAddresses(deleting()))
+		require.Equal(t, "10.0.0.9", recordedSource(t, c))
+	})
+}
+
+func TestAPodTakesTheAddressOfItsVip(t *testing.T) {
+	vip := probeVip("static", "10.0.0.30")
+	c := claimFixture(t, tenantSubnet(nil), vip).fakeController
+	require.NoError(t, c.InitIPAM())
+	net := &fabricNet{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: tenantSubnet(nil)}
+	pod := func(name string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, Annotations: map[string]string{util.VipAnnotation: "static"}}}
+	}
+
+	v4, _, mac, _, err := c.acquireAddress(pod("first"), net)
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.30", v4)
+	require.Equal(t, "02:00:00:00:00:10", mac)
+	require.Equal(t, []string{"10.0.0.30"}, heldAddresses(c, "default/first"))
+
+	_, _, _, _, err = c.acquireAddress(pod("second"), net)
+	require.ErrorContains(t, err, "static")
+	require.Equal(t, []string{"10.0.0.30"}, heldAddresses(c, "default/first"))
+
+	missing := pod("third")
+	missing.Annotations[util.VipAnnotation] = "missing"
+	_, _, _, _, err = c.acquireAddress(missing, net)
+	require.ErrorContains(t, err, "missing")
+
+	c.ipam.ReleaseAddressByPod("default/first", claimSubnet)
+	require.NoError(t, c.holdVipByName("static"))
+	require.Equal(t, []string{"10.0.0.30"}, heldAddresses(c, "static"))
+}
+
+func TestAllowedAddressPairsByVipNameAreGone(t *testing.T) {
+	c := claimFixture(t, tenantSubnet(nil), probeVip("ha", "10.0.0.40")).fakeController
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app", Annotations: map[string]string{
+		util.AAPsAnnotation: "ha",
+		fmt.Sprintf(util.PortVipAnnotationTemplate, util.OvnProvider): "10.0.0.50",
+	}}}
+	net := &fabricNet{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: tenantSubnet(nil)}
+
+	require.Equal(t, map[string]string{claimSubnet + "." + util.OvnProvider: "10.0.0.50"}, c.getVirtualIPs(pod, []*fabricNet{net}))
+}
+
+func TestGCKeepsThePortsOfTypedVips(t *testing.T) {
+	vip := probeVip("host-vm", "10.0.0.60")
+	vip.Spec.Type, vip.Spec.Namespace = util.KubeHostVMVip, "default"
+	fc := claimFixture(t, tenantSubnet(nil), vip)
+	mock := fc.mockOvnClient.EXPECT()
+	mock.ListNormalLogicalSwitchPorts(false, nil).Return([]ovnnb.LogicalSwitchPort{{Name: "host-vm.default"}, {Name: "stray"}}, nil).Times(2)
+	mock.DeleteLogicalSwitchPort("stray").Return(nil)
+
+	lastNoPodLSP.Clear()
+	require.NoError(t, fc.fakeController.markAndCleanLSP())
+	require.NoError(t, fc.fakeController.markAndCleanLSP())
 }

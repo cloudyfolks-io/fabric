@@ -147,12 +147,8 @@ type Controller struct {
 	updateIPQueue workqueue.TypedRateLimitingInterface[string]
 	delIPQueue    workqueue.TypedRateLimitingInterface[*fabricv1.IP]
 
-	virtualIpsLister          fabriclister.VipLister
-	virtualIpsSynced          cache.InformerSynced
-	addVirtualIPQueue         workqueue.TypedRateLimitingInterface[string]
-	updateVirtualIPQueue      workqueue.TypedRateLimitingInterface[string]
-	updateVirtualParentsQueue workqueue.TypedRateLimitingInterface[string]
-	delVirtualIPQueue         workqueue.TypedRateLimitingInterface[*fabricv1.Vip]
+	virtualIpsLister fabriclister.VipLister
+	virtualIpsSynced cache.InformerSynced
 
 	ovnEipsLister     fabriclister.OvnEipLister
 	ovnEipSynced      cache.InformerSynced
@@ -429,12 +425,8 @@ func Run(ctx context.Context, config *Configuration) {
 		updateIPQueue: newTypedRateLimitingQueue[string]("UpdateIP", nil),
 		delIPQueue:    newTypedRateLimitingQueue[*fabricv1.IP]("DeleteIP", nil),
 
-		virtualIpsLister:          virtualIPInformer.Lister(),
-		virtualIpsSynced:          virtualIPInformer.Informer().HasSynced,
-		addVirtualIPQueue:         newTypedRateLimitingQueue[string]("AddVirtualIP", nil),
-		updateVirtualIPQueue:      newTypedRateLimitingQueue[string]("UpdateVirtualIP", nil),
-		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
-		delVirtualIPQueue:         newTypedRateLimitingQueue[*fabricv1.Vip]("DeleteVirtualIP", nil),
+		virtualIpsLister: virtualIPInformer.Lister(),
+		virtualIpsSynced: virtualIPInformer.Informer().HasSynced,
 
 		vlansLister:     vlanInformer.Lister(),
 		vlanSynced:      vlanInformer.Informer().HasSynced,
@@ -809,14 +801,6 @@ func Run(ctx context.Context, config *Configuration) {
 		util.LogFatalAndExit(err, "failed to add security group event handler")
 	}
 
-	if _, err = virtualIPInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    controller.enqueueAddVirtualIP,
-		UpdateFunc: controller.enqueueUpdateVirtualIP,
-		DeleteFunc: controller.enqueueDelVirtualIP,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add virtual ip event handler")
-	}
-
 	if _, err = ovnEipInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    controller.enqueueAddOvnEip,
 		UpdateFunc: controller.enqueueUpdateOvnEip,
@@ -1133,11 +1117,6 @@ func (c *Controller) shutdown() {
 	c.updateIPQueue.ShutDown()
 	c.delIPQueue.ShutDown()
 
-	c.addVirtualIPQueue.ShutDown()
-	c.updateVirtualIPQueue.ShutDown()
-	c.updateVirtualParentsQueue.ShutDown()
-	c.delVirtualIPQueue.ShutDown()
-
 	c.addOvnEipQueue.ShutDown()
 	c.updateOvnEipQueue.ShutDown()
 	c.resetOvnEipQueue.ShutDown()
@@ -1240,7 +1219,6 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	}
 
 	if c.config.EnableLb {
-		go wait.Until(c.gcProbeVIPs, 15*time.Second, ctx.Done())
 		go wait.Until(runWorker("delete service", c.deleteServiceQueue, c.handleDeleteService), time.Second, ctx.Done())
 
 		go wait.Until(runWorker("add/update router lb rule", c.addRouterLBRuleQueue, c.handleAddOrUpdateRouterLBRule), time.Second, ctx.Done())
@@ -1333,11 +1311,6 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	go wait.Until(runWorker("add ip", c.addIPQueue, c.handleAddReservedIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("update ip", c.updateIPQueue, c.handleUpdateIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete ip", c.delIPQueue, c.handleDelIP), time.Second, ctx.Done())
-
-	go wait.Until(runWorker("add vip", c.addVirtualIPQueue, c.handleAddVirtualIP), time.Second, ctx.Done())
-	go wait.Until(runWorker("update vip", c.updateVirtualIPQueue, c.handleUpdateVirtualIP), time.Second, ctx.Done())
-	go wait.Until(runWorker("update virtual parent for vip", c.updateVirtualParentsQueue, c.handleUpdateVirtualParents), time.Second, ctx.Done())
-	go wait.Until(runWorker("delete vip", c.delVirtualIPQueue, c.handleDelVirtualIP), time.Second, ctx.Done())
 
 	if c.config.EnableANP {
 		go wait.Until(runWorker("add admin network policy", c.addAnpQueue, c.handleAddAnp), time.Second, ctx.Done())
