@@ -2,6 +2,7 @@
 ut:
 	go test -coverprofile=profile.cov $$(go list ./pkg/... | grep -vw '^github.com/cloudyfolks-io/fabric/pkg/client')
 	go test github.com/ovn-kubernetes/libovsdb/client
+	go test ./test/e2e/framework
 
 .PHONY: ovs-sandbox
 ovs-sandbox: clean-ovs-sandbox
