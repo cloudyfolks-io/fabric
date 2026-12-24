@@ -17,6 +17,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/component-base/logs"
 	"k8s.io/klog/v2"
@@ -26,10 +28,12 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	"k8s.io/utils/ptr"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	apiv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
@@ -361,32 +365,30 @@ ip protocol bgp route-map OVN-NO-FIB
 			f.PodClient().DeleteSync(backendName)
 		})
 
-		poolSubnetName := "lbpool-" + framework.RandomSuffix()
-		ginkgo.By("Creating the provider-less pool subnet " + poolSubnetName)
-		poolSubnet := framework.MakeSubnet(poolSubnetName, "", lbPoolCIDR, "", "", "lb-pool.default", nil, nil, nil)
-		_ = f.SubnetClient().CreateSync(poolSubnet)
-		ginkgo.DeferCleanup(func() {
-			ginkgo.By("Deleting pool subnet " + poolSubnetName)
-			f.SubnetClient().DeleteSync(poolSubnetName)
-		})
-
-		poolName := "lbpool-" + framework.RandomSuffix()
-		ginkgo.By("Creating loadbalancer pool " + poolName + " with announce bgp")
-		pool := &apiv1.LoadBalancerPool{
-			ObjectMeta: metav1.ObjectMeta{Name: poolName},
-			Spec: apiv1.LoadBalancerPoolSpec{
-				Subnet:   poolSubnetName,
-				Announce: apiv1.LoadBalancerPoolAnnounceBGP,
-				Default:  true,
+		networkName := "lbnet-" + framework.RandomSuffix()
+		ginkgo.By("Creating external network " + networkName + " with announce bgp")
+		networks, err := serviceLBNetworkClient()
+		framework.ExpectNoError(err, "creating the client of the network API")
+		network := &netv1.ExternalNetwork{
+			ObjectMeta: metav1.ObjectMeta{Name: networkName},
+			Spec: netv1.ExternalNetworkSpec{
+				CIDRs:         []string{lbPoolCIDR},
+				Announce:      netv1.AnnounceBGP,
+				BGPTransitRef: &netv1.LocalRef{Name: networkName + "-transit"},
+				Default:       true,
 			},
 		}
-		_, err := f.FabricClientSet.FabricV1().LoadBalancerPools().Create(context.TODO(), pool, metav1.CreateOptions{})
-		framework.ExpectNoError(err, "creating loadbalancer pool "+poolName)
+		framework.ExpectNoError(networks.Create(context.TODO(), network), "creating external network "+networkName)
 		ginkgo.DeferCleanup(func() {
-			ginkgo.By("Deleting loadbalancer pool " + poolName)
-			err := f.FabricClientSet.FabricV1().LoadBalancerPools().Delete(context.TODO(), poolName, metav1.DeleteOptions{})
-			framework.ExpectNoError(err)
+			ginkgo.By("Deleting external network " + networkName)
+			framework.ExpectNoError(networks.Delete(context.TODO(), network))
 		})
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(ctx context.Context) (bool, error) {
+			if err := networks.Get(ctx, types.NamespacedName{Name: networkName}, network); err != nil {
+				return false, err
+			}
+			return network.Status.OVNName != "", nil
+		}, "the external network has its record")
 
 		svcName := "lb-svc-" + framework.RandomSuffix()
 		ginkgo.By("Creating loadbalancer service " + svcName)
@@ -409,7 +411,7 @@ ip protocol bgp route-map OVN-NO-FIB
 
 		vip := svc.Status.LoadBalancer.Ingress[0].IP
 		framework.Logf("loadbalancer service VIP: %s", vip)
-		framework.ExpectTrue(strings.HasPrefix(vip, "203.0.113."), "the VIP must come from the pool subnet, got "+vip)
+		framework.ExpectTrue(strings.HasPrefix(vip, "203.0.113."), "the VIP must come from the external network, got "+vip)
 
 		ginkgo.By("Verifying the service keeps its cluster ip programmed next to the vip")
 		framework.ExpectNotEmpty(svc.Spec.ClusterIP)
@@ -1087,7 +1089,11 @@ func deployAgent(f *framework.Framework, topo *drTopology) {
 		ObjectMeta: metav1.ObjectMeta{Name: agentName},
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups: []string{"fabric.cloudyfolks.io"},
-			Resources: []string{"bgp-confs", "vpcs", "ovn-eips", "loadbalancer-pools", "subnets"},
+			Resources: []string{"bgp-confs", "vpcs", "ovn-eips", "subnets"},
+			Verbs:     []string{"get", "list", "watch"},
+		}, {
+			APIGroups: []string{"network.cloudyfolks.io"},
+			Resources: []string{"externalnetworks"},
 			Verbs:     []string{"get", "list", "watch"},
 		}, {
 			APIGroups: []string{"fabric.cloudyfolks.io"},
@@ -1381,4 +1387,16 @@ func startFRRInDockerContainer(containerID, conf string) {
 
 	_, _, err = docker.Exec(containerID, nil, "sh", "-c", "nohup /usr/lib/frr/docker-start > /dev/null 2>&1 &")
 	framework.ExpectNoError(err, "starting FRR on ToR container")
+}
+
+func serviceLBNetworkClient() (ctrlclient.Client, error) {
+	config, err := k8sframework.LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	scheme := runtime.NewScheme()
+	if err = netv1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	return ctrlclient.New(config, ctrlclient.Options{Scheme: scheme})
 }
