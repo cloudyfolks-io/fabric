@@ -1469,7 +1469,10 @@ func planVpcExternalSubnetChanges(vpc *fabricv1.Vpc, defaultSubnet string, defau
 	if wantDefault && !hadDefault {
 		connect = append(connect, defaultSubnet)
 	}
-	if !wantDefault && defaultConnected {
+	// A list may name the default subnet. The port that the router has then stays, so
+	// that no address on it moves.
+	listed := vpc.Spec.EnableExternal && slices.Contains(vpc.Spec.ExtraExternalSubnets, defaultSubnet)
+	if !wantDefault && !listed && defaultConnected {
 		disconnect = append(disconnect, defaultSubnet)
 	}
 
@@ -1482,7 +1485,7 @@ func planVpcExternalSubnetChanges(vpc *fabricv1.Vpc, defaultSubnet string, defau
 		haveExtra = vpc.Status.ExtraExternalSubnets
 	}
 	for _, subnet := range wantExtra {
-		if !slices.Contains(haveExtra, subnet) {
+		if !slices.Contains(haveExtra, subnet) && (subnet != defaultSubnet || !defaultConnected) {
 			connect = append(connect, subnet)
 		}
 	}

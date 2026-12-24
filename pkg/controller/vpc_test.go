@@ -906,6 +906,25 @@ func TestPlanVpcExternalSubnetChanges(t *testing.T) {
 			wantDisconnect:   []string{"external"},
 		},
 		{
+			name:             "a list that names the connected default subnet keeps its port",
+			vpc:              vpc(true, []string{"external", "vlan-a"}, true, nil),
+			defaultExists:    true,
+			defaultConnected: true,
+			wantConnect:      []string{"vlan-a"},
+		},
+		{
+			name:             "a listed default subnet stays connected",
+			vpc:              vpc(true, []string{"external", "vlan-a"}, true, []string{"external", "vlan-a"}),
+			defaultExists:    true,
+			defaultConnected: true,
+		},
+		{
+			name:          "a listed default subnet is connected when it has no port",
+			vpc:           vpc(true, []string{"external"}, false, nil),
+			defaultExists: true,
+			wantConnect:   []string{"external"},
+		},
+		{
 			name:           "extras removed reconnect the default subnet",
 			vpc:            vpc(true, nil, true, []string{"vlan-a"}),
 			defaultExists:  true,
