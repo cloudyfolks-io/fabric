@@ -504,6 +504,25 @@ spec:
                 type: object
               password:
                 type: string
+              passwordSecretRef:
+                description: |-
+                  PasswordSecretRef names the Secret with the session password. The agent
+                  reads it, so the password is not in the configuration. It wins over
+                  password.
+                properties:
+                  key:
+                    description: Key is "password" when empty.
+                    type: string
+                  name:
+                    minLength: 1
+                    type: string
+                  namespace:
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
               peerASN:
                 format: int64
                 maximum: 4294967295

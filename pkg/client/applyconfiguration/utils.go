@@ -50,6 +50,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.BgpNodeStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("BgpPeer"):
 		return &fabricv1.BgpPeerApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("BgpSecretKeyRef"):
+		return &fabricv1.BgpSecretKeyRefApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("Condition"):
 		return &fabricv1.ConditionApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("CustomInterface"):
