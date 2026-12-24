@@ -39,7 +39,8 @@ through the LRP of that subnet. A VPC with more than one entry in
 hop in `spec.dynamicRouting.externalSubnet`. The controller rejects
 more than one entry without that field, and rejects a field value that
 is not one of the entries. The agent takes the LRP of the named subnet
-and skips the VPC with a warning when that LRP has no ready OvnEip, or
+and skips the VPC with a warning when `status.externalPorts` of the VPC has
+no address for that LRP, or
 when no subnet is named and the VPC carries more than one gateway LRP.
 
 `vrfId` must be at or below 65535. That is the highest table id
@@ -162,8 +163,8 @@ the device. Set `maintainVrf: true` only for an external FRR that runs
 one BGP instance per VRF with `redistribute kernel`.
 
 The agent renders the `table-direct` line for every VPC that carries a
-dynamic routing spec, a `vrfId`, a ready `lrp` OvnEip and no VRF
-device. A table that is empty on a chassis advertises nothing and
+dynamic routing spec, a `vrfId`, an external port in
+`status.externalPorts` and no VRF device. A table that is empty on a chassis advertises nothing and
 produces no error.
 
 ## Stale tables
