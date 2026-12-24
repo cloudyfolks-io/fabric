@@ -29,6 +29,8 @@ type Configuration struct {
 
 	KubeClient   kubernetes.Interface
 	FabricClient clientset.Interface
+	// KubeRestConfig is for the custom resources that have no generated client.
+	KubeRestConfig *rest.Config
 }
 
 func ParseFlags() (*Configuration, error) {
@@ -105,6 +107,8 @@ func (config *Configuration) initKubeClient() error {
 		return err
 	}
 	config.FabricClient = fabricClient
+
+	config.KubeRestConfig = rest.CopyConfig(cfg)
 
 	cfg.ContentType = util.ContentTypeProtobuf
 	cfg.AcceptContentTypes = util.AcceptContentTypes

@@ -21,7 +21,9 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	fabricinformer "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions"
 	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
@@ -38,8 +40,6 @@ type Controller struct {
 	vpcSynced     cache.InformerSynced
 	ovnEipLister  fabriclister.OvnEipLister
 	ovnEipSynced  cache.InformerSynced
-	lbPoolLister  fabriclister.LoadBalancerPoolLister
-	lbPoolSynced  cache.InformerSynced
 	subnetLister  fabriclister.SubnetLister
 	subnetSynced  cache.InformerSynced
 	nodeLister    listerv1.NodeLister
@@ -50,6 +50,9 @@ type Controller struct {
 	informerFactory       kubeinformers.SharedInformerFactory
 	podInformerFactory    kubeinformers.SharedInformerFactory
 	fabricInformerFactory fabricinformer.SharedInformerFactory
+
+	// externalNetworks serves the networks whose addresses FRR may announce.
+	externalNetworks ctrlcache.Cache
 
 	trigger chan struct{}
 
@@ -82,7 +85,6 @@ func NewController(config *Configuration) (*Controller, error) {
 	bgpConfInformer := fabricInformerFactory.Fabric().V1().BgpConves()
 	vpcInformer := fabricInformerFactory.Fabric().V1().Vpcs()
 	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
-	lbPoolInformer := fabricInformerFactory.Fabric().V1().LoadBalancerPools()
 	subnetInformer := fabricInformerFactory.Fabric().V1().Subnets()
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	podInformer := podInformerFactory.Core().V1().Pods()
@@ -96,8 +98,6 @@ func NewController(config *Configuration) (*Controller, error) {
 		vpcSynced:             vpcInformer.Informer().HasSynced,
 		ovnEipLister:          ovnEipInformer.Lister(),
 		ovnEipSynced:          ovnEipInformer.Informer().HasSynced,
-		lbPoolLister:          lbPoolInformer.Lister(),
-		lbPoolSynced:          lbPoolInformer.Informer().HasSynced,
 		subnetLister:          subnetInformer.Lister(),
 		subnetSynced:          subnetInformer.Informer().HasSynced,
 		nodeLister:            nodeInformer.Lister(),
@@ -119,7 +119,6 @@ func NewController(config *Configuration) (*Controller, error) {
 		bgpConfInformer.Informer(),
 		vpcInformer.Informer(),
 		ovnEipInformer.Informer(),
-		lbPoolInformer.Informer(),
 		subnetInformer.Informer(),
 		nodeInformer.Informer(),
 	} {
@@ -127,6 +126,12 @@ func NewController(config *Configuration) (*Controller, error) {
 			return nil, err
 		}
 	}
+
+	externalNetworks, err := newExternalNetworkCache(config.KubeRestConfig)
+	if err != nil {
+		return nil, err
+	}
+	c.externalNetworks = externalNetworks
 
 	return c, nil
 }
@@ -143,8 +148,11 @@ func (c *Controller) Run(ctx context.Context) error {
 	c.podInformerFactory.Start(ctx.Done())
 	c.fabricInformerFactory.Start(ctx.Done())
 
-	if !cache.WaitForCacheSync(ctx.Done(), c.bgpConfSynced, c.vpcSynced, c.ovnEipSynced, c.lbPoolSynced, c.subnetSynced, c.nodeSynced, c.podSynced) {
+	if !cache.WaitForCacheSync(ctx.Done(), c.bgpConfSynced, c.vpcSynced, c.ovnEipSynced, c.subnetSynced, c.nodeSynced, c.podSynced) {
 		return errors.New("failed to wait for caches to sync")
+	}
+	if err := c.watchExternalNetworks(ctx); err != nil {
+		return err
 	}
 	klog.Info("caches synced, starting reconcile loop")
 
@@ -532,33 +540,28 @@ func vpcAdvertisements(vpcs []*fabricv1.Vpc, eips []*fabricv1.OvnEip, devicePres
 }
 
 func (c *Controller) collectHostRouteEntries() ([]string, error) {
-	pools, err := c.lbPoolLister.List(labels.Everything())
-	if err != nil {
-		return nil, fmt.Errorf("failed to list loadbalancer-pools: %w", err)
-	}
 	eips, err := c.ovnEipLister.List(labels.Everything())
 	if err != nil {
 		return nil, fmt.Errorf("failed to list ovn-eips: %w", err)
 	}
-	subnets := make([]*fabricv1.Subnet, 0)
-	for _, name := range advertisedSubnetNames(pools, eips) {
+	networks := &netv1.ExternalNetworkList{}
+	if err := c.externalNetworks.List(context.Background(), networks); err != nil {
+		return nil, fmt.Errorf("failed to list external networks: %w", err)
+	}
+	cidrBlocks := bgpExternalNetworkCIDRs(networks.Items)
+	for _, name := range advertisedSubnetNames(eips) {
 		subnet, err := c.subnetLister.Get(name)
 		if err != nil {
 			klog.Warningf("subnet %s not found, skipping its host routes in the advertise filter", name)
 			continue
 		}
-		subnets = append(subnets, subnet)
+		cidrBlocks = append(cidrBlocks, subnet.Spec.CIDRBlock)
 	}
-	return hostRouteEntries(subnets), nil
+	return hostRouteEntries(cidrBlocks), nil
 }
 
-func advertisedSubnetNames(pools []*fabricv1.LoadBalancerPool, eips []*fabricv1.OvnEip) []string {
+func advertisedSubnetNames(eips []*fabricv1.OvnEip) []string {
 	names := make(map[string]struct{})
-	for _, pool := range pools {
-		if pool.Spec.Announce == fabricv1.LoadBalancerPoolAnnounceBGP {
-			names[pool.Spec.Subnet] = struct{}{}
-		}
-	}
 	for _, eip := range eips {
 		if eip.Spec.Type == util.OvnEipTypeNAT && eip.Spec.ExternalSubnet != "" {
 			names[eip.Spec.ExternalSubnet] = struct{}{}
@@ -567,10 +570,10 @@ func advertisedSubnetNames(pools []*fabricv1.LoadBalancerPool, eips []*fabricv1.
 	return slices.Sorted(maps.Keys(names))
 }
 
-func hostRouteEntries(subnets []*fabricv1.Subnet) []string {
-	entries := make([]string, 0, len(subnets))
-	for _, subnet := range subnets {
-		for cidr := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
+func hostRouteEntries(cidrBlocks []string) []string {
+	entries := make([]string, 0, len(cidrBlocks))
+	for _, block := range cidrBlocks {
+		for cidr := range strings.SplitSeq(block, ",") {
 			if cidr == "" || util.CheckProtocol(cidr) != fabricv1.ProtocolIPv4 {
 				continue
 			}
@@ -578,7 +581,7 @@ func hostRouteEntries(subnets []*fabricv1.Subnet) []string {
 		}
 	}
 	sort.Strings(entries)
-	return entries
+	return slices.Compact(entries)
 }
 
 func mergeAdvertiseEntries(base, extra []string) []string {
