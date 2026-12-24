@@ -7,7 +7,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// Claim is addresses held in a pool for one key. Pool is the name of a Subnet record.
+// Claim is addresses held in a pool for one key. Pool is the name of a Subnet record. Key
+// is unique among the claims of a pool of every kind: "<Kind>/<namespace>/<name>".
 type Claim struct {
 	Pool      string
 	Key       string

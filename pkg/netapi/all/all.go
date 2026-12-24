@@ -1,4 +1,5 @@
-// Package all lists the controllers of the public network API.
+// Package all lists the controllers of the public network API. They share one manager, so
+// each names its controllers after its package: two of one name stop fabric-controller.
 package all
 
 import (
