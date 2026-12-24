@@ -11,9 +11,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -46,7 +49,7 @@ func setup(mgr manager.Manager, d *netapi.Deps, libs libraries) error {
 	b := ctrl.NewControllerManagedBy(mgr).Named("subnet").
 		For(&netv1.Subnet{}).
 		// A Subnet that goes or changes may free a range for another one.
-		Watches(&netv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.siblings)).
+		Watches(&netv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.siblings), builder.WithPredicates(holdingChanged)).
 		Watches(&netv1.Network{}, handler.EnqueueRequestsFromMapFunc(r.ofNetwork)).
 		Watches(&fabricv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(ofRecord)).
 		Watches(&netv1.DNSZone{}, handler.EnqueueRequestsFromMapFunc(r.ofNamespace)).
@@ -60,6 +63,20 @@ func setup(mgr manager.Manager, d *netapi.Deps, libs libraries) error {
 	}
 	return b.Complete(r)
 }
+
+// holdingChanged passes what can change which ranges a Subnet holds. Its counters change
+// with every pod.
+var holdingChanged = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+	before, okBefore := e.ObjectOld.(*netv1.Subnet)
+	after, okAfter := e.ObjectNew.(*netv1.Subnet)
+	if !okBefore || !okAfter {
+		return true
+	}
+	refused := func(s *netv1.Subnet) bool {
+		return meta.IsStatusConditionFalse(s.Status.Conditions, netv1.ConditionAccepted)
+	}
+	return before.Generation != after.Generation || before.Status.OVNName != after.Status.OVNName || refused(before) != refused(after)
+}}
 
 func (r *reconciler) attachmentsInstalled() (bool, error) {
 	_, err := r.mapper.RESTMapping(nadv1.SchemeGroupVersion.WithKind("NetworkAttachmentDefinition").GroupKind(), nadv1.SchemeGroupVersion.Version)

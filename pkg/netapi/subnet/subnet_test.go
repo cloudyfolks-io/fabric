@@ -34,11 +34,38 @@ func TestMain(m *testing.M) { netapitest.Main(m) }
 type libraries struct {
 	mu       sync.Mutex
 	isolated map[string]isolation
+	checked  map[netip.Prefix]int
+}
+
+// checks counts the reconciles that came to the range policy with this range.
+func (l *libraries) checks(cidr string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.checked[netip.MustParsePrefix(cidr)]
+}
+
+type isolation struct {
+	owner      netapi.Owner
+	gateways   []netip.Addr
+	exceptions netv1.IsolationExceptions
+}
+
+func (l *libraries) of(name string) (isolation, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i, ok := l.isolated[name]
+	return i, ok
 }
 
 func (l *libraries) setup() subnet.Libraries {
 	return subnet.Libraries{
 		CheckRange: func(cidr netip.Prefix, p rangepolicy.Policy, others []rangepolicy.Named) *netapi.Refusal {
+			l.mu.Lock()
+			if l.checked == nil {
+				l.checked = map[netip.Prefix]int{}
+			}
+			l.checked[cidr]++
+			l.mu.Unlock()
 			for _, r := range p.Reserved {
 				if r.Overlaps(cidr) {
 					return &netapi.Refusal{Reason: netv1.ReasonCIDRReserved, Message: r.String()}
@@ -235,6 +262,30 @@ func TestOverlapOlderWins(t *testing.T) {
 
 	require.NoError(t, h.Client.Delete(context.Background(), first))
 	h.Eventually(t, second, func() bool { return second.Status.OVNName != "" })
+}
+
+func TestCountersDoNotWakeSiblings(t *testing.T) {
+	h := start(t)
+	first := netapitest.Subnet(h.ns, "first", "n", "10.0.1.0/24")
+	h.Create(t, first)
+	name := netv1.RecordName(h.ns, "first")
+	h.engine(t, name, 0, 200)
+	h.Eventually(t, first, func() bool { return ready(first) })
+	// A refused Subnet comes back only by events, or after resync.
+	second := netapitest.Subnet(h.ns, "second", "n", "10.0.1.128/25")
+	h.Create(t, second)
+	h.refused(t, second, netv1.ReasonCIDROverlap)
+
+	var before int
+	require.Eventually(t, func() bool {
+		last := before
+		before = h.libs.checks("10.0.1.128/25")
+		return before == last
+	}, 10*time.Second, 500*time.Millisecond)
+
+	h.engine(t, name, 7, 193)
+	h.Eventually(t, first, func() bool { return len(first.Status.Addresses) == 1 && first.Status.Addresses[0].Used == 7 })
+	require.Never(t, func() bool { return h.libs.checks("10.0.1.128/25") != before }, time.Second, 50*time.Millisecond)
 }
 
 func TestPermission(t *testing.T) {
