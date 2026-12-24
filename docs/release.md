@@ -417,9 +417,9 @@ switches learn the new location at once.
 - Existing routers get the options at the first VPC sync after the upgrade.
 - VPCs with dynamic routing are not changed: BGP announces their addresses.
 - Load balancer addresses attached to the router are not announced. A
-  LoadBalancerPool in l2 mode still sets `nat-addresses=router` without the
-  exclusion, which announces them as before.
-- A setting written by someone else (a pool or an explicit address list) is
+  Service of type LoadBalancer on an ExternalNetwork announced by L2 still sets
+  `nat-addresses=router` without the exclusion, which announces them.
+- A setting written by someone else (L2 load balancer addresses or an explicit address list) is
   left as it is. Turning the announcement off removes only the pair above.
 - A distributed FIP is announced with its own MAC from the chassis that hosts
   its port, the same place that answers ARP for it today.

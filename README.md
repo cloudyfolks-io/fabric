@@ -32,8 +32,8 @@ Added:
 - **VPC dynamic routing**: the `BgpConf` CRD and the `fabric-frr`
   per-node agent. VPC subnets, OVN EIPs, and BFD state advertise to the
   top-of-rack switches through FRR.
-- **LoadBalancer Services**: the `LoadBalancerPool` CRD. VIPs come from
-  a pool, OVN balances on the VPC router, and the VIP is announced by
+- **LoadBalancer Services**: VIPs come from an `ExternalNetwork`
+  (`network.cloudyfolks.io`), OVN balances on the VPC router, and the VIP is announced by
   ARP or by BGP. Enabled with `--enable-ovn-lb-svc`. See
   [docs/proposals/](docs/proposals/).
 - **Split-horizon DNS**: the `DnsZone` CRD. OVN answers the records in
