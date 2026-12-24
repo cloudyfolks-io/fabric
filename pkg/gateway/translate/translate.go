@@ -32,6 +32,10 @@ type Input struct {
 }
 
 // Statuses is what the objects report, and the backends that the routes need.
+//
+// Only objects of this controller have an entry, and an HTTPRoute lists only the parents of
+// this controller. Conditions have no LastTransitionTime: whoever writes them sets it, as
+// meta.SetStatusCondition does.
 type Statuses struct {
 	GatewayClasses     map[string]gwv1.GatewayClassStatus
 	Gateways           map[types.NamespacedName]gwv1.GatewayStatus
@@ -43,8 +47,22 @@ type Statuses struct {
 }
 
 // Translate is pure.
-func Translate(Input) (ir.Config, Statuses, error) {
-	return ir.Config{}, Statuses{}, netapi.NotBuilt("gateway/translate")
+//
+// A route of the result is named "<namespace>/<name>/<rule>/<match>" after the HTTPRoute, with
+// the indexes of the rule and of the match. A cluster is named "<namespace>/<service>/<port>"
+// after the BackendKey.
+func Translate(in Input) (ir.Config, Statuses, error) {
+	t := newTranslation(in)
+	t.classes()
+	t.gateways()
+	t.listenerSets()
+	t.conflicts()
+	t.certificates()
+	t.routes()
+	cfg := t.config()
+	t.listenerSetStatuses()
+	t.listenerStatuses()
+	return cfg, t.status, nil
 }
 
 // BackendKey is one port of a Service.
