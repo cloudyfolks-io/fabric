@@ -59,7 +59,6 @@ make fabric-non-primary-cni-e2e
 
 ## Environment Variables
 
-- `E2E_BRANCH`: the git branch under test
 - `E2E_IP_FAMILY`: the IP family of the cluster (`ipv4`, `ipv6` or `dual`)
 - `E2E_NETWORK_MODE`: the network mode (`overlay` or `underlay`)
 - `TEST_CONFIG_PATH`: the directory with the test configuration files

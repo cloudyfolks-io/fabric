@@ -299,7 +299,7 @@ runs:
                 got = subprocess.check_output(["go", "list", "-m"], cwd=directory, env=settings, text=True)
                 self.assertEqual(got.strip(), "example.test/" + module)
 
-    def test_verified_target_branch_controls_release_version(self):
+    def test_verified_target_branch_selects_every_test(self):
         import json
         import os
         import textwrap
@@ -332,23 +332,25 @@ runs:
                        GITHUB_SHA=base, GITHUB_WORKFLOW_SHA=base, checkedOutSHA=base,
                        GITHUB_REF_NAME="x86-e2e/pr-48-a-1-d-2")
             command = ["bash", "-eu", "-c", validator + 'printf "%s" "$baseRef"']
-            for branch, version in (("release-1.13", "1.13"), ("main", "999.999"), ("feature/test", None),
-                                    ("release-next", None), ("release-1.13-mc", None), ("main\n", None)):
+            selections = {}
+            for branch, supported in (("release-1.2", True), ("main", True), ("feature/test", False),
+                                      ("release-next", False), ("release-1.13-mc", False), ("main\n", False)):
                 request["base"]["ref"] = branch
                 (Path(tmp) / "pull-request.json").write_text(json.dumps(request))
                 result = subprocess.run(command, cwd=tmp, env=dict(env, INPUT_BASE_REF=branch),
                                         capture_output=True, text=True)
-                if version is None:
+                if not supported:
                     self.assertNotEqual(result.returncode, 0)
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), branch)
-                parsed = subprocess.check_output(
-                    ["make", "-s", "-f", str(ROOT / "makefiles/e2e.mk"), "-f", "-", "version"],
-                    input='version:\n\t@echo "$(VER_MAJOR).$(VER_MINOR)"\n', text=True,
+                selections[branch] = subprocess.check_output(
+                    ["make", "-s", "-f", str(ROOT / "makefiles/e2e.mk"), "-f", "-", "selection"],
+                    input="selection:\n\t@echo '$(K8S_CONFORMANCE_E2E_FOCUS) | $(K8S_CONFORMANCE_E2E_SKIP)'\n", text=True,
                     env=dict(os.environ, E2E_BRANCH=result.stdout.strip()), cwd=tmp,
                 )
-                self.assertEqual(parsed.strip(), version)
+            self.assertIn("SCTPConnectivity", selections["main"])
+            self.assertEqual(selections["release-1.2"], selections["main"])
             request["base"]["ref"] = "main"
             (Path(tmp) / "pull-request.json").write_text(json.dumps(request))
             for key, value in (("INPUT_BASE_REF", "release-1.13"), ("GITHUB_SHA", head),
