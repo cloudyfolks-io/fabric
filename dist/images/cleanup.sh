@@ -3,8 +3,10 @@ set -eux
 export PS4='+ $(date "+%Y-%m-%d %H:%M:%S")\011 '
 
 # the policies would refuse to delete the records
-kubectl delete --ignore-not-found validatingadmissionpolicybinding fabric-records fabric-record-name
-kubectl delete --ignore-not-found validatingadmissionpolicy fabric-records fabric-record-name
+if kubectl api-resources --api-group=admissionregistration.k8s.io -o name | grep validatingadmissionpolic >/dev/null; then
+  kubectl delete --ignore-not-found validatingadmissionpolicybinding fabric-records fabric-record-name
+  kubectl delete --ignore-not-found validatingadmissionpolicy fabric-records fabric-record-name
+fi
 
 kubectl delete --ignore-not-found -n kube-system ds fabric-pinger
 # ensure fabric-pinger has been deleted

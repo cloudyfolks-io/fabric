@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,6 +77,42 @@ func render(t *testing.T, file string, lockRecords bool) string {
 		"api":       map[string]any{"lockRecords": lockRecords},
 	}}))
 	return out.String()
+}
+
+// cleanup.sh stops at the first command that fails, and kubectl fails on a type that
+// the server does not serve.
+func TestCleanupOfThePolicies(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join(root, "dist/images/cleanup.sh"))
+	require.NoError(t, err)
+	head, _, found := strings.Cut(string(script), "kubectl delete --ignore-not-found -n kube-system ds fabric-pinger")
+	require.True(t, found)
+
+	dir := t.TempDir()
+	kubectl := `#!/bin/sh
+if [ "$1" = api-resources ]; then
+  [ -z "$SERVED" ] || echo validatingadmissionpolicies.admissionregistration.k8s.io
+  exit 0
+fi
+[ -n "$SERVED" ] || { echo "error: the server doesn't have a resource type" >&2; exit 1; }
+echo "$@" >>"$LOG"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kubectl"), []byte(kubectl), 0o700))
+
+	for _, served := range []string{"", "true"} {
+		log := filepath.Join(dir, "log"+served)
+		cmd := exec.Command("bash", "-c", head)
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "SERVED="+served, "LOG="+log)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		if served == "" {
+			require.NoFileExists(t, log)
+			continue
+		}
+		deleted, err := os.ReadFile(log)
+		require.NoError(t, err)
+		require.Contains(t, string(deleted), "validatingadmissionpolicybinding fabric-records fabric-record-name")
+		require.Contains(t, string(deleted), "validatingadmissionpolicy fabric-records fabric-record-name")
+	}
 }
 
 func decode(t *testing.T, manifest string) []*unstructured.Unstructured {
