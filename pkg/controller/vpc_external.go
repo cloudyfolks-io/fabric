@@ -15,7 +15,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, custVpcEnableExternalEcmp, defaultExternalSubnetExist bool, externalSubnetGW string) error {
+func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, defaultExternalSubnetExist bool, externalSubnetGW string) error {
 	if !vpc.Spec.EnableExternal && !vpc.Status.EnableExternal {
 		return nil
 	}
@@ -57,15 +57,6 @@ func (c *Controller) handleUpdateVpcExternal(vpc *fabricv1.Vpc, custVpcEnableExt
 		if _, err := c.OVNNbClient.CreateBFD(lrpEipName, v4ExtGw, c.config.BfdMinRx, c.config.BfdMinTx, c.config.BfdDetectMult, nil); err != nil {
 			klog.Error(err)
 			return err
-		}
-
-		if custVpcEnableExternalEcmp {
-			klog.Infof("remove normal static ecmp route for vpc %s", vpc.Name)
-
-			if err := c.reconcileCustomVpcDelNormalStaticRoute(vpc.Name); err != nil {
-				klog.Errorf("failed to reconcile del vpc %q normal static route", vpc.Name)
-				return err
-			}
 		}
 	}
 
