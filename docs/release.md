@@ -303,15 +303,21 @@ then rerun the failed base-update sender to reconcile existing fixed checks.
 Upgrade the branch-bound executor and catalog on each release before accepting
 fresh approvals there.
 
-## Managed health-check VIP rollback
+## Health-check source address
 
-Before rolling back to a controller without managed probe VIP cleanup, stop
-creating new probes and drain the existing managed probes with the current
-controller. Managed VIPs carry `fabric.cloudyfolks.io/probe-vip-users`.
-Resolve pending allocations or remove their consumers, then wait for the
-controller to clear terminating managed VIPs and their
-`fabric.cloudyfolks.io/controller` finalizers. Leave finalizer removal to the
-controller so it can release the corresponding IPAM reservations first.
+The controller probes the backends of a rule Service from one address per
+Subnet and records it in the annotation
+`fabric.cloudyfolks.io/health_check_source` of that Subnet. It releases the
+address when the Subnet is deleted and no health check refers to it.
+
+The controller reconciles no `Vip`. It takes the address of a `Vip` which is
+named like the Subnet into that record, so a running health check keeps its
+source. It reserves the addresses of the other existing `Vip` objects and keeps
+their switch ports. It does not remove their finalizers.
+
+A controller of v1.2.x does not read the annotation. After a rollback it probes
+from the `Vip` of the Subnet, and creates one with another address when there is
+none.
 
 ## Load balancer frontend ownership
 
@@ -338,8 +344,7 @@ their name, address or port:
   such a frontend by hand after checking that nothing uses it.
 - An existing health check is marked only when a live Service asks for a
   check on exactly that row and frontend. An unmarked check stays when that
-  Service opts out or goes away. So does a probe VIP without
-  `fabric.cloudyfolks.io/probe-vip-users`.
+  Service opts out or goes away.
 
 Rolling back to a controller without the records leaves the records in
 place. That controller rewrites frontends without updating them. Before
