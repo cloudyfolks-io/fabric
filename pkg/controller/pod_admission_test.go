@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"maps"
 	"testing"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +39,18 @@ func subnetRecord(name string, labels map[string]string) *fabricv1.Subnet {
 	}
 }
 
+func ipPool(name, subnet string, labels map[string]string) *fabricv1.IPPool {
+	return &fabricv1.IPPool{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: fabricv1.IPPoolSpec{Subnet: subnet}}
+}
+
+func podVip(name, namespace, subnet string) *fabricv1.Vip {
+	return &fabricv1.Vip{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       fabricv1.VipSpec{Namespace: namespace, Subnet: subnet},
+		Status:     fabricv1.VipStatus{V4ip: "10.2.0.50", Mac: "00:00:00:bb:bb:bb"},
+	}
+}
+
 type admissionFixture struct {
 	*fakeController
 	// record is the Subnet record of the public Subnet a/s.
@@ -53,11 +67,26 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Subnets: []*fabricv1.Subnet{record},
 		IPPools: []*fabricv1.IPPool{
-			{ObjectMeta: metav1.ObjectMeta{Name: "mine", Labels: ownerLabels("IPPool", "a", "mine")}},
-			{ObjectMeta: metav1.ObjectMeta{Name: "theirs", Labels: ownerLabels("IPPool", "b", "theirs")}},
+			ipPool("mine", "a.s.hash", ownerLabels("IPPool", "a", "mine")),
+			ipPool("mine-elsewhere", "join", ownerLabels("IPPool", "a", "mine-elsewhere")),
+			ipPool("theirs", "b.s.hash", ownerLabels("IPPool", "b", "theirs")),
+			ipPool("legacy-elsewhere", "join", nil),
 		},
 	})
 	require.NoError(t, err)
+
+	vips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, vip := range []*fabricv1.Vip{
+		podVip("my-vip", "a", "a.s.hash"),
+		podVip("my-vip-elsewhere", "a", "join"),
+		podVip("their-vip", "b", "b.s.hash"),
+		podVip("platform-vip", "", "a.s.hash"),
+	} {
+		require.NoError(t, vips.Add(vip))
+		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Create(t.Context(), vip, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(vips)
 
 	sgs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	for name, labels := range map[string]map[string]string{
@@ -105,7 +134,12 @@ func (f *admissionFixture) subnet(t *testing.T, change func(*netv1.Subnet)) {
 
 func (f *admissionFixture) admit(namespace string, record *fabricv1.Subnet, annotations map[string]string) (map[string]any, error) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "p", Annotations: annotations}}
-	return f.fakeController.fakeController.admitPodNet(pod, &fabricNet{ProviderName: util.OvnProvider, Subnet: record, Type: providerTypeOriginal})
+	c := f.fakeController.fakeController
+	podNet := &fabricNet{ProviderName: util.OvnProvider, Subnet: record, Type: providerTypeOriginal}
+	if err := c.checkPodRequest(pod, podNet); err != nil {
+		return nil, err
+	}
+	return c.admitPodNet(pod, podNet)
 }
 
 func requireRefusal(t *testing.T, err error, reason string) {
@@ -190,6 +224,14 @@ func TestAdmitPodNet(t *testing.T) {
 		{name: "own pool", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "mine"}},
 		{name: "addresses as pool", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "10.1.0.5,10.1.0.6"}},
 		{name: "pool of another namespace", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "theirs"}, reason: netv1.ReasonNotPermitted},
+		{name: "pool of another namespace with a space behind", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "theirs "}, reason: netv1.ReasonNotPermitted},
+		{name: "pool of another namespace with a space before", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "\ttheirs"}, reason: netv1.ReasonNotPermitted},
+		{name: "own pool on another subnet", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "mine-elsewhere"}, reason: netv1.ReasonNotPermitted},
+		{name: "unowned pool on another subnet", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ip_pool": "legacy-elsewhere"}, reason: netv1.ReasonNotPermitted},
+		{name: "own VIP", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/vip": "my-vip"}},
+		{name: "own VIP on another subnet", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/vip": "my-vip-elsewhere"}, reason: netv1.ReasonNotPermitted},
+		{name: "VIP of another namespace", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/vip": "their-vip"}, reason: netv1.ReasonNotPermitted},
+		{name: "VIP without a namespace", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/vip": "platform-vip"}, reason: netv1.ReasonNotPermitted},
 		{name: "foreign group", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/security_groups": webB}, reason: netv1.ReasonNotPermitted},
 		{name: "rate that is no number", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/ingress_rate": "1.5"}, reason: netv1.ReasonInvalid},
 		{name: "negative rate", namespace: "a", annotations: map[string]string{"fabric.cloudyfolks.io/egress_rate": "-1"}, reason: netv1.ReasonInvalid},
@@ -253,8 +295,27 @@ func TestAdmitPodNetRecordsWithoutSubnet(t *testing.T) {
 	for _, tc := range []struct {
 		name, namespace string
 		record          *fabricv1.Subnet
+		annotations     map[string]string
 		reason          string
 	}{
+		{name: "foreign group on the default subnet", namespace: "a", record: subnetRecord(util.DefaultSubnet, nil), annotations: map[string]string{
+			"fabric.cloudyfolks.io/security_groups": netv1.SecurityGroupRecordName("b", "web"),
+		}, reason: netv1.ReasonNotPermitted},
+		{name: "missing group on the default subnet", namespace: "a", record: subnetRecord(util.DefaultSubnet, nil), annotations: map[string]string{
+			"fabric.cloudyfolks.io/security_groups": "later",
+		}, reason: netv1.ReasonRefNotFound},
+		{name: "pool of another namespace on the default subnet", namespace: "a", record: subnetRecord(util.DefaultSubnet, nil), annotations: map[string]string{
+			"fabric.cloudyfolks.io/ip_pool": "theirs",
+		}, reason: netv1.ReasonNotPermitted},
+		{name: "unowned pool without a Network", namespace: "plain", record: subnetRecord(util.DefaultSubnet, nil), annotations: map[string]string{
+			"fabric.cloudyfolks.io/ip_pool": "legacy-elsewhere",
+		}},
+		{name: "VIP of another namespace without a Network", namespace: "plain", record: subnetRecord(util.DefaultSubnet, nil), annotations: map[string]string{
+			"fabric.cloudyfolks.io/vip": "their-vip",
+		}, reason: netv1.ReasonNotPermitted},
+		{name: "platform VIP without a Network", namespace: "plain", record: subnetRecord(util.DefaultSubnet, nil), annotations: map[string]string{
+			"fabric.cloudyfolks.io/vip": "platform-vip",
+		}},
 		{name: "default", namespace: "a", record: subnetRecord(util.DefaultSubnet, nil)},
 		{name: "join from a tenant", namespace: "a", record: join, reason: netv1.ReasonNotPermitted},
 		{name: "join without a Network", namespace: "plain", record: join},
@@ -265,7 +326,7 @@ func TestAdmitPodNetRecordsWithoutSubnet(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAdmissionFixture(t)
-			_, err := f.admit(tc.namespace, tc.record, nil)
+			_, err := f.admit(tc.namespace, tc.record, tc.annotations)
 			if tc.reason != "" {
 				requireRefusal(t, err, tc.reason)
 				return
@@ -363,4 +424,160 @@ func TestRefusedPodGetsNoPort(t *testing.T) {
 
 	requireRefusal(t, c.handleAddOrUpdatePod("default/p"), netv1.ReasonNotPermitted)
 	require.Empty(t, c.ipam.GetPodAddress("default/p"))
+}
+
+// tenantPod is a pod of namespace a on the public Subnet a/s, known to the informers.
+func (f *admissionFixture) tenantPod(t *testing.T, annotations map[string]string) *corev1.Pod {
+	t.Helper()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "p", Annotations: map[string]string{
+		util.LogicalSwitchAnnotation: f.record.Name,
+	}}}
+	maps.Copy(pod.Annotations, annotations)
+	require.NoError(t, f.fakeInformers.podInformer.Informer().GetStore().Add(pod))
+	return pod
+}
+
+// theirAddresses gives namespace b the subnet b.s.hash with the pool theirs.
+func (f *admissionFixture) theirAddresses(t *testing.T) {
+	t.Helper()
+	c := f.fakeController.fakeController
+	require.NoError(t, c.ipam.AddOrUpdateSubnet(f.record.Name, "10.1.0.0/24", "10.1.0.1", nil))
+	require.NoError(t, c.ipam.AddOrUpdateSubnet("b.s.hash", "10.2.0.0/24", "10.2.0.1", nil))
+	require.NoError(t, c.ipam.AddOrUpdateIPPool("b.s.hash", "theirs", []string{"10.2.0.10..10.2.0.20"}))
+}
+
+func TestForeignPoolGivesNoAddress(t *testing.T) {
+	for _, value := range []string{"theirs", "theirs ", " theirs"} {
+		t.Run(value, func(t *testing.T) {
+			f := newAdmissionFixture(t)
+			c := f.fakeController.fakeController
+			f.theirAddresses(t)
+			f.tenantPod(t, map[string]string{"fabric.cloudyfolks.io/ip_pool": value})
+			f.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+			f.mockOvnClient.EXPECT().ListLogicalSwitchPorts(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+
+			requireRefusal(t, c.handleAddOrUpdatePod("a/p"), netv1.ReasonNotPermitted)
+			require.Empty(t, c.ipam.GetPodAddress("a/p"))
+		})
+	}
+}
+
+func TestAdmitPodNetRefusalReleasesEverySubnet(t *testing.T) {
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+	f.theirAddresses(t)
+	_, _, _, err := c.ipam.GetRandomAddress("a/p", "p.a", nil, "b.s.hash", "theirs", nil, true)
+	require.NoError(t, err)
+
+	_, err = f.admit("a", f.record, map[string]string{"fabric.cloudyfolks.io/port_security": "false"})
+	requireRefusal(t, err, netv1.ReasonNotPermitted)
+	require.Empty(t, c.ipam.GetPodAddress("a/p"))
+}
+
+func TestForeignVipStaysWithItsOwner(t *testing.T) {
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+	f.theirAddresses(t)
+	f.tenantPod(t, map[string]string{util.VipAnnotation: "their-vip"})
+	f.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	f.mockOvnClient.EXPECT().ListLogicalSwitchPorts(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+
+	requireRefusal(t, c.handleAddOrUpdatePod("a/p"), netv1.ReasonNotPermitted)
+	vip, err := c.config.FabricClient.FabricV1().Vips().Get(t.Context(), "their-vip", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, vip.Labels[util.IPReservedLabel])
+}
+
+func TestDeletedPodKeepsTheVipOfAnother(t *testing.T) {
+	for _, tc := range []struct{ holder, want string }{
+		{holder: "other.b", want: "other.b"},
+		{holder: "p.a", want: ""},
+		{holder: "p.a.net1.a.fabric", want: ""},
+	} {
+		t.Run(tc.holder, func(t *testing.T) {
+			f := newAdmissionFixture(t)
+			c := f.fakeController.fakeController
+			f.theirAddresses(t)
+			pod := f.tenantPod(t, map[string]string{util.VipAnnotation: "their-vip"})
+			held := podVip("their-vip", "b", "b.s.hash")
+			held.Labels = map[string]string{util.IPReservedLabel: tc.holder}
+			vips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, vips.Add(held))
+			c.virtualIpsLister = fabriclister.NewVipLister(vips)
+			_, err := c.config.FabricClient.FabricV1().Vips().Update(t.Context(), held, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			f.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "a/p"}).Return(nil, nil)
+			c.deletingPodObjMap = xsync.NewMap[string, *corev1.Pod]()
+			c.deletingPodObjMap.Store("a/p", pod)
+
+			require.NoError(t, c.handleDeletePod("a/p"))
+			vip, err := c.config.FabricClient.FabricV1().Vips().Get(t.Context(), "their-vip", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vip.Labels[util.IPReservedLabel])
+		})
+	}
+}
+
+func TestPortSecurityStaysOn(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		port        []string
+		want        bool
+	}{
+		{name: "switched off", value: "false", port: []string{"00:00:00:00:00:01 10.1.0.2"}, want: true},
+		{name: "removed", port: []string{"00:00:00:00:00:01 10.1.0.2"}, want: true},
+		{name: "never on"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmissionFixture(t)
+			c := f.fakeController.fakeController
+			annotations := map[string]string{
+				util.AllocatedAnnotation:  "true",
+				util.IPAddressAnnotation:  "10.1.0.2",
+				util.MacAddressAnnotation: "00:00:00:00:00:01",
+			}
+			if tc.value != "" {
+				annotations["fabric.cloudyfolks.io/port_security"] = tc.value
+			}
+			f.tenantPod(t, annotations)
+			f.mockOvnClient.EXPECT().GetLogicalSwitchPort("p.a", true).Return(&ovnnb.LogicalSwitchPort{Name: "p.a", PortSecurity: tc.port}, nil)
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortSecurity(tc.want, "p.a", "00:00:00:00:00:01", "10.1.0.2", "").Return(nil)
+			f.mockOvnClient.EXPECT().GetLogicalSwitchPort("p.a", false).Return(&ovnnb.LogicalSwitchPort{Name: "p.a", ExternalIDs: map[string]string{}}, nil)
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("p.a", map[string]string{"security_groups": ""}).Return(nil)
+
+			require.NoError(t, c.handleUpdatePodSecurity("a/p"))
+		})
+	}
+}
+
+func TestUpdateAppliesThePermittedGroups(t *testing.T) {
+	web := netv1.SecurityGroupRecordName("a", "web")
+	for _, tc := range []struct{ name, groups, applied string }{
+		{name: "with a deleted group", groups: "a/deleted,a/web", applied: web},
+		{name: "with a foreign group", groups: "b/web,a/web", applied: web},
+		{name: "only refused groups", groups: "a/deleted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmissionFixture(t)
+			c := f.fakeController.fakeController
+			c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("test-sync-sg-ports", nil)
+			c.addOrUpdateSgQueue = newTypedRateLimitingQueue[string]("test-sg", nil)
+			f.tenantPod(t, map[string]string{
+				util.AllocatedAnnotation:                "true",
+				util.IPAddressAnnotation:                "10.1.0.2",
+				util.MacAddressAnnotation:               "00:00:00:00:00:01",
+				"fabric.cloudyfolks.io/port_security":   "true",
+				"fabric.cloudyfolks.io/security_groups": tc.groups,
+			})
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortSecurity(true, "p.a", "00:00:00:00:00:01", "10.1.0.2", "").Return(nil)
+			// Without a permitted group the port is not touched.
+			if tc.applied != "" {
+				f.mockOvnClient.EXPECT().GetLogicalSwitchPort("p.a", false).Return(&ovnnb.LogicalSwitchPort{Name: "p.a", ExternalIDs: map[string]string{}}, nil)
+				f.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("p.a", map[string]string{"associated_sg_" + tc.applied: "true"}).Return(nil)
+				f.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("p.a", map[string]string{"security_groups": tc.applied}).Return(nil)
+			}
+
+			require.Error(t, c.handleUpdatePodSecurity("a/p"))
+		})
+	}
 }

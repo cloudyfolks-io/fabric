@@ -101,6 +101,31 @@ func (c *Controller) securityGroupRecords(pod *v1.Pod, provider string) (string,
 	return strings.Join(names, ","), errors.Join(errs...)
 }
 
+// permittedSecurityGroupRecords are the records of the groups that the pod names and may
+// use. refused says why the others are left out.
+func (c *Controller) permittedSecurityGroupRecords(pod *v1.Pod, provider string) (records string, refused, err error) {
+	groups := podSecurityGroups(pod, provider)
+	if c.publicAPI.reader == nil || groups == "" {
+		records, err = c.securityGroupRecords(pod, provider)
+		return records, nil, err
+	}
+	var permitted []string
+	var refusals []error
+	for name := range strings.SplitSeq(groups, ",") {
+		record, err := c.securityGroupRecord(pod.Namespace, name)
+		var refusal *netapi.Refusal
+		switch {
+		case err == nil:
+			permitted = append(permitted, record)
+		case errors.As(err, &refusal) || k8serrors.IsNotFound(err):
+			refusals = append(refusals, err)
+		default:
+			return "", nil, err
+		}
+	}
+	return strings.Join(permitted, ","), errors.Join(refusals...), nil
+}
+
 func (c *Controller) securityGroupRecord(podNamespace, value string) (string, error) {
 	record := value
 	namespace, name, public := strings.Cut(value, "/")
@@ -159,15 +184,20 @@ func (c *Controller) admitPodNet(pod *v1.Pod, podNet *fabricNet) (patch map[stri
 	}()
 
 	if !public {
-		if record.Name != c.config.NodeSwitch && record.Name != c.config.ExternalGatewaySwitch {
-			return nil, nil
+		if record.Name == c.config.NodeSwitch || record.Name == c.config.ExternalGatewaySwitch {
+			tenant, err := c.isTenantNamespace(pod.Namespace)
+			if err != nil {
+				return nil, err
+			}
+			if tenant {
+				return nil, refuse(netv1.ReasonNotPermitted, "subnet %s is not for pods of namespace %s", record.Name, pod.Namespace)
+			}
 		}
-		tenant, err := c.isTenantNamespace(pod.Namespace)
-		if err != nil {
-			return nil, err
-		}
-		if tenant {
-			return nil, refuse(netv1.ReasonNotPermitted, "subnet %s is not for pods of namespace %s", record.Name, pod.Namespace)
+		// Refused here and not at the port, so that the address is given back.
+		if isOvnSubnet(record) {
+			if _, err := c.securityGroupRecords(pod, podNet.ProviderName); err != nil {
+				return nil, err
+			}
 		}
 		return nil, nil
 	}
@@ -227,7 +257,8 @@ func (c *Controller) releaseRefusedAddress(pod *v1.Pod, podNet *fabricNet) {
 	podName := c.getNameByPod(pod)
 	portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
 	if _, err := c.ipsLister.Get(portName); k8serrors.IsNotFound(err) {
-		c.ipam.ReleaseAddressByNic(cache.NewObjectName(pod.Namespace, podName).String(), portName, podNet.Subnet.Name)
+		// An IPPool or a VIP can put the address in another subnet than that of the interface.
+		c.ipam.ReleaseAddressByNic(cache.NewObjectName(pod.Namespace, podName).String(), portName, "")
 	}
 }
 
@@ -267,27 +298,139 @@ func (c *Controller) checkTenantAnnotations(pod *v1.Pod, podNet *fabricNet) erro
 		return forbidden(util.ProviderNetworkTemplate)
 	}
 
-	if err := c.checkPodPool(pod, annotation(util.IPPoolAnnotationTemplate)); err != nil {
-		return err
-	}
 	return c.checkPodMAC(pod, podNet)
 }
 
-// checkPodPool refuses the IPPool of another namespace. A value that lists addresses
-// names no pool.
-func (c *Controller) checkPodPool(pod *v1.Pod, value string) error {
-	if value == "" || strings.ContainsAny(value, ",;") || net.ParseIP(value) != nil {
+// isRestricted says whether a pod is held to what its own namespace has on an interface
+// with this record: every namespace but the platform on the public API, and a tenant
+// namespace everywhere.
+func (c *Controller) isRestricted(namespace string, record *fabricv1.Subnet) (bool, error) {
+	if c.publicAPI.reader == nil || c.isPlatformNamespace(namespace) {
+		return false, nil
+	}
+	if record.Labels[netv1.LabelOwnerUID] != "" {
+		return true, nil
+	}
+	return c.isTenantNamespace(namespace)
+}
+
+// checkPodRequest refuses an IPPool or a VIP that the pod may not take an address from.
+// It runs before the allocation, which takes the address.
+func (c *Controller) checkPodRequest(pod *v1.Pod, podNet *fabricNet) error {
+	if c.publicAPI.reader == nil || c.isPlatformNamespace(pod.Namespace) {
 		return nil
 	}
-	pool, err := c.ippoolLister.Get(c.ipPoolRecordName(pod, value))
+	pool := pod.Annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, podNet.ProviderName)]
+	vip := pod.Annotations[util.VipAnnotation]
+	if pool == "" && vip == "" {
+		return nil
+	}
+	restricted, err := c.isRestricted(pod.Namespace, podNet.Subnet)
+	if err != nil {
+		return err
+	}
+	if pool != "" {
+		if err := c.checkPodPool(pod, podNet.Subnet.Name, pool, restricted); err != nil {
+			return err
+		}
+	}
+	if vip != "" {
+		return c.checkPodVip(pod, podNet.Subnet.Name, vip, restricted)
+	}
+	return nil
+}
+
+// splitIPPool are the items of an ip_pool annotation: one name of an IPPool, or addresses.
+func splitIPPool(value string) []string {
+	var items []string
+	if strings.ContainsRune(value, ';') {
+		items = strings.Split(value, ";")
+	} else {
+		items = strings.Split(value, ",")
+		if len(items) == 2 && util.CheckProtocol(items[0]) != util.CheckProtocol(items[1]) {
+			items = []string{value}
+		}
+	}
+	for i, item := range items {
+		items[i] = strings.TrimSpace(item)
+	}
+	return items
+}
+
+// ipPoolName is the name of the IPPool that the items of an ip_pool annotation name.
+func ipPoolName(items []string) (string, bool) {
+	if len(items) != 1 || strings.ContainsRune(items[0], ',') || net.ParseIP(items[0]) != nil {
+		return "", false
+	}
+	return items[0], true
+}
+
+// checkPodPool refuses the IPPool of another namespace, and for a restricted pod a pool
+// that is not on the subnet of the interface.
+func (c *Controller) checkPodPool(pod *v1.Pod, subnet, value string, restricted bool) error {
+	name, ok := ipPoolName(splitIPPool(c.ipPoolRecordName(pod, value)))
+	if !ok {
+		return nil
+	}
+	pool, err := c.ippoolLister.Get(name)
 	if err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if pool.Labels[netv1.LabelOwnerUID] != "" &&
-		(pool.Labels[netv1.LabelOwnerKind] != ownerKindIPPool || pool.Labels[netv1.LabelOwnerNamespace] != pod.Namespace) {
-		return refuse(netv1.ReasonNotPermitted, "IPPool %s is of another namespace", value)
+	owned := pool.Labels[netv1.LabelOwnerUID] != ""
+	if owned && (pool.Labels[netv1.LabelOwnerKind] != ownerKindIPPool || pool.Labels[netv1.LabelOwnerNamespace] != pod.Namespace) {
+		return refuse(netv1.ReasonNotPermitted, "IPPool %s is of another namespace", name)
+	}
+	if (owned || restricted) && pool.Spec.Subnet != subnet {
+		return refuse(netv1.ReasonNotPermitted, "IPPool %s is not on subnet %s", name, subnet)
 	}
 	return nil
+}
+
+// checkPodVip refuses the VIP of another namespace, and for a restricted pod a VIP that
+// is not on the subnet of the interface.
+func (c *Controller) checkPodVip(pod *v1.Pod, subnet, name string, restricted bool) error {
+	vip, err := c.virtualIpsLister.Get(name)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if vip.Spec.Namespace != pod.Namespace && (restricted || vip.Spec.Namespace != "") {
+		return refuse(netv1.ReasonNotPermitted, "VIP %s is of another namespace", name)
+	}
+	if restricted && vip.Spec.Subnet != subnet {
+		return refuse(netv1.ReasonNotPermitted, "VIP %s is not on subnet %s", name, subnet)
+	}
+	return nil
+}
+
+// vipHeldByOtherPod says whether the VIP is reserved by a port that is not one of the
+// pod, which then must not give it back.
+func (c *Controller) vipHeldByOtherPod(name, namespace, podName string) bool {
+	vip, err := c.virtualIpsLister.Get(name)
+	if err != nil {
+		return false
+	}
+	holder := vip.Labels[util.IPReservedLabel]
+	own := ovs.PodNameToPortName(podName, namespace, util.OvnProvider)
+	return holder != "" && holder != own && !strings.HasPrefix(holder, own+".")
+}
+
+// keepPortSecurity says whether port security stays on for a pod that no longer asks for
+// it. A restricted pod cannot switch it off once its port has it.
+func (c *Controller) keepPortSecurity(pod *v1.Pod, podNet *fabricNet, portName string) (bool, error) {
+	restricted, err := c.isRestricted(pod.Namespace, podNet.Subnet)
+	if err != nil || !restricted {
+		return false, err
+	}
+	port, err := c.OVNNbClient.GetLogicalSwitchPort(portName, true)
+	if err != nil {
+		return false, fmt.Errorf("get logical switch port %s: %w", portName, err)
+	}
+	if port == nil || len(port.PortSecurity) == 0 {
+		return false, nil
+	}
+	c.recorder.Eventf(pod, v1.EventTypeWarning, "PodSecurityUpdateRefused",
+		"namespace %s may not switch off %s", pod.Namespace, fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName))
+	return true, nil
 }
 
 // checkPodMAC refuses a requested MAC that another port of the switch has.
