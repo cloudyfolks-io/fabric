@@ -172,7 +172,8 @@ helm_chart() {
     helm "$verb" fabric "$chart" --wait --timeout 15m \
         --set "global.registry.address=$REGISTRY" \
         --set "global.images.fabric.repository=$REPOSITORY" \
-        --set "global.images.fabric.tag=$TAG" "${HELM_EXTRA[@]}" "$@"
+        --set "global.images.fabric.tag=$TAG" \
+        --set api.lockRecords=false "${HELM_EXTRA[@]}" "$@"
 }
 
 helm_upgrade() {
