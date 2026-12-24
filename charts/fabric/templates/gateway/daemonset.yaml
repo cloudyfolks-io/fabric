@@ -71,6 +71,8 @@ spec:
                 listeners:
                 - name: ready
                   address: {socket_address: {address: "$(POD_IP)", port_value: 19001}}
+                  # Clients that use up the connections of Envoy must not fail the probe.
+                  ignore_global_conn_limit: true
                   filter_chains:
                   - filters:
                     - name: envoy.filters.network.http_connection_manager

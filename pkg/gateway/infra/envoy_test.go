@@ -157,6 +157,8 @@ func status(url string) int {
 	return response.StatusCode
 }
 
+const connectionLimit = 4
+
 func TestEnvoyRunsWithTheBootstrap(t *testing.T) {
 	image := os.Getenv("ENVOY_IMAGE")
 	if image == "" {
@@ -183,7 +185,10 @@ func TestEnvoyRunsWithTheBootstrap(t *testing.T) {
 	}
 	for name, content := range config.Data {
 		// The test has no cluster DNS.
-		write("bootstrap", name, []byte(strings.ReplaceAll(content, "address: fabric-gateway-xds.fabric-gateway.svc.cluster.local,", "address: 127.0.0.1,")))
+		content = strings.ReplaceAll(content, "address: fabric-gateway-xds.fabric-gateway.svc.cluster.local,", "address: 127.0.0.1,")
+		// A limit that the test can reach.
+		content = strings.ReplaceAll(content, "max_active_downstream_connections: 50000", "max_active_downstream_connections: "+strconv.Itoa(connectionLimit))
+		write("bootstrap", name, []byte(content))
 	}
 	write("tls", "tls.crt", clientCert)
 	write("tls", "tls.key", clientKey)
@@ -255,6 +260,24 @@ func TestEnvoyRunsWithTheBootstrap(t *testing.T) {
 	require.Eventually(t, func() bool { return status(ready) == http.StatusOK }, 30*time.Second, 200*time.Millisecond)
 	assert.Equal(t, http.StatusNoContent, status(fmt.Sprintf("http://127.0.0.1:%d/", servePort)))
 	assert.Equal(t, http.StatusNotFound, status(fmt.Sprintf("http://127.0.0.1:%d/quitquitquit", readyPort)))
+
+	// Clients that use up the connections of Envoy leave the probe of the kubelet alone.
+	var held []net.Conn
+	release := func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}
+	t.Cleanup(release)
+	for range 2 * connectionLimit {
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", servePort))
+		require.NoError(t, err)
+		held = append(held, c)
+	}
+	require.Eventually(t, func() bool { return status(fmt.Sprintf("http://127.0.0.1:%d/", servePort)) == 0 }, 10*time.Second, 200*time.Millisecond, "the limit is not reached")
+	assert.Equal(t, http.StatusOK, status(ready))
+	release()
+	require.Eventually(t, func() bool { return status(fmt.Sprintf("http://127.0.0.1:%d/", servePort)) == http.StatusNoContent }, 10*time.Second, 200*time.Millisecond)
 
 	// The preStop script of the drain container, on the socket of this Envoy.
 	drain := ds.Spec.Template.Spec.Containers[1].Lifecycle.PreStop.Exec.Command
