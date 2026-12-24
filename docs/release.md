@@ -313,7 +313,34 @@ address when the Subnet is deleted and no health check refers to it.
 The controller reconciles no `Vip`. It takes the address of a `Vip` which is
 named like the Subnet into that record, so a running health check keeps its
 source. It reserves the addresses of the other existing `Vip` objects and keeps
-their switch ports. It does not remove their finalizers.
+their switch ports. A reserved address counts as used, so a Subnet waits for its
+`Vip` objects before it is deleted. It releases the `Vip` which is named like the
+Subnet by itself, once no health check refers to the Subnet.
+
+The controller does not remove the finalizers of a `Vip`. To delete one, remove
+its finalizers by hand. The controller then releases its address.
+
+## Allowed address pairs by Vip name
+
+The controller ignores the pod annotation `fabric.cloudyfolks.io/aaps`, and it
+does not update `virtual-parents` of the switch port of a `Vip`. A `Vip` with a
+`selector` no longer follows its pods. On a pod with port security, the next
+port security update removes the address of the `Vip` from the allowed
+addresses, and the traffic of that address stops.
+
+Before the upgrade, list what depends on this:
+
+```bash
+kubectl get pods -A -o json | jq -r '.items[]
+  | select(.metadata.annotations["fabric.cloudyfolks.io/aaps"])
+  | "\(.metadata.namespace)/\(.metadata.name) \(.metadata.annotations["fabric.cloudyfolks.io/aaps"])"'
+kubectl get vips -o json | jq -r '.items[] | select(.spec.selector) | .metadata.name'
+```
+
+In the same window, move each address to a `PrivateIP` that names its holders.
+To keep port security open for an address, put it in the pod annotation
+`ovn.cloudyfolks.io/port_vips` (for another provider,
+`<provider>.cloudyfolks.io/port_vips`) before the upgrade.
 
 A controller of v1.2.x does not read the annotation. After a rollback it probes
 from the `Vip` of the Subnet, and creates one with another address when there is
