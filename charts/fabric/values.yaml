@@ -1143,6 +1143,14 @@ performance:
   # @section -- Performance configuration
   ovsVsctlConcurrency: 100
 
+# -- The platform gateway: the Gateway API served by Envoy.
+# @section -- Gateway configuration
+gateway:
+  # -- Enable the gateway.
+  # @section -- Gateway configuration
+  enabled: false
+  # installCRDs overrides whether the chart installs the Gateway API CRDs; unset follows enabled.
+
 # -- Array of extra Kubernetes manifests to deploy. Each item can use Helm (Go) templating.
 # @section -- Extra objects
 extraObjects: []
