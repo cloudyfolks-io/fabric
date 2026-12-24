@@ -97,6 +97,12 @@ func TestPreUpgradeHoldsNorthdMatch(t *testing.T) {
 *" exec "*)
     pod=$4
     [ -f "$FAKE/$pod.sh" ] || exit 1
+    case "$*" in
+    *"list-dbs"*)
+        if [ -f "$FAKE/$pod.dead" ]; then echo down; else echo up; fi
+        exit ;;
+    esac
+    [ ! -f "$FAKE/$pod.dead" ] && [ ! -f "$FAKE/$pod.refuses" ] || exit 1
     while [ "$1" != -- ]; do shift; done
     shift
     args=("$@")
@@ -109,8 +115,11 @@ esac`,
 	}
 	run := func(t *testing.T, paused, pods string) (string, []string, error) {
 		dir, log := fakeUpgradeEnv(t, stubs)
-		for pod, script := range map[string]string{"old": "match=true", "new": "external-ids:fabric-hold-northd-match"} {
-			if err := os.WriteFile(filepath.Join(dir, pod+".sh"), []byte(script+"\n"), 0o600); err != nil {
+		for name, script := range map[string]string{
+			"old.sh": "match=true", "new.sh": "external-ids:fabric-hold-northd-match",
+			"dead.sh": "", "dead.dead": "", "refuses.sh": "", "refuses.refuses": "",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(script+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -167,6 +176,33 @@ esac`,
 		}
 		if indexOfCall(calls, " exec new ") < 0 {
 			t.Fatalf("unexpected calls: %v", calls)
+		}
+	})
+
+	// the old pod behind a crash looping new one
+	t.Run("a running pod whose database does not answer does not stop an upgrade", func(t *testing.T) {
+		for _, paused := range []string{"", "true"} {
+			output, calls, err := run(t, paused, "dead,n1,t broken,n1, new,n2,t")
+			if err != nil {
+				t.Fatalf("%v\n%s", err, output)
+			}
+			if indexOfCall(calls, " exec new ") < 0 {
+				t.Fatalf("unexpected calls: %v", calls)
+			}
+		}
+	})
+
+	t.Run("a running database which refuses the hold stops the upgrade", func(t *testing.T) {
+		output, _, err := run(t, "true", "refuses,n1,t")
+		if err == nil {
+			t.Fatalf("want a failure\n%s", output)
+		}
+	})
+
+	t.Run("a running pod which cannot be reached stops the upgrade", func(t *testing.T) {
+		output, _, err := run(t, "true", "unreachable,n1,t")
+		if err == nil {
+			t.Fatalf("want a failure\n%s", output)
 		}
 	})
 }

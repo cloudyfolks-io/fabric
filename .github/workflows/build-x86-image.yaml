@@ -637,6 +637,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-lint-go-${{ env.GO_VERSION }}-x86-${{ inputs.baseRef || github.base_ref || github.ref_name }}-
 
+      - name: Test the image scripts
+        run: |
+          for test in dist/images/tests/*-test.sh; do
+            bash "$test"
+          done
+
       - name: Unit test
         run: make ut
 

@@ -64,6 +64,9 @@ Run the upgrade:
 - The pre-upgrade hook needs a running openvswitch container on every node. A
   retry, while ovn-central is still paused, goes on without a node which has
   none.
+- The pre-upgrade hook skips a running pod whose Open vSwitch database does not
+  answer, as behind a crash looping pod. That node gets no hold, so its new
+  ovn-controller can apply nothing until northd is upgraded.
 - A node which is down stops the pre-upgrade hook and the ovs-ovn rollout.
   Bring it back, or delete its Node object, and run `helm upgrade` again.
 
@@ -138,19 +141,21 @@ With the nodes first:
 - With `OnDelete`, the old pod goes before the new one starts. In a run on a busy
   host, new connections of the node failed for up to 4.3 s and long ones paused
   for up to 6.8 s.
-- About one restart in three of the active gateway node of a VPC stops SNAT and
-  DNAT for 8 to 11 s for new connections and 14 to 17 s for long ones, with and
-  without a version change. The test did not move a gateway away before the
-  restart of its node.
+- In ten deletions of the ovs-ovn pod on the active gateway node of a VPC,
+  SNAT and DNAT failed for new connections for up to 1.8 s and long
+  connections paused for up to 3.6 s. The test did not move a gateway away
+  first, see
+  [Move the VPC gateways off a node before maintenance](#move-the-vpc-gateways-off-a-node-before-maintenance).
 - One SNAT connection of a custom VPC pauses for up to 3.5 s in the first
   seconds of some runs, also all at once.
 - One of the runs resets one inbound DNAT connection during the node rollout.
 - In some runs a fabric-cni pod restarts once, because it starts while
   ovsdb-server on its node restarts.
 
-A new ovs-ovn pod which crash loops stops the traffic of its node, and the
-rollout can reach every node. With a memory limit of 25Mi, traffic of all three
-nodes stopped for 263 s, until `helm upgrade` ran again with a correct limit.
+A new ovs-ovn pod which crash loops stops the traffic of its node. The running
+pods of v1.2.9 have a health check which lets the rollout reach every node, see
+[ovs-ovn rollout](#ovs-ovn-rollout). With a memory limit of 25Mi, traffic of all
+three nodes stopped for 263 s, until `helm upgrade` ran again with a correct limit.
 That retry finished the upgrade. A second test stopped one node before another
 `helm upgrade`: the pre-upgrade hook failed and changed nothing, and after the
 deletion of its Node object the upgrade finished.
@@ -231,6 +236,32 @@ In a clustered ovn-central the schema stays converted and the old northd works
 on it. In a standalone ovn-central, restore the database backups before old
 images start: the old `ovn-ctl` replaces a converted SB database with an empty
 one.
+
+## ovs-ovn rollout
+
+A new ovs-ovn pod takes over the daemons of its node. When it crash loops,
+that node has no traffic until a good version runs, and the rollout stops
+there: the pod it replaces reports ready while the new pod exists, and a new
+pod counts as available after 30 s.
+
+Go back first, with `helm rollback` or with `helm upgrade` to a good version.
+The pre-upgrade hook skips a pod whose database does not answer. Do not delete
+the crash looping pod and do not restart its node before that. The DaemonSet
+controller then no longer counts the node against `maxSurge` and can put the
+bad version on a second node. With `ovsOvn.updateStrategy.maxSurge=0` and
+`maxUnavailable=1` the bad version stays on one node also then, but every
+upgrade stops the traffic of a node for longer, because the old pod stops
+before the new one starts.
+
+Not covered:
+
+- The rollout which installs this health check, because the running pods still
+  have the old one. Only `maxSurge=0` with `maxUnavailable=1` holds it.
+- The `ovs-ovn-dpdk` DaemonSet. Only the 30 s apply to it.
+- `OnDelete`. The post-upgrade hook replaces the pods and goes to the next node
+  as soon as the new pod is ready. It does not wait the 30 s. Only a pod which
+  never gets ready stops it. A version which crashes after that reaches every
+  node.
 
 ## x86 E2E gate rollout
 
@@ -392,6 +423,13 @@ switches learn the new location at once.
   left as it is. Turning the announcement off removes only the pair above.
 - A distributed FIP is announced with its own MAC from the chassis that hosts
   its port, the same place that answers ARP for it today.
+- A provider bridge lets the patch port to `br-int` take a learned MAC back at
+  once. Another port takes a MAC over only after the entry was idle for 10 s,
+  so a frame that a hairpin switch sends back does not move it.
+- This also covers the frames of local pods on an underlay subnet, which use
+  the same patch port. A pod without port security that sends with the MAC of
+  the physical gateway takes that MAC on its node at once. Turn on port
+  security for pods that you do not trust.
 
 Check on real switches: the hardware test T9 in the datacenter readiness plan.
 
@@ -430,6 +468,48 @@ Limits:
 - Detection takes up to 1 s, then the label, the VPC sync, northd and
   ovn-controller: measure the total on real switches (S1-27 of the switch
   simulation plan).
+
+## Move the VPC gateways off a node before maintenance
+
+Move the external gateways away before you restart `ovs-ovn` on a gateway node,
+drain it or reboot it. A drain alone does not move them, and it does not stop
+`ovs-ovn`. Another external gateway node must be Ready.
+
+1. Hold the gateways off the node. Any value except `not-ready` keeps the hold
+   until you change it.
+
+   ```bash
+   kubectl label node <node> fabric.cloudyfolks.io/gateway-hold=maintenance
+   ```
+
+2. Wait until the chassis of the node lists no `cr-` port other than the ones
+   that the hold does not move (see the list below).
+
+   ```bash
+   kubectl ko sbctl show
+   ```
+
+3. Do the maintenance.
+4. Give the hold to `fabric-daemon`. It removes the label after the node has
+   been able to carry gateways for `--gateway-ready-hold` (30 s), and the
+   gateways move back.
+
+   ```bash
+   kubectl label node <node> fabric.cloudyfolks.io/gateway-hold=not-ready --overwrite
+   ```
+
+The hold does not move:
+
+- The gateways of a router port with BFD sessions (a VPC with `enableBfd`),
+  whose priorities follow those sessions. Their `cr-<vpc>-<subnet>` ports stay.
+- The BFD port of a VPC with `bfdPort`. Its `cr-bfd@<vpc>` port stays on the
+  nodes of that port: those of `bfdPort.nodeSelector`, or without a selector
+  the first three nodes by name which have an OVN chassis.
+- A centralized subnet gateway of the default VPC (`gatewayNode`).
+- A distributed FIP, which its VM's node serves.
+
+A restart of `ovs-ovn` on the active gateway without the hold moves the gateway
+to another node and back.
 
 ## Cut a release
 

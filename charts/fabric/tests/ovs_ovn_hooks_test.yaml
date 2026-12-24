@@ -1,0 +1,31 @@
+suite: ovs-ovn upgrade hooks
+templates:
+  - hooks/pre-upgrade-ovs-ovn.yaml
+  - hooks/upgrade-ovs-ovn.yaml
+tests:
+  - it: replaces the pre-upgrade job which a failed upgrade left behind
+    template: hooks/pre-upgrade-ovs-ovn.yaml
+    documentSelector:
+      path: kind
+      value: Job
+      skipEmptyTemplates: true
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+  - it: replaces the post-upgrade job which a failed upgrade left behind
+    template: hooks/upgrade-ovs-ovn.yaml
+    documentSelector:
+      path: kind
+      value: Job
+      skipEmptyTemplates: true
+    set:
+      masterNodes:
+        - "10.0.0.1"
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded

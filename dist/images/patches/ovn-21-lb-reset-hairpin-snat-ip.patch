@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] northd: reset hairpin_snat_ip when a load balancer changes
+
+ovn_northd_lb_cleanup() frees hairpin_snat_ip and keeps the pointer, and
+ovn_northd_lb_init() sets it only when the option is there.  Once the option
+is removed, each update of the load balancer frees the same memory again.
+By then it can hold a VIP: northd writes garbage into the logical flows or
+aborts.  fabric-controller removes the option when the last RouterLBRule of
+a VPC goes.
+
+---
+diff --git a/northd/lb.c b/northd/lb.c
+index 8cd2f24..00f29b1 100644
+--- a/northd/lb.c
++++ b/northd/lb.c
+@@ -581,6 +581,7 @@ ovn_northd_lb_cleanup(struct ovn_northd_lb *lb)
+     free(lb->selection_fields);
+     free(lb->hairpin_snat_ip);
+     lb->selection_fields = NULL;
++    lb->hairpin_snat_ip = NULL;
+     lb->health_checks = false;
+ }
+ 
+diff --git a/tests/ovn-northd.at b/tests/ovn-northd.at
+index 258d6f2..1446206 100644
+--- a/tests/ovn-northd.at
++++ b/tests/ovn-northd.at
+@@ -1969,6 +1969,27 @@ OVN_CLEANUP_NORTHD
+ AT_CLEANUP
+ ])
+ 
++OVN_FOR_EACH_NORTHD_NO_HV([
++AT_SETUP([Load balancer hairpin_snat_ip removed])
++ovn_start
++
++check ovn-nbctl ls-add sw0
++check ovn-nbctl lb-add lb1 172.19.0.5:8090 10.0.0.2:80 tcp
++check ovn-nbctl ls-lb-add sw0 lb1
++check ovn-nbctl --wait=sb set load_balancer lb1 options:hairpin_snat_ip=10.0.0.1
++check ovn-nbctl --wait=sb remove load_balancer lb1 options hairpin_snat_ip
++
++# Each update initializes the load balancer again.
++for i in 6 7 8 9; do
++    check ovn-nbctl --wait=sb lb-add lb1 172.19.0.$i:8090 10.0.0.2:80 tcp
++    AT_CHECK([ovn-sbctl lflow-list sw0 | grep ls_in_lb | grep -c "ip4.dst == 172.19.0.$i && "], [0], [1
++])
++done
++
++OVN_CLEANUP_NORTHD
++AT_CLEANUP
++])
++
+ OVN_FOR_EACH_NORTHD_NO_HV([
+ AT_SETUP([Load balancer VIP in NAT entries])
+ AT_SKIP_IF([test $HAVE_PYTHON = no])

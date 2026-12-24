@@ -4549,6 +4549,8 @@ spec:
   selector:
     matchLabels:
       app: ovs
+  # a new pod which crashes shortly after it was ready must not move the rollout on
+  minReadySeconds: 30
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:

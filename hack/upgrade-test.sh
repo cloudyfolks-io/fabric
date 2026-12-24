@@ -148,11 +148,28 @@ chart_dir() {
     echo "$dir/charts/fabric"
 }
 
+# A copy of the chart with another minReadySeconds of ovs-ovn. A patch of the
+# live DaemonSet conflicts with the server-side apply of the upgrade.
+paused_chart() {
+    local dir=$OUT/paused-chart file
+    rm -rf "$dir"
+    cp -r "$1" "$dir"
+    file=$dir/templates/ovs-ovn/ovs-ovn-daemonset.yaml
+    awk -v seconds="$NODE_PAUSE" '/^  minReadySeconds:/ {next} {print} /^spec:/ {print "  minReadySeconds: " seconds; found++} END {exit found != 1}' \
+        "$file" >"$file.new"
+    mv "$file.new" "$file"
+    echo "$dir"
+}
+
 helm_chart() {
-    local verb=$1 ref=$2 image=$3
+    local verb=$1 ref=$2 image=$3 chart
     shift 3
+    chart=$(chart_dir "$ref")
+    if [ -n "${NODE_PAUSE:-}" ] && [ "$verb" = upgrade ]; then
+        chart=$(paused_chart "$chart")
+    fi
     image_parts "$image"
-    helm "$verb" fabric "$(chart_dir "$ref")" --wait --timeout 15m \
+    helm "$verb" fabric "$chart" --wait --timeout 15m \
         --set "global.registry.address=$REGISTRY" \
         --set "global.images.fabric.repository=$REPOSITORY" \
         --set "global.images.fabric.tag=$TAG" "${HELM_EXTRA[@]}" "$@"
@@ -710,9 +727,6 @@ CHANGES+=($!)
 policy_changes &
 CHANGES+=($!)
 sleep "$BASELINE"
-
-[ -z "${NODE_PAUSE:-}" ] ||
-    kubectl -n kube-system patch ds ovs-ovn -p "{\"spec\":{\"minReadySeconds\":$NODE_PAUSE}}"
 
 step upgrade
 # a subshell outside of any "||", so that a failed command still ends upgrade() there
