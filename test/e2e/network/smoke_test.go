@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,7 +36,7 @@ var _ = framework.Describe("[group:network] smoke", func() {
 
 		ginkgo.By("Running two pods in the default subnet")
 		server := podIn(f, "server", util.DefaultSubnet)
-		other := podIn(f, "client", util.DefaultSubnet)
+		other := podIn(f, "other", util.DefaultSubnet)
 		framework.ExpectNotEmpty(curlFrom(fromPod(other), server.Status.PodIP, podPort, "hostname"))
 
 		ginkgo.By("Leaving the cluster over the physical network")
@@ -43,12 +44,14 @@ var _ = framework.Describe("[group:network] smoke", func() {
 		framework.ExpectContainElement(env.Nodes, seen)
 
 		ginkgo.By("Keeping pods out of reach of the outside")
-		noRoute(fromContainer(env.OutsideID), server.Status.PodIP, podPort)
+		outside := fromContainer(env.OutsideID)
+		framework.ExpectNotEmpty(curlFrom(outside, env.OutsideIP, outsidePort, "hostname"), "the outside can use curl")
+		noRoute(outside, server.Status.PodIP, podPort)
 
 		ginkgo.By("Running the BGP peer")
 		framework.WaitUntil(2*time.Second, time.Minute, func(_ context.Context) (bool, error) {
-			_, err := fromContainer(env.PeerID)("vtysh -c 'show bgp summary'")
-			return err == nil, nil
-		}, "the BGP peer answers")
+			config, err := fromContainer(env.PeerID)("vtysh -c 'show running-config'")
+			return err == nil && strings.Contains(config, "bgp listen range "+env.CIDR), nil
+		}, "the BGP peer listens for the physical network")
 	})
 })
