@@ -1,5 +1,7 @@
 // Package all lists the controllers of the public network API. They share one manager, so
 // each names its controllers after its package: two of one name stop fabric-controller.
+// A watch on a kind that is not installed or not permitted stops it too. The gateway is
+// not here: cmd/gateway runs it as a process of its own.
 package all
 
 import (
@@ -9,7 +11,6 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	gatewaycontroller "github.com/cloudyfolks-io/fabric/pkg/gateway/controller"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/bgpconfiguration"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/dnszone"
@@ -37,7 +38,6 @@ type controller struct {
 }
 
 var controllers = []controller{
-	{"gateway", gatewaycontroller.Setup},
 	{"bgpconfiguration", bgpconfiguration.Setup},
 	{"dnszone", dnszone.Setup},
 	{"egressgateway", egressgateway.Setup},

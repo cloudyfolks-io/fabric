@@ -7,7 +7,8 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
-// Setup adds the controller to the manager.
+// Setup adds the controller to the manager. It watches NetworkAttachmentDefinitions only
+// when their CRD is installed: a watch on a missing kind stops fabric-controller.
 func Setup(_ manager.Manager, _ *netapi.Deps) error {
 	return netapi.NotBuilt("netapi/subnet")
 }
