@@ -22,6 +22,7 @@ import (
 	"k8s.io/utils/set"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -97,7 +98,9 @@ func (c *Controller) gcLogicalSwitch() error {
 		return err
 	}
 
-	lss, err := c.OVNNbClient.ListLogicalSwitchNames(false, nil)
+	lss, err := c.OVNNbClient.ListLogicalSwitchNames(false, func(ls *ovnnb.LogicalSwitch) bool {
+		return !netapi.Owned(ls.ExternalIDs)
+	})
 	if err != nil {
 		klog.Errorf("failed to list logical switch: %v", err)
 		return err
@@ -140,7 +143,9 @@ func (c *Controller) gcCustomLogicalRouter() error {
 		return err
 	}
 
-	lrs, err := c.OVNNbClient.ListLogicalRouterNames(false, nil)
+	lrs, err := c.OVNNbClient.ListLogicalRouterNames(false, func(lr *ovnnb.LogicalRouter) bool {
+		return !netapi.Owned(lr.ExternalIDs)
+	})
 	if err != nil {
 		klog.Errorf("failed to list logical router, %v", err)
 		return err
@@ -210,7 +215,7 @@ func (c *Controller) gcNode() error {
 	policies = append(policies, gatewayRouterPolicies...)
 	for _, policy := range policies {
 		owner, ok := policy.ExternalIDs["node"]
-		if !ok || nodeNames.Has(owner) {
+		if !ok || nodeNames.Has(owner) || netapi.Owned(policy.ExternalIDs) {
 			continue
 		}
 		err = c.gcStaleNode(owner, func() error {
@@ -479,7 +484,7 @@ func (c *Controller) markAndCleanLSP() error {
 	lspMap := strset.NewWithSize(len(lsps))
 	for _, lsp := range lsps {
 		lspMap.Add(lsp.Name)
-		if ipMap.Has(lsp.Name) {
+		if ipMap.Has(lsp.Name) || netapi.Owned(lsp.ExternalIDs) {
 			continue
 		}
 		if vipsMap.Has(lsp.Name) {
@@ -608,7 +613,7 @@ func (c *Controller) gcLoadBalancer() error {
 		}
 
 		if err = c.OVNNbClient.DeleteLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
-			if lb.ExternalIDs["vendor"] != util.VendorTag {
+			if lb.ExternalIDs["vendor"] != util.VendorTag || netapi.Owned(lb.ExternalIDs) {
 				return false
 			}
 			return !vpcLbs.Has(lb.Name)
@@ -699,7 +704,7 @@ func (c *Controller) gcLoadBalancer() error {
 	// CreateLoadBalancer sets: an unexpected name alone proves nothing.
 	if err = c.OVNNbClient.DeleteLoadBalancers(
 		func(lb *ovnnb.LoadBalancer) bool {
-			return lb.ExternalIDs["vendor"] == util.VendorTag && !vpcLbs.Has(lb.Name)
+			return lb.ExternalIDs["vendor"] == util.VendorTag && !vpcLbs.Has(lb.Name) && !netapi.Owned(lb.ExternalIDs)
 		},
 	); err != nil {
 		klog.Errorf("delete load balancers: %v", err)
@@ -720,6 +725,9 @@ func (c *Controller) gcAddressSet() error {
 
 	asList := make([]string, 0)
 	for _, as := range addressSets {
+		if netapi.Owned(as.ExternalIDs) {
+			continue
+		}
 		if vpc := as.ExternalIDs[u2oOverlayCIDRsVpcKey]; vpc != "" && as.ExternalIDs[u2oOverlayCIDRsKey] == "true" {
 			if err := c.deleteOrphanedU2OOverlayCIDRsAddressSets(vpc); err != nil {
 				return err
@@ -774,7 +782,7 @@ func (c *Controller) gcSecurityGroup() error {
 	denyAllPg := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
 	defaultPg := ovs.GetSgPortGroupName(util.DefaultSecurityGroupName)
 	for _, pg := range pgs {
-		if pg.Name == denyAllPg || pg.Name == defaultPg || pg.ExternalIDs[networkPolicyKey] != "" {
+		if pg.Name == denyAllPg || pg.Name == defaultPg || pg.ExternalIDs[networkPolicyKey] != "" || netapi.Owned(pg.ExternalIDs) {
 			continue
 		}
 		sg := pg.ExternalIDs[sgKey]
@@ -856,7 +864,7 @@ func (c *Controller) gcNetworkPolicy() error {
 
 	for _, pg := range pgs {
 		np := strings.Split(pg.ExternalIDs[networkPolicyKey], "/")
-		if len(np) != 2 {
+		if len(np) != 2 || netapi.Owned(pg.ExternalIDs) {
 			continue
 		}
 		if !npNames.Has(pg.ExternalIDs[networkPolicyKey]) {
@@ -902,7 +910,7 @@ func (c *Controller) gcRoutePolicy() error {
 
 	for _, policy := range policies {
 		parts := strings.Split(policy.Match, "==")
-		if len(parts) != 2 {
+		if len(parts) != 2 || netapi.Owned(policy.ExternalIDs) {
 			continue
 		}
 		srcIP := strings.TrimSpace(parts[1])
@@ -933,6 +941,9 @@ func (c *Controller) gcStaticRoute() error {
 	}
 	var keepStaticRoute bool
 	for _, route := range routes {
+		if netapi.Owned(route.ExternalIDs) {
+			continue
+		}
 		keepStaticRoute = false
 		for _, item := range defaultVpc.Spec.StaticRoutes {
 			if route.IPPrefix == item.CIDR && route.Nexthop == item.NextHopIP && route.RouteTable == item.RouteTable {
@@ -1200,7 +1211,7 @@ func (c *Controller) gcRouterLBRules() error {
 
 func logicalRouterPortFilter(exceptPeerPorts *strset.Set) func(lrp *ovnnb.LogicalRouterPort) bool {
 	return func(lrp *ovnnb.LogicalRouterPort) bool {
-		if lrp.ExternalIDs["vendor"] != util.VendorTag {
+		if lrp.ExternalIDs["vendor"] != util.VendorTag || netapi.Owned(lrp.ExternalIDs) {
 			return false
 		}
 

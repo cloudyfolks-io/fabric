@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -913,7 +914,7 @@ func diffPolicyRouteWithLogical(exists []*ovnnb.LogicalRouterPolicy, target []*f
 	existsMap = make(map[string]*fabricv1.PolicyRoute, len(exists))
 
 	for _, item := range exists {
-		if item.ExternalIDs["subnet"] != "" ||
+		if item.ExternalIDs["subnet"] != "" || netapi.Owned(item.ExternalIDs) ||
 			item.ExternalIDs["isU2ORoutePolicy"] == "true" {
 			continue
 		}
@@ -979,6 +980,9 @@ func normalizePolicyRouteNextHops(nextHopIP string) string {
 func diffStaticRoute(exist []*ovnnb.LogicalRouterStaticRoute, target []*fabricv1.StaticRoute) (routeNeedDel, routeNeedAdd []*fabricv1.StaticRoute) {
 	existRouteMap := make(map[string]*fabricv1.StaticRoute, len(exist))
 	for _, item := range exist {
+		if netapi.Owned(item.ExternalIDs) {
+			continue
+		}
 		policy := fabricv1.PolicyDst
 		if item.Policy != nil && *item.Policy == ovnnb.LogicalRouterStaticRoutePolicySrcIP {
 			policy = fabricv1.PolicySrc
