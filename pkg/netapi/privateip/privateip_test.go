@@ -245,6 +245,69 @@ func TestSubnetVipIsNotTaken(t *testing.T) {
 	ports := e.virtualPorts()
 	require.Len(t, ports, 1)
 	require.NotContains(t, ports[0].ExternalIDs, netapi.OwnerKey)
+	// A refused PrivateIP grants and claims nothing.
+	require.Empty(t, pip.Status.Addresses)
+	require.Empty(t, pip.Status.MAC)
+	_, held := e.f.Addresses.Held(e.pool, "PrivateIP/"+e.ns+"/v")
+	require.False(t, held)
+	got, err := privateip.PortVIPs(context.Background(), e.api.Client, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "a"}})
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+// The engine wrote the address from PortVIPs, and spec.vips takes it before a port exists:
+// the holders lose it, but not those that ask for it themselves.
+func TestRefusalRevokes(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.port("a", "10.0.1.21"), e.port("b", "10.0.1.22")
+	e.pod("a")
+	e.api.Create(t, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "b", Annotations: map[string]string{"ovn.cloudyfolks.io/port_vips": address}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
+	})
+	require.NoError(t, e.f.OVN.SetLogicalSwitchPortSecurity(true, a, "00:00:00:00:00:21", "10.0.1.21", address))
+	require.NoError(t, e.f.OVN.SetLogicalSwitchPortSecurity(true, b, "00:00:00:00:00:22", "10.0.1.22", address))
+	require.NoError(t, e.f.OVN.CreateVirtualLogicalSwitchPorts(e.pool, address))
+	e.run()
+	e.create(pod("a"), pod("b"))
+
+	e.eventually("a loses it", func() bool { return !slices.Contains(e.security(a), address) })
+	require.Contains(t, e.security(a), "10.0.1.21")
+	require.Contains(t, e.security(b), address)
+}
+
+func TestDeleteRevokesWithoutPort(t *testing.T) {
+	e := newEnv(t)
+	a := e.port("a", "10.0.1.21")
+	e.pod("a")
+	e.run()
+	pip := e.create(pod("a"))
+	e.ready(pip)
+
+	// As after a port that somebody else removed, while the engine granted the address.
+	require.NoError(t, e.f.OVN.DeleteLogicalSwitchPort("pip:"+e.ns+":v"))
+	require.NoError(t, e.api.Client.Delete(context.Background(), pip))
+	e.eventually("revoked", func() bool {
+		return !slices.Contains(e.security(a), address) &&
+			k8serrors.IsNotFound(e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(pip), pip))
+	})
+}
+
+// What comes later does not take an address from the PrivateIP that has it.
+func TestProgrammedAddressStays(t *testing.T) {
+	e := newEnv(t)
+	a := e.port("a", "10.0.1.21")
+	e.pod("a")
+	e.run()
+	pip := e.create(pod("a"))
+	e.ready(pip)
+	require.NoError(t, e.f.OVN.CreateVirtualLogicalSwitchPorts(e.pool, address))
+
+	pip.Spec.Holders = []netv1.WorkloadRef{pod("a"), pod("b")}
+	require.NoError(t, e.api.Client.Update(context.Background(), pip))
+	e.ready(pip)
+	require.Equal(t, []string{address}, pip.Status.Addresses)
+	require.Contains(t, e.security(a), address)
 }
 
 func TestRefusals(t *testing.T) {

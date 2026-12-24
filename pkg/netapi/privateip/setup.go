@@ -109,6 +109,14 @@ func (r *reconciler) apply(ctx context.Context, pip *netv1.PrivateIP) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	pip.Status.Addresses, pip.Status.MAC = claim.Addresses, claim.MAC
+	if err := r.conflict(pip, pool, claim.Addresses); err != nil {
+		if refusal := (*netapi.Refusal)(nil); errors.As(err, &refusal) {
+			if err := r.withdraw(ctx, pip, pool); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, err
+	}
 	netapi.Accept(status, generation)
 
 	if r.deps.Config().DryRun {
@@ -125,6 +133,25 @@ func (r *reconciler) apply(ctx context.Context, pip *netv1.PrivateIP) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: resync}, nil
+}
+
+// withdraw takes back an address that is refused: nothing sends from it or claims it.
+func (r *reconciler) withdraw(ctx context.Context, pip *netv1.PrivateIP, pool string) error {
+	if !r.deps.Config().DryRun {
+		ports, err := r.owned(pip.Namespace, pip.Name)
+		if err != nil {
+			return err
+		}
+		if err := r.unprogram(ports...); err != nil {
+			return err
+		}
+		if err := r.revoke(ctx, pip, pool, pip.Status.Addresses); err != nil {
+			return err
+		}
+	}
+	r.deps.Addresses.Release(pool, claimKey(pip.Namespace, pip.Name))
+	pip.Status.Addresses, pip.Status.MAC = nil, ""
+	return nil
 }
 
 func (r *reconciler) delete(ctx context.Context, pip *netv1.PrivateIP) (ctrl.Result, error) {
@@ -148,6 +175,11 @@ func (r *reconciler) delete(ctx context.Context, pip *netv1.PrivateIP) (ctrl.Res
 		return ctrl.Result{}, err
 	}
 	if pool := subnet.Status.OVNName; pool != "" {
+		if !r.deps.Config().DryRun {
+			if err := r.revoke(ctx, pip, pool, pip.Status.Addresses); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		r.deps.Addresses.Release(pool, claimKey(pip.Namespace, pip.Name))
 	}
 	controllerutil.RemoveFinalizer(pip, netv1.Finalizer)

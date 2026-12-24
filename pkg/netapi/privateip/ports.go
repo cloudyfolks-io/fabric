@@ -3,6 +3,7 @@ package privateip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // The keys of a switch port that the engine reads and writes too.
@@ -92,25 +94,59 @@ func (r *reconciler) program(ctx context.Context, pip *netv1.PrivateIP, pool str
 	return nil
 }
 
+func carries(lsp *ovnnb.LogicalSwitchPort, pool, address string) bool {
+	return lsp.ExternalIDs[switchKey] == pool && lsp.Options[virtualIP] == address
+}
+
+func isOf(lsp *ovnnb.LogicalSwitchPort, namespace, name string) bool {
+	owner, ok := ownerOf(lsp)
+	return ok && owner.Namespace == namespace && owner.Name == name
+}
+
+// conflict refuses an address that something else has on the switch. An address that pip has
+// a port for already stays with pip, so that what comes later does not take it.
+func (r *reconciler) conflict(pip *netv1.PrivateIP, pool string, addresses []string) error {
+	ports, err := r.virtualPorts()
+	if err != nil {
+		return err
+	}
+	for _, address := range addresses {
+		var refusal error
+		mine := false
+		for i := range ports {
+			port := &ports[i]
+			switch {
+			case !carries(port, pool, address):
+			case isOf(port, pip.Namespace, pip.Name):
+				mine = true
+			case port.Name == pool+"-vip-"+address:
+				refusal = &netapi.Refusal{Reason: netv1.ReasonConflict, Message: address + " is in spec.vips of the Subnet record"}
+			case netapi.Owned(port.ExternalIDs):
+				refusal = &netapi.Refusal{Reason: netv1.ReasonConflict, Message: "port " + port.Name + " of another object has " + address}
+			}
+		}
+		if !mine && refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
 // ensurePort returns the virtual port of the address. A port without an owner that carries
-// the address already is taken over, so that nothing moves.
+// the address already is taken over, so that nothing moves. conflict ran before.
 func (r *reconciler) ensurePort(pip *netv1.PrivateIP, owner netapi.Owner, pool, address, name string) (string, error) {
 	ports, err := r.virtualPorts()
 	if err != nil {
 		return "", err
 	}
 	i := slices.IndexFunc(ports, func(lsp ovnnb.LogicalSwitchPort) bool {
-		return lsp.ExternalIDs[switchKey] == pool && lsp.Options[virtualIP] == address
+		return carries(&lsp, pool, address) && isOf(&lsp, pip.Namespace, pip.Name)
 	})
+	if i < 0 {
+		i = slices.IndexFunc(ports, func(lsp ovnnb.LogicalSwitchPort) bool { return carries(&lsp, pool, address) })
+	}
 	if i >= 0 {
 		name = ports[i].Name
-		other, ok := ownerOf(&ports[i])
-		switch {
-		case name == pool+"-vip-"+address:
-			return "", &netapi.Refusal{Reason: netv1.ReasonConflict, Message: address + " is in spec.vips of the Subnet record"}
-		case netapi.Owned(ports[i].ExternalIDs) && (!ok || other.Namespace != pip.Namespace || other.Name != pip.Name):
-			return "", &netapi.Refusal{Reason: netv1.ReasonConflict, Message: "port " + name + " of another object has " + address}
-		}
 		if ports[i].ExternalIDs[netapi.OwnerKey] == owner.Value(netapi.WriterPrivateIP) {
 			return name, nil
 		}
@@ -198,6 +234,51 @@ func (r *reconciler) unprogram(ports ...ovnnb.LogicalSwitchPort) error {
 		errs = append(errs, r.deps.NB.DeleteLogicalSwitchPort(port.Name))
 	}
 	return errors.Join(errs...)
+}
+
+// revoke takes the addresses from the ports of all holders, also from those that are no
+// recorded parent: the engine may have written them from PortVIPs. What a pod asks for
+// itself with port_vips stays.
+func (r *reconciler) revoke(ctx context.Context, pip *netv1.PrivateIP, pool string, addresses []string) error {
+	ports, err := r.holderPorts(ctx, pip, pool)
+	if err != nil || len(ports) == 0 {
+		return err
+	}
+	pods := &corev1.PodList{}
+	if err := r.client.List(ctx, pods, client.InNamespace(pip.Namespace)); err != nil {
+		return err
+	}
+	suffix := fmt.Sprintf(util.PortVipAnnotationTemplate, "")
+	asked := map[string][]string{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		for key, value := range pod.Annotations {
+			if !strings.HasSuffix(key, suffix) {
+				continue
+			}
+			for _, name := range []string{pod.Name, vmName(pod)} {
+				asked[pip.Namespace+"/"+name] = append(asked[pip.Namespace+"/"+name], splitList(value)...)
+			}
+		}
+	}
+	for _, name := range ports {
+		port, err := r.deps.NB.GetLogicalSwitchPort(name, true)
+		if err != nil {
+			return err
+		}
+		if port == nil {
+			continue
+		}
+		for _, address := range addresses {
+			if slices.Contains(asked[port.ExternalIDs[podKey]], address) {
+				continue
+			}
+			if err := r.allow(name, address, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // allow adds the address to what a holder port may send from, or takes it away. The port
