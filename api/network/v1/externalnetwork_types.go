@@ -59,6 +59,7 @@ type ExternalNetworkSpec struct {
 	// What the network is for.
 	// +kubebuilder:validation:Enum=Addresses;Transit;SharedServices
 	// +kubebuilder:default=Addresses
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="purpose is immutable"
 	// +optional
 	Purpose string `json:"purpose,omitempty"`
 	// How addresses are announced.
