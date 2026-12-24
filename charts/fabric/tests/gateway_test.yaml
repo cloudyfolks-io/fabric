@@ -1,0 +1,167 @@
+suite: platform gateway
+release:
+  name: fabric
+  namespace: kube-system
+tests:
+  - it: renders nothing by default
+    templates:
+      - gateway/namespace.yaml
+      - gateway/bootstrap.yaml
+      - gateway/daemonset.yaml
+      - gateway/pdb.yaml
+      - gateway/xds-service.yaml
+      - gateway/rbac.yaml
+      - gateway/transit.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: runs one Envoy on every node of the gateway as an unprivileged user
+    template: gateway/daemonset.yaml
+    set:
+      gateway.enabled: true
+      gateway.nodeSelector:
+        example.com/edge: "true"
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: fabric-gateway
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: fabric-envoy
+      - equal:
+          path: spec.updateStrategy.rollingUpdate.maxUnavailable
+          value: 1
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            example.com/edge: "true"
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - notExists:
+          path: spec.template.metadata.annotations["k8s.v1.cni.cncf.io/networks"]
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '^docker\.io/envoyproxy/envoy:distroless-v1\.39\.[0-9]+@sha256:[0-9a-f]{64}$'
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: [ALL]
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /ready
+            port: ready
+
+  - it: drains Envoy before it stops
+    template: gateway/daemonset.yaml
+    set:
+      gateway.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.sleep.seconds
+          value: 20
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: drain
+      - matchRegex:
+          path: spec.template.spec.containers[1].lifecycle.preStop.exec.command[2]
+          pattern: 'healthcheck/fail[\s\S]*drain_listeners\?graceful'
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 30
+
+  - it: protects the Envoy of a node from eviction
+    template: gateway/pdb.yaml
+    set:
+      gateway.enabled: true
+    asserts:
+      # A DaemonSet has no scale, so a budget can only count the pods that stay.
+      - equal:
+          path: spec.minAvailable
+          value: 1
+      - notExists:
+          path: spec.maxUnavailable
+
+  - it: serves the configuration on a Service without a cluster address
+    template: gateway/xds-service.yaml
+    set:
+      gateway.enabled: true
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+      - equal:
+          path: spec.clusterIP
+          value: None
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: fabric-controller
+      - equal:
+          path: spec.ports[0].port
+          value: 18000
+
+  - it: lets the controller read certificates and write only its own Secrets
+    template: gateway/rbac.yaml
+    set:
+      gateway.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [secrets]
+            verbs: [get, list, watch]
+        documentIndex: 0
+      - equal:
+          path: kind
+          value: Role
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: fabric-gateway
+        documentIndex: 2
+
+  - it: gives Envoy a second interface only for backends in VPCs
+    set:
+      gateway.enabled: true
+      gateway.vpcBackends.enabled: true
+      gateway.transitCIDR: 100.113.0.0/16
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: gateway/transit.yaml
+      - equal:
+          path: spec.cidrBlock
+          value: 100.113.0.0/16
+        template: gateway/transit.yaml
+        documentSelector:
+          path: kind
+          value: Subnet
+      - equal:
+          path: spec.template.metadata.annotations["k8s.v1.cni.cncf.io/networks"]
+          value: fabric-gateway/fabric-transit
+        template: gateway/daemonset.yaml
+
+  - it: stays out of a chart that renders no data plane
+    set:
+      gateway.enabled: true
+      installMode: controlPlaneOnly
+    templates:
+      - gateway/daemonset.yaml
+      - gateway/bootstrap.yaml
+      - gateway/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 0

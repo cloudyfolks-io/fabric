@@ -1,0 +1,173 @@
+{{- if and .Values.gateway.enabled (include "fabric.renderDataPlane" .) }}
+{{- $image := include "fabric.imageSpec" (dict "root" . "image" dict) | fromYaml }}
+{{- $envoy := .Values.global.images.envoy }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fabric-envoy
+  namespace: fabric-gateway
+  labels:
+    app.kubernetes.io/name: fabric-envoy
+    app.kubernetes.io/part-of: fabric
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabric-envoy
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      annotations:
+        checksum/bootstrap: {{ include (print .Template.BasePath "/gateway/bootstrap.yaml") . | sha256sum }}
+        {{- if .Values.gateway.vpcBackends.enabled }}
+        k8s.v1.cni.cncf.io/networks: fabric-gateway/fabric-transit
+        {{- end }}
+      labels:
+        app.kubernetes.io/name: fabric-envoy
+        app.kubernetes.io/part-of: fabric
+    spec:
+      {{- with .Values.global.registry.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      priorityClassName: system-cluster-critical
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Envoy waits 20 seconds with its listeners draining before it gets the signal to end.
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: CriticalAddonsOnly
+          operator: Exists
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: envoy
+          image: "{{ $envoy.repository }}:{{ $envoy.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -c
+            - /etc/envoy/bootstrap/bootstrap.yaml
+            # The kubelet probes this listener. It is bound to the address of the pod, so
+            # that no other network of the pod reaches it.
+            - --config-yaml
+            - |
+              static_resources:
+                listeners:
+                - name: ready
+                  address: {socket_address: {address: "$(POD_IP)", port_value: 19001}}
+                  filter_chains:
+                  - filters:
+                    - name: envoy.filters.network.http_connection_manager
+                      typed_config:
+                        "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                        stat_prefix: ready
+                        route_config:
+                          virtual_hosts:
+                          - name: ready
+                            domains: ["*"]
+                            routes: [{match: {path: /ready}, route: {cluster: admin}}]
+                        http_filters:
+                        - name: envoy.filters.http.router
+                          typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+            - --service-node
+            - $(POD_NAME)
+            - --service-cluster
+            - fabric-envoy
+            - --drain-time-s
+            - "15"
+            - --disable-hot-restart
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: ready
+              containerPort: 19001
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: ready
+            periodSeconds: 3
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: bootstrap
+              mountPath: /etc/envoy/bootstrap
+              readOnly: true
+            - name: tls
+              mountPath: /etc/envoy/tls
+              readOnly: true
+            - name: admin
+              mountPath: /var/run/envoy
+        # The image of Envoy has no shell, so this container asks Envoy to drain.
+        - name: drain
+          image: {{ $image.prefix }}{{ $image.repository }}:{{ $image.tag }}
+          imagePullPolicy: {{ $image.pullPolicy }}
+          command: [sh, -c, "trap 'exit 0' TERM; sleep infinity & wait"]
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - |
+                    admin() { curl -sS --unix-socket /var/run/envoy/admin.sock -X POST "http://admin$1"; }
+                    admin /healthcheck/fail
+                    admin '/drain_listeners?graceful&skip_exit'
+                    sleep 20
+          resources:
+            requests:
+              cpu: 1m
+              memory: 8Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: admin
+              mountPath: /var/run/envoy
+      volumes:
+        - name: bootstrap
+          configMap:
+            name: fabric-envoy
+        # The controller writes this Secret. Envoy waits for it.
+        - name: tls
+          secret:
+            secretName: fabric-envoy-tls
+        - name: admin
+          emptyDir: {}
+{{- end }}
