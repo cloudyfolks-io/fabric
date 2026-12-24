@@ -308,6 +308,11 @@ func TestEnvoy(t *testing.T) {
 		prefixRoute("none", "/no-endpoints", "empty"),
 		prefixRoute("all", "/", "a"),
 	}
+	// Envoy takes every class that the check lets through, and gets none of the others.
+	for i, name := range classNames {
+		routes = append(routes, matched(ir.Match{PathRegex: fmt.Sprintf(`/class/%d/\p{%s}`, i, name)}))
+	}
+	routes = append(routes, matched(ir.Match{PathRegex: `/\p{Letter}+`}), matched(ir.Match{PathRegex: `/\p{Garay}+`}))
 
 	cfg := ir.Config{
 		Listeners: []ir.Listener{
@@ -502,6 +507,29 @@ func TestEnvoy(t *testing.T) {
 		res.Body.Close()
 		require.NoError(t, err)
 		require.EqualValues(t, gib, n)
+	})
+
+	// More than the 1024 that Envoy sends to a cluster by default.
+	t.Run("many requests at once", func(t *testing.T) {
+		c := client(ca, secure, "app.example.com", false)
+		defer c.CloseIdleConnections()
+		statuses := make(chan int, 1500)
+		for range cap(statuses) {
+			go func() {
+				res, err := c.Get("https://app.example.com/?sleep=8s")
+				if err != nil {
+					statuses <- 0
+					return
+				}
+				res.Body.Close()
+				statuses <- res.StatusCode
+			}()
+		}
+		seen := map[int]int{}
+		for range cap(statuses) {
+			seen[<-statuses]++
+		}
+		require.Equal(t, map[int]int{http.StatusOK: cap(statuses)}, seen)
 	})
 
 	// Longer than the 15s that Envoy gives a request by default, over a change of

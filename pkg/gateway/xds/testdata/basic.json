@@ -1,6 +1,15 @@
 {
   "clusters": {
     "infra/api/443": {
+      "circuitBreakers": {
+        "thresholds": [
+          {
+            "maxConnections": 100000,
+            "maxPendingRequests": 100000,
+            "maxRequests": 100000
+          }
+        ]
+      },
       "connectTimeout": "10s",
       "edsClusterConfig": {
         "edsConfig": {
@@ -35,6 +44,15 @@
       "type": "EDS"
     },
     "rook/rgw/80": {
+      "circuitBreakers": {
+        "thresholds": [
+          {
+            "maxConnections": 100000,
+            "maxPendingRequests": 100000,
+            "maxRequests": 100000
+          }
+        ]
+      },
       "connectTimeout": "10s",
       "edsClusterConfig": {
         "edsConfig": {

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
@@ -350,6 +351,14 @@ func TestRouteWithBadExpressionIsLeftOut(t *testing.T) {
 		"too large":       {PathRegex: "(a{1000}){1}b{900}"},
 		"header":          {Headers: []ir.ValueMatch{{Name: "x", Value: "(", Regex: true}}},
 		"query parameter": {QueryParams: []ir.ValueMatch{{Name: "x", Value: "(", Regex: true}}},
+		// Go knows these class names and RE2 does not.
+		"long name of a class":      {PathRegex: `/\p{Letter}+`},
+		"class name in lower case":  {PathRegex: `/\p{greek}`},
+		"class in brackets":         {PathRegex: `/[a-z\p{LC}]`},
+		"negated class":             {PathRegex: `/\P{^Cn}`},
+		"class after a quoted part": {PathRegex: `/\Q.\E\p{ASCII}`},
+		"script of a newer Unicode": {PathRegex: `/\p{Garay}`},
+		"header with such a class":  {Headers: []ir.ValueMatch{{Name: "x", Value: `\p{Assigned}`, Regex: true}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := snapshot(t, ir.Config{Listeners: []ir.Listener{{
@@ -361,6 +370,27 @@ func TestRouteWithBadExpressionIsLeftOut(t *testing.T) {
 			require.Equal(t, "good", routes[0].Name)
 		})
 	}
+}
+
+func TestRouteWithExpressionThatRE2ReadsIsKept(t *testing.T) {
+	for _, expression := range []string{
+		`/\pL+`, `/\PN`, `/[\p{Greek}\P{^Lu}]`, `/\p{Any}`, `/\p{^Zs}`, `/\\p{Letter}`, `/\Q\p{Letter}\E`, `/\Q\p{Letter}`,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			require.Equal(t, expression, firstRoute(t, ir.Route{Match: ir.Match{PathRegex: expression}}).Match.GetSafeRegex().GetRegex())
+		})
+	}
+}
+
+// The default of Envoy is 1024 of each, for all requests to a Service.
+func TestClusterTakesManyRequests(t *testing.T) {
+	s := snapshot(t, ir.Config{Clusters: []ir.Cluster{{Name: "c"}}})
+	cluster := s.GetResources(resourcev3.ClusterType)["c"].(*clusterv3.Cluster)
+	thresholds := cluster.GetCircuitBreakers().GetThresholds()
+	require.Len(t, thresholds, 1)
+	require.EqualValues(t, upstreamLimit, thresholds[0].GetMaxConnections().GetValue())
+	require.EqualValues(t, upstreamLimit, thresholds[0].GetMaxPendingRequests().GetValue())
+	require.EqualValues(t, upstreamLimit, thresholds[0].GetMaxRequests().GetValue())
 }
 
 func TestPathMatch(t *testing.T) {

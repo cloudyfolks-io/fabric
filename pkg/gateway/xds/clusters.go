@@ -17,6 +17,9 @@ import (
 
 const (
 	connectTimeout = 10 * time.Second
+	// The connections and requests to one cluster at a time. The default of Envoy
+	// is 1024, which watches, websockets and uploads use up.
+	upstreamLimit = 100000
 	// The CA certificates of the Envoy image.
 	systemCAs = "/etc/ssl/certs/ca-certificates.crt"
 )
@@ -30,6 +33,11 @@ func translateCluster(c ir.Cluster) (*clusterv3.Cluster, *endpointv3.ClusterLoad
 		EdsClusterConfig:              &clusterv3.Cluster_EdsClusterConfig{EdsConfig: ads()},
 		ConnectTimeout:                durationpb.New(connectTimeout),
 		PerConnectionBufferLimitBytes: wrapperspb.UInt32(bufferLimit),
+		CircuitBreakers: &clusterv3.CircuitBreakers{Thresholds: []*clusterv3.CircuitBreakers_Thresholds{{
+			MaxConnections:     wrapperspb.UInt32(upstreamLimit),
+			MaxPendingRequests: wrapperspb.UInt32(upstreamLimit),
+			MaxRequests:        wrapperspb.UInt32(upstreamLimit),
+		}}},
 	}
 	if c.TLS != nil {
 		socket, err := upstreamTLS(c.TLS)
