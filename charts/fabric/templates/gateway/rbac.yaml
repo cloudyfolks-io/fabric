@@ -30,7 +30,8 @@ subjects:
     name: ovn
     namespace: {{ .Values.namespace }}
 ---
-# The controller creates and rotates the certificates of the connection to Envoy.
+# The controller creates and rotates the certificates of the connection to Envoy, and names
+# its own address in the Service that Envoy connects to.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -40,6 +41,9 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, update, patch, delete]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: [endpointslices]
+    verbs: [create, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

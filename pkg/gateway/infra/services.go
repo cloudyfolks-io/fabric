@@ -188,7 +188,8 @@ func applyService(ctx context.Context, c client.Client, gw *gwv1.Gateway, listen
 // setStatus adds the addresses of the Service to the status. A Gateway without an address,
 // or without the one that it asks for, is not programmed.
 func setStatus(status *gwv1.GatewayStatus, gw *gwv1.Gateway, service *corev1.Service) {
-	status.Addresses = nil
+	// Empty and not nil: the Gateway has no address, also when it had one.
+	status.Addresses = []gwv1.GatewayStatusAddress{}
 	if service != nil {
 		for _, i := range service.Status.LoadBalancer.Ingress {
 			kind, value := gwv1.IPAddressType, i.IP

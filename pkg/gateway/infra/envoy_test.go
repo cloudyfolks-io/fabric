@@ -170,7 +170,7 @@ func TestEnvoyRunsWithTheBootstrap(t *testing.T) {
 
 	ca := &authority{}
 	caPEM, _ := ca.issue(t, "ca", x509.ExtKeyUsageAny)
-	serverCert, serverKey := ca.issue(t, "controller", x509.ExtKeyUsageServerAuth, "fabric-gateway-xds.kube-system.svc")
+	serverCert, serverKey := ca.issue(t, "controller", x509.ExtKeyUsageServerAuth, "fabric-gateway-xds.fabric-gateway.svc")
 	clientCert, clientKey := ca.issue(t, "envoy", x509.ExtKeyUsageClientAuth)
 
 	// The directories are the volumes of the DaemonSet.
@@ -183,7 +183,7 @@ func TestEnvoyRunsWithTheBootstrap(t *testing.T) {
 	}
 	for name, content := range config.Data {
 		// The test has no cluster DNS.
-		write("bootstrap", name, []byte(strings.ReplaceAll(content, "address: fabric-gateway-xds.kube-system.svc.cluster.local,", "address: 127.0.0.1,")))
+		write("bootstrap", name, []byte(strings.ReplaceAll(content, "address: fabric-gateway-xds.fabric-gateway.svc.cluster.local,", "address: 127.0.0.1,")))
 	}
 	write("tls", "tls.crt", clientCert)
 	write("tls", "tls.key", clientKey)

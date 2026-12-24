@@ -21,4 +21,6 @@ spec:
   protocol: IPv4
   cidrBlock: {{ .Values.gateway.transitCIDR }}
   provider: fabric-transit.fabric-gateway.ovn
+  # No router port of the default VPC, no cluster load balancers, no Subnet ACLs.
+  transit: true
 {{- end }}

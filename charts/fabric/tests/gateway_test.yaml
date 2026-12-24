@@ -9,7 +9,6 @@ tests:
       - gateway/bootstrap.yaml
       - gateway/daemonset.yaml
       - gateway/pdb.yaml
-      - gateway/xds-service.yaml
       - gateway/rbac.yaml
       - gateway/transit.yaml
     asserts:
@@ -94,23 +93,31 @@ tests:
       - notExists:
           path: spec.maxUnavailable
 
-  - it: serves the configuration on a Service without a cluster address
-    template: gateway/xds-service.yaml
+  - it: connects to the Service of the controller and to nothing else
+    template: gateway/bootstrap.yaml
+    set:
+      gateway.enabled: true
+      gateway.xdsPort: 19999
+      clusterDomain: example.local
+    asserts:
+      - matchRegex:
+          path: data["bootstrap.yaml"]
+          pattern: 'address: fabric-gateway-xds\.fabric-gateway\.svc\.example\.local, port_value: 19999'
+      - matchRegex:
+          path: data["xds-ca.yaml"]
+          pattern: 'exact: fabric-gateway-xds\.fabric-gateway\.svc\b'
+
+  - it: waits for the certificate that the controller makes
+    template: gateway/daemonset.yaml
     set:
       gateway.enabled: true
     asserts:
-      - equal:
-          path: metadata.namespace
-          value: kube-system
-      - equal:
-          path: spec.clusterIP
-          value: None
-      - equal:
-          path: spec.selector["app.kubernetes.io/name"]
-          value: fabric-controller
-      - equal:
-          path: spec.ports[0].port
-          value: 18000
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls
+            secret:
+              secretName: fabric-envoy-xds
 
   - it: lets the controller read certificates and write only its own Secrets
     template: gateway/rbac.yaml
@@ -145,6 +152,13 @@ tests:
       - equal:
           path: spec.cidrBlock
           value: 100.113.0.0/16
+        template: gateway/transit.yaml
+        documentSelector:
+          path: kind
+          value: Subnet
+      - equal:
+          path: spec.transit
+          value: true
         template: gateway/transit.yaml
         documentSelector:
           path: kind

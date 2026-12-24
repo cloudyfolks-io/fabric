@@ -167,7 +167,7 @@ spec:
         # The controller writes this Secret. Envoy waits for it.
         - name: tls
           secret:
-            secretName: fabric-envoy-tls
+            secretName: fabric-envoy-xds
         - name: admin
           emptyDir: {}
 {{- end }}

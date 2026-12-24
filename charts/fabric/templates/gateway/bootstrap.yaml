@@ -1,5 +1,6 @@
 {{- if and .Values.gateway.enabled (include "fabric.renderDataPlane" .) }}
-{{- $xds := printf "fabric-gateway-xds.%s.svc" .Values.namespace }}
+{{- /* The controller makes this Service and names the leader in it. Its certificate is for this name. */}}
+{{- $xds := "fabric-gateway-xds.fabric-gateway.svc" }}
 # Envoy takes its whole configuration from the controller. What is here is what it needs to
 # reach the controller, and its admin interface, which only a unix socket serves.
 apiVersion: v1
