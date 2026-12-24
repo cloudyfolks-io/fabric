@@ -54,7 +54,17 @@ func (r *networkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	var gone []leg
 	for _, a := range n.Status.SharedServices {
-		if ext, ok := externals[a.ExternalNetwork]; ok && !serves(ext) {
+		ext, ok := externals[a.ExternalNetwork]
+		if !ok {
+			continue
+		}
+		stays := serves(ext)
+		if stays {
+			if stays, err = permitted(ctx, r.client, ext, n); err != nil {
+				return result, err
+			}
+		}
+		if !stays {
 			gone = append(gone, leg{a, ext})
 		}
 	}
@@ -66,7 +76,13 @@ func (r *networkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if !serves(ext) || ext.Status.OVNName == "" {
 			continue
 		}
-		var err error
+		ok, err := permitted(ctx, r.client, ext, n)
+		if err != nil {
+			return result, err
+		}
+		if !ok {
+			continue
+		}
 		if legs, err = r.identity(ctx, n, ext, legs, cfg.DryRun); err != nil {
 			return result, err
 		}
@@ -113,9 +129,10 @@ func (r *networkReconciler) program(ctx context.Context, n *netv1.Network, nats 
 	return r.deps.Program.Apply(ctx, ownerOf(n), nats, nil)
 }
 
-// serves says whether Networks are attached to ext.
+// serves says whether Networks are attached to ext. One that is being deleted keeps
+// its members.
 func serves(ext *netv1.ExternalNetwork) bool {
-	return ext.Spec.Purpose == netv1.PurposeSharedServices && ext.DeletionTimestamp.IsZero()
+	return ext.Spec.Purpose == netv1.PurposeSharedServices
 }
 
 func attachments(legs []leg) []netv1.SharedServicesAttachment {
@@ -182,10 +199,16 @@ func (r *networkReconciler) identity(ctx context.Context, n *netv1.Network, ext 
 		}
 		return legs, nil
 	}
-	// A duplicate stays until there is an identity that replaces it. The condition says that the network is closed between its members and that its
-	// ranges can be used.
+	// A duplicate stays until there is an identity that replaces it. A Network
+	// without a router has nothing to attach and would only hold an address.
+	if n.Status.OVNName == "" || !ext.DeletionTimestamp.IsZero() {
+		return legs, nil
+	}
+	// The condition says that the network is closed between its members and that its
+	// ranges can be used. With a Conflict it is closed more than was asked for.
 	ready := meta.FindStatusCondition(ext.Status.Conditions, netv1.ConditionSharedServicesReady)
-	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != ext.Generation {
+	if ready == nil || ready.ObservedGeneration != ext.Generation ||
+		(ready.Status != metav1.ConditionTrue && ready.Reason != netv1.ReasonConflict) {
 		return legs, nil
 	}
 	rng, err := checkRanges(ext)
@@ -266,6 +289,11 @@ func (r *networkReconciler) delete(ctx context.Context, n *netv1.Network, extern
 		ctrl.LoggerFrom(ctx).Info("dry run: would remove the shared services attachment")
 		return nil
 	}
+	// The Network itself stays while it has Subnets, and their workloads keep the services.
+	subnets, err := r.hasSubnets(ctx, n)
+	if err != nil || subnets {
+		return err
+	}
 	if err := r.deps.Program.Remove(ctx, ownerOf(n)); err != nil {
 		return fmt.Errorf("remove the NAT rows: %w", err)
 	}
@@ -280,6 +308,25 @@ func (r *networkReconciler) delete(ctx context.Context, n *netv1.Network, extern
 		}
 	}
 	return r.release(ctx, n)
+}
+
+// hasSubnets says whether a Subnet that may be in n is there.
+func (r *networkReconciler) hasSubnets(ctx context.Context, n *netv1.Network) (bool, error) {
+	list := &netv1.SubnetList{}
+	if err := r.client.List(ctx, list); err != nil {
+		return false, fmt.Errorf("list Subnets: %w", err)
+	}
+	for i := range list.Items {
+		s := &list.Items[i]
+		if networkOf(s) != client.ObjectKeyFromObject(n) {
+			continue
+		}
+		ok, err := netapi.Permitted(ctx, r.client, n.Namespace, n.Spec.AllowedNamespaces, s.Namespace)
+		if err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
 }
 
 // release removes the finalizer.

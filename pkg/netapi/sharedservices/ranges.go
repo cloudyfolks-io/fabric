@@ -34,6 +34,11 @@ func checkRanges(ext *netv1.ExternalNetwork) (netip.Prefix, error) {
 		return netip.Prefix{}, fmt.Errorf("identityRange %s is not an IPv4 range of /30 or larger", s.IdentityRange)
 	}
 	identity = identity.Masked()
+	for _, c := range ext.Spec.CIDRs {
+		if p, err := netip.ParsePrefix(c); err == nil && !p.Addr().Is4() {
+			return netip.Prefix{}, fmt.Errorf("cidrs %s is IPv6: only IPv4 is closed between members", c)
+		}
+	}
 	pool, ok := ipv4Pool(ext)
 	if !ok || !within(identity, pool) {
 		return netip.Prefix{}, fmt.Errorf("identityRange %s is not inside cidrs", s.IdentityRange)
@@ -57,6 +62,9 @@ func checkRanges(ext *netv1.ExternalNetwork) (netip.Prefix, error) {
 			return err == nil && within(p, o)
 		}) {
 			return netip.Prefix{}, fmt.Errorf("reachableCIDRs %s is not inside cidrs", c)
+		}
+		if p.Overlaps(identity) {
+			return netip.Prefix{}, fmt.Errorf("reachableCIDRs %s overlaps identityRange %s", c, s.IdentityRange)
 		}
 	}
 	return identity, nil
@@ -87,7 +95,8 @@ func freeIdentity(rng netip.Prefix, used map[string]bool) (string, bool) {
 
 // closedMatch matches traffic between two members of the network that neither is
 // in a reachable range. It is the form of the ACL that runs live, so that the
-// same ACL is found again.
+// same ACL is found again. A reachable range with identities in it is left closed:
+// it would open the members to each other.
 func closedMatch(ext *netv1.ExternalNetwork) (string, bool) {
 	pool, ok := ipv4Pool(ext)
 	if !ok {
@@ -96,8 +105,9 @@ func closedMatch(ext *netv1.ExternalNetwork) (string, bool) {
 	clause := func(field string) string {
 		out := []string{field + " == " + pool.String()}
 		if s := ext.Spec.SharedServices; s != nil {
+			identity, _ := netip.ParsePrefix(s.IdentityRange)
 			for _, c := range s.ReachableCIDRs {
-				if p, err := netip.ParsePrefix(c); err == nil && p.Addr().Is4() {
+				if p, err := netip.ParsePrefix(c); err == nil && p.Addr().Is4() && !p.Overlaps(identity) {
 					out = append(out, field+" != "+c)
 				}
 			}

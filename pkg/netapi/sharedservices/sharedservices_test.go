@@ -2,13 +2,16 @@ package sharedservices_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -217,6 +220,18 @@ func TestAdopt(t *testing.T) {
 	// An identity in use is not given to a new Network.
 	m := e.network("new")
 	require.Equal(t, "100.64.200.1", e.identity(m))
+
+	// The ACL of the engine keeps closing a range that is added later.
+	e.patch(ext, func() {
+		ext.Spec.SharedServices.ReachableCIDRs = append(ext.Spec.SharedServices.ReachableCIDRs, "100.64.20.0/24")
+	})
+	e.condition(ext, "False", netv1.ReasonConflict)
+	require.Len(t, e.acls("sw-adopt"), 2)
+	require.Equal(t, "100.64.200.2", e.identity(e.network("later")))
+
+	require.NoError(t, e.f.OVN.UpdateLogicalSwitchACL("sw-adopt", "100.64.0.0/16", nil, false))
+	e.patch(ext, func() { ext.Spec.SharedServices.AttachClusterRouter = true })
+	e.condition(ext, "True", netv1.ReasonReady)
 }
 
 func TestDryRun(t *testing.T) {
@@ -269,11 +284,22 @@ func TestInvalidRanges(t *testing.T) {
 	outside := e.shared("outside", func(x *netv1.ExternalNetwork) {
 		x.Spec.SharedServices.ReachableCIDRs = []string{"10.0.0.0/24"}
 	})
+	overlap := e.shared("overlap", func(x *netv1.ExternalNetwork) {
+		x.Spec.SharedServices.ReachableCIDRs = []string{"100.64.0.0/16"}
+	})
+	dual := e.shared("dual", func(x *netv1.ExternalNetwork) {
+		x.Spec.CIDRs = append(x.Spec.CIDRs, "fd00:5::/64")
+		x.Spec.Gateways = append(x.Spec.Gateways, "fd00:5::1")
+	})
 	n := e.network("a")
 	e.run()
 
 	e.condition(notExcluded, "False", netv1.ReasonInvalid)
 	e.condition(outside, "False", netv1.ReasonInvalid)
+	e.condition(overlap, "False", netv1.ReasonInvalid)
+	e.condition(dual, "False", netv1.ReasonInvalid)
+	// A range that holds the identities is not opened.
+	require.Equal(t, "ip4.src == 100.64.0.0/16 && ip4.dst == 100.64.0.0/16", e.acls("sw-overlap")[0].Match)
 	require.NoError(t, e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(n), n))
 	require.Empty(t, n.Status.SharedServices)
 	require.False(t, e.f.Router.Attached("lr-a", "sw-notexcluded"))
@@ -301,7 +327,15 @@ func TestNetworkDeletion(t *testing.T) {
 	identity := e.identity(n)
 	e.programmed(n, identity, "sw-del")
 
+	subnet := netapitest.Subnet(e.ns, "a", "a", "10.0.1.0/24")
+	e.api.Create(t, subnet)
 	require.NoError(t, e.api.Client.Delete(context.Background(), n))
+	require.Never(t, func() bool {
+		_, ok := e.f.Program.Of(e.owner(n))
+		return !ok || !e.f.Router.Attached("lr-a", "sw-del")
+	}, time.Second, 50*time.Millisecond)
+
+	require.NoError(t, e.api.Client.Delete(context.Background(), subnet))
 	e.gone(n)
 	_, ok := e.f.Program.Of(e.owner(n))
 	require.False(t, ok)
@@ -310,23 +344,155 @@ func TestNetworkDeletion(t *testing.T) {
 	require.False(t, ok)
 }
 
+func (e *env) patch(obj client.Object, change func()) {
+	e.t.Helper()
+	require.NoError(e.t, e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), obj))
+	before := obj.DeepCopyObject().(client.Object)
+	change()
+	require.NoError(e.t, e.api.Client.Patch(context.Background(), obj, client.MergeFrom(before)))
+}
+
+// detached waits until n has nothing of the shared network any more.
+func (e *env) detached(n *netv1.Network, sw string) {
+	e.t.Helper()
+	e.api.Eventually(e.t, n, func() bool { return len(n.Status.SharedServices) == 0 && len(n.Finalizers) == 0 })
+	_, ok := e.f.Program.Of(e.owner(n))
+	require.False(e.t, ok)
+	require.False(e.t, e.f.Router.Attached(n.Status.OVNName, sw))
+	_, ok = e.f.Addresses.Held(sw, "Network/"+n.Namespace+"/"+n.Name)
+	require.False(e.t, ok)
+}
+
+// without asserts that n has not been given anything.
+func (e *env) without(n *netv1.Network, sw string) {
+	e.t.Helper()
+	require.Never(e.t, func() bool {
+		got := &netv1.Network{}
+		err := e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(n), got)
+		return err != nil || len(got.Status.SharedServices) != 0 || len(got.Finalizers) != 0
+	}, time.Second, 50*time.Millisecond)
+	require.False(e.t, e.f.Router.Attached(n.Status.OVNName, sw))
+}
+
 func TestExternalNetworkDeletion(t *testing.T) {
 	e := newEnv(t)
 	ext := e.shared("drop", func(x *netv1.ExternalNetwork) { x.Spec.SharedServices.AttachClusterRouter = true })
 	e.run()
-	n := e.network("a")
-	identity := e.identity(n)
-	e.programmed(n, identity, "sw-drop")
+	a := e.network("a")
+	first := e.identity(a)
+	e.programmed(a, first, "sw-drop")
+	b := e.network("b")
+	e.programmed(b, e.identity(b), "sw-drop")
 	require.Eventually(t, func() bool { return e.f.Router.Attached(util.DefaultVpc, "sw-drop") }, 10*time.Second, 50*time.Millisecond)
 
 	require.NoError(t, e.api.Client.Delete(context.Background(), ext))
+	e.condition(ext, "False", netv1.ReasonInUse)
+	late := e.network("late")
+	e.without(late, "sw-drop")
+	require.Equal(t, first, e.identity(a))
+	e.programmed(a, first, "sw-drop")
+	require.True(t, e.f.Router.Attached(util.DefaultVpc, "sw-drop"))
+	require.Len(t, e.acls("sw-drop"), 1)
+
+	require.NoError(t, e.api.Client.Delete(context.Background(), a))
+	e.gone(a)
+	// Taking the permission away is how the members leave without being deleted.
+	e.patch(ext, func() { ext.Spec.AllowedNamespaces = netv1.AllowedNamespaces{From: netv1.NamespacesFromSame} })
+	e.detached(b, "sw-drop")
 	e.gone(ext)
-	e.api.Eventually(t, n, func() bool { return len(n.Status.SharedServices) == 0 && len(n.Finalizers) == 0 })
-	_, ok := e.f.Program.Of(e.owner(n))
-	require.False(t, ok)
-	require.False(t, e.f.Router.Attached("lr-a", "sw-drop"))
 	require.False(t, e.f.Router.Attached(util.DefaultVpc, "sw-drop"))
 	require.Empty(t, e.acls("sw-drop"))
+}
+
+func TestAllowedNamespaces(t *testing.T) {
+	e := newEnv(t)
+	label := map[string]string{"shared-services": e.ns}
+	ext := e.shared("allow", func(x *netv1.ExternalNetwork) {
+		x.Spec.AllowedNamespaces = netv1.AllowedNamespaces{From: netv1.NamespacesFromSelector, Selector: &metav1.LabelSelector{MatchLabels: label}}
+		x.Spec.SharedServices.IdentityRange = "100.64.200.0/30"
+	})
+	full := []netv1.SharedServicesAttachment{attachment("allow", "100.64.200.1"), attachment("allow", "100.64.200.2")}
+	n := e.network("a")
+	e.run()
+	e.condition(ext, "True", netv1.ReasonReady)
+	e.without(n, "sw-allow")
+
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: e.ns}}
+	e.patch(namespace, func() { namespace.Labels = label })
+	identity := e.identity(n)
+	require.Contains(t, []string{full[0].Identity, full[1].Identity}, identity)
+	e.programmed(n, identity, "sw-allow")
+
+	e.patch(namespace, func() { delete(namespace.Labels, "shared-services") })
+	e.detached(n, "sw-allow")
+}
+
+// A Network that the Network controller has not programmed, or has refused, has no router.
+func TestNetworkWithoutRouter(t *testing.T) {
+	e := newEnv(t)
+	ext := e.shared("norouter")
+	e.run()
+	e.condition(ext, "True", netv1.ReasonReady)
+	n := netapitest.Network(e.ns, "a", "10.0.0.0/16")
+	e.api.Create(t, n)
+	e.without(n, "sw-norouter")
+	_, ok := e.f.Addresses.Held("sw-norouter", "Network/"+e.ns+"/a")
+	require.False(t, ok)
+
+	require.NoError(t, e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(n), n))
+	before := n.DeepCopy()
+	n.Status.OVNName = "lr-a"
+	require.NoError(t, e.api.Client.Status().Patch(context.Background(), n, client.MergeFrom(before)))
+	e.programmed(n, e.identity(n), "sw-norouter")
+}
+
+func TestPurposeImmutable(t *testing.T) {
+	e := newEnv(t)
+	ext := e.shared("purpose")
+	before := ext.DeepCopy()
+	ext.Spec.Purpose = netv1.PurposeAddresses
+	ext.Spec.SharedServices = nil
+	err := e.api.Client.Patch(context.Background(), ext, client.MergeFrom(before))
+	require.ErrorContains(t, err, "purpose is immutable")
+}
+
+type countingProgrammer struct {
+	netapi.Programmer
+	applied atomic.Int64
+}
+
+func (p *countingProgrammer) Apply(ctx context.Context, o netapi.Owner, nats []netapi.NAT, lbs []netapi.LB) error {
+	p.applied.Add(1)
+	return p.Programmer.Apply(ctx, o, nats, lbs)
+}
+
+func TestExternalNetworkEventsThatDoNotMatter(t *testing.T) {
+	e := newEnv(t)
+	counting := &countingProgrammer{Programmer: e.f.Program}
+	e.f.Deps.Program = counting
+	ext := e.shared("quiet")
+	e.run()
+	n := e.network("a")
+	e.programmed(n, e.identity(n), "sw-quiet")
+
+	settled := func() int64 {
+		last := int64(-1)
+		require.Eventually(t, func() bool {
+			now := counting.applied.Load()
+			same := now == last
+			last = now
+			return same
+		}, 10*time.Second, 500*time.Millisecond)
+		return last
+	}
+	applied := settled()
+
+	require.NoError(t, e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(ext), ext))
+	before := ext.DeepCopy()
+	ext.Status.InUse = 5
+	require.NoError(t, e.api.Client.Status().Patch(context.Background(), ext, client.MergeFrom(before)))
+	e.api.Create(t, netapitest.ExternalNetwork("quiet-other", "pn", "203.0.113.0/24", "203.0.113.1"))
+	require.Equal(t, applied, settled())
 }
 
 func TestClusterRouterTurnedOff(t *testing.T) {

@@ -39,6 +39,18 @@ func (r *externalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !serves(ext) {
 		return r.remove(ctx, ext)
 	}
+	if !ext.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(ext, netv1.FinalizerSharedServices) {
+			return ctrl.Result{}, nil
+		}
+		networks, err := listNetworks(ctx, r.client)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if members(networks, ext) == 0 {
+			return r.remove(ctx, ext)
+		}
+	}
 	dryRun := r.deps.Config().DryRun
 	result := ctrl.Result{RequeueAfter: resyncPeriod}
 	if dryRun {
@@ -58,7 +70,8 @@ func (r *externalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if !exists {
 		return result, fmt.Errorf("logical switch %s of ExternalNetwork %s is not there yet", sw, ext.Name)
 	}
-	if err := r.closeNetwork(ctx, ext, sw, dryRun); err != nil {
+	foreign, err := r.closeNetwork(ctx, ext, sw, dryRun)
+	if err != nil {
 		return result, err
 	}
 	if dryRun {
@@ -67,7 +80,7 @@ func (r *externalReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err := r.clusterRouter(ctx, ext, sw); err != nil {
 		return result, err
 	}
-	return result, r.condition(ctx, ext)
+	return result, r.condition(ctx, ext, foreign)
 }
 
 func ownerOfExternal(ext *netv1.ExternalNetwork) netapi.Owner {
@@ -75,38 +88,46 @@ func ownerOfExternal(ext *netv1.ExternalNetwork) netapi.Owner {
 }
 
 // closeNetwork makes the ACL that drops traffic between members. An ACL with the
-// same effect that another writer made counts.
-func (r *externalReconciler) closeNetwork(ctx context.Context, ext *netv1.ExternalNetwork, sw string, dryRun bool) error {
+// same effect that another writer made counts. A drop of another writer with
+// another match also drops, so its match is returned.
+func (r *externalReconciler) closeNetwork(ctx context.Context, ext *netv1.ExternalNetwork, sw string, dryRun bool) (string, error) {
 	match, ok := closedMatch(ext)
 	if !ok {
-		return nil
+		return "", nil
 	}
 	nb, ok := r.deps.NB.(aclClient)
 	if !ok {
-		return fmt.Errorf("the northbound client cannot write ACLs")
+		return "", fmt.Errorf("the northbound client cannot write ACLs")
 	}
 	acls, err := nb.ListAcls(ovnnb.ACLDirectionToLport, map[string]string{"parent": sw})
 	if err != nil {
-		return fmt.Errorf("list the ACLs of %s: %w", sw, err)
+		return "", fmt.Errorf("list the ACLs of %s: %w", sw, err)
 	}
 	owner := ownerOfExternal(ext).Value(netapi.WriterSharedServices)
 	wanted := func(acl ovnnb.ACL) bool {
 		return acl.Priority == netapi.ACLPrioritySharedServicesDrop && acl.Match == match && acl.Action == ovnnb.ACLActionDrop
 	}
+	foreign := ""
+	for _, acl := range acls {
+		if acl.Priority == netapi.ACLPrioritySharedServicesDrop && acl.Action == ovnnb.ACLActionDrop &&
+			acl.Match != match && acl.ExternalIDs[netapi.OwnerKey] != owner {
+			foreign = acl.Match
+		}
+	}
 	present := slices.ContainsFunc(acls, wanted)
 	stale := slices.ContainsFunc(acls, func(acl ovnnb.ACL) bool { return acl.ExternalIDs[netapi.OwnerKey] == owner && !wanted(acl) })
 	if present && !stale {
-		return nil
+		return foreign, nil
 	}
 	if dryRun {
 		ctrl.LoggerFrom(ctx).Info("dry run: would close the network between its members", "switch", sw, "match", match)
-		return nil
+		return foreign, nil
 	}
 
 	var ops []ovsdb.Operation
 	if stale {
 		if ops, err = r.deps.NB.DeleteAclsOps(sw, ovs.LogicalSwitchKey, "", map[string]string{netapi.OwnerKey: owner}); err != nil {
-			return fmt.Errorf("remove the old ACL of %s: %w", sw, err)
+			return "", fmt.Errorf("remove the old ACL of %s: %w", sw, err)
 		}
 	}
 	if !present {
@@ -120,14 +141,14 @@ func (r *externalReconciler) closeNetwork(ctx context.Context, ext *netv1.Extern
 			ExternalIDs: map[string]string{"parent": sw, "vendor": util.VendorTag, netapi.OwnerKey: owner},
 		})
 		if err != nil {
-			return fmt.Errorf("add the ACL to %s: %w", sw, err)
+			return "", fmt.Errorf("add the ACL to %s: %w", sw, err)
 		}
 		ops = append(ops, add...)
 	}
 	if err := r.deps.NB.Transact("shared-services-acl "+strconv.Quote(sw), ops); err != nil {
-		return fmt.Errorf("write the ACL of %s: %w", sw, err)
+		return "", fmt.Errorf("write the ACL of %s: %w", sw, err)
 	}
-	return nil
+	return foreign, nil
 }
 
 // aclClient is what of the northbound client the ovs.NbClient interface does not name.
@@ -160,7 +181,7 @@ func (r *externalReconciler) clusterRouter(ctx context.Context, ext *netv1.Exter
 }
 
 // condition says whether the ranges can be used and identities are left.
-func (r *externalReconciler) condition(ctx context.Context, ext *netv1.ExternalNetwork) error {
+func (r *externalReconciler) condition(ctx context.Context, ext *netv1.ExternalNetwork, foreign string) error {
 	condition := metav1.Condition{
 		Type: netv1.ConditionSharedServicesReady, Status: metav1.ConditionTrue,
 		Reason: netv1.ReasonReady, ObservedGeneration: ext.Generation,
@@ -168,22 +189,34 @@ func (r *externalReconciler) condition(ctx context.Context, ext *netv1.ExternalN
 	refuse := func(reason, message string) {
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, reason, message
 	}
-	rng, err := checkRanges(ext)
+	networks, err := listNetworks(ctx, r.client)
 	if err != nil {
-		refuse(netv1.ReasonInvalid, err.Error())
-	} else {
-		networks, err := listNetworks(ctx, r.client)
-		if err != nil {
-			return err
-		}
+		return err
+	}
+	rng, rangeErr := checkRanges(ext)
+	switch {
+	case !ext.DeletionTimestamp.IsZero():
+		refuse(netv1.ReasonInUse, fmt.Sprintf("the deletion waits for %d Networks: delete them, or take their namespaces out of allowedNamespaces", members(networks, ext)))
+	case rangeErr != nil:
+		refuse(netv1.ReasonInvalid, rangeErr.Error())
+	case foreign != "":
+		refuse(netv1.ReasonConflict, fmt.Sprintf("another ACL of priority %d drops %q: remove it from the Subnet record", netapi.ACLPrioritySharedServicesDrop, foreign))
+	default:
 		used := map[string]bool{}
 		without := 0
 		for _, n := range networks {
-			i := slices.IndexFunc(n.Status.SharedServices, func(a netv1.SharedServicesAttachment) bool { return a.ExternalNetwork == ext.Name })
-			switch {
-			case i >= 0:
-				used[n.Status.SharedServices[i].Identity] = true
-			case n.DeletionTimestamp.IsZero():
+			if identity, ok := identityOn(n, ext); ok {
+				used[identity] = true
+				continue
+			}
+			if !n.DeletionTimestamp.IsZero() || n.Status.OVNName == "" {
+				continue
+			}
+			ok, err := permitted(ctx, r.client, ext, n)
+			if err != nil {
+				return err
+			}
+			if ok {
 				without++
 			}
 		}
@@ -197,6 +230,26 @@ func (r *externalReconciler) condition(ctx context.Context, ext *netv1.ExternalN
 		return fmt.Errorf("publish the condition of ExternalNetwork %s: %w", ext.Name, err)
 	}
 	return nil
+}
+
+// identityOn is the identity that n holds on ext.
+func identityOn(n *netv1.Network, ext *netv1.ExternalNetwork) (string, bool) {
+	i := slices.IndexFunc(n.Status.SharedServices, func(a netv1.SharedServicesAttachment) bool { return a.ExternalNetwork == ext.Name })
+	if i < 0 {
+		return "", false
+	}
+	return n.Status.SharedServices[i].Identity, true
+}
+
+// members counts the Networks that hold an identity on ext.
+func members(networks []*netv1.Network, ext *netv1.ExternalNetwork) int {
+	count := 0
+	for _, n := range networks {
+		if _, ok := identityOn(n, ext); ok {
+			count++
+		}
+	}
+	return count
 }
 
 // remove undoes what this controller made on a network that serves no Networks any more.
@@ -213,10 +266,8 @@ func (r *externalReconciler) remove(ctx context.Context, ext *netv1.ExternalNetw
 	}
 	// The network stays closed until its last member has left. A Network that
 	// changes brings the reconciler back.
-	for _, n := range networks {
-		if slices.ContainsFunc(n.Status.SharedServices, func(a netv1.SharedServicesAttachment) bool { return a.ExternalNetwork == ext.Name }) {
-			return ctrl.Result{}, nil
-		}
+	if members(networks, ext) != 0 {
+		return ctrl.Result{}, nil
 	}
 	sw := ext.Status.OVNName
 	if sw != "" {

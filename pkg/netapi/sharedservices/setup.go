@@ -1,9 +1,10 @@
 // Package sharedservices attaches Networks to shared services networks.
 //
-// Every Network gets one identity address on each ExternalNetwork with purpose
-// SharedServices, a router port there, and SNAT from the private ranges to the
-// identity. The ExternalNetwork is closed between its members except for the
-// reachable ranges.
+// Every Network of a permitted namespace gets one identity address on each
+// ExternalNetwork with purpose SharedServices, a router port there, and SNAT from
+// the private ranges to the identity. The ExternalNetwork is closed between its members except for the
+// reachable ranges. The deletion of such an ExternalNetwork waits until no Network
+// is attached.
 package sharedservices
 
 import (
@@ -13,12 +14,17 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -41,9 +47,9 @@ func init() {
 // Setup adds the controllers to the manager.
 func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	c := mgr.GetClient()
-	allNetworks := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+	networks := func(ctx context.Context, opts ...client.ListOption) []reconcile.Request {
 		list := &netv1.NetworkList{}
-		if err := c.List(ctx, list); err != nil {
+		if err := c.List(ctx, list, opts...); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "list Networks")
 			return nil
 		}
@@ -52,7 +58,26 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 		}
 		return out
+	}
+	allNetworks := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		return networks(ctx)
 	})
+	// allowedNamespaces can select by the labels of a namespace.
+	networksOfNamespace := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, ns client.Object) []reconcile.Request {
+		return networks(ctx, client.InNamespace(ns.GetName()))
+	})
+	// The deletion of a Network waits for its Subnets.
+	networkOfSubnet := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
+		s, ok := obj.(*netv1.Subnet)
+		if !ok {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: networkOf(s)}}
+	})
+	removed := predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		UpdateFunc: func(event.UpdateEvent) bool { return false },
+	}
 	sharedExternals := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		externals, err := listExternals(ctx, c)
 		if err != nil {
@@ -71,7 +96,9 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("sharedservices-network").
 		For(&netv1.Network{}).
-		Watches(&netv1.ExternalNetwork{}, allNetworks).
+		Watches(&netv1.ExternalNetwork{}, allNetworks, builder.WithPredicates(sharedOnly, attachmentChange)).
+		Watches(&corev1.Namespace{}, networksOfNamespace, builder.WithPredicates(predicate.LabelChangedPredicate{})).
+		Watches(&netv1.Subnet{}, networkOfSubnet, builder.WithPredicates(removed)).
 		Complete(&networkReconciler{client: c, deps: d})
 	if err != nil {
 		return fmt.Errorf("add the controller of the Networks: %w", err)
@@ -85,6 +112,52 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 		return fmt.Errorf("add the controller of the ExternalNetworks: %w", err)
 	}
 	return nil
+}
+
+// Every event of an ExternalNetwork queues every Network, so only what changes an
+// attachment passes: not the counts that are published in the status.
+var (
+	sharedOnly = predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		ext, ok := obj.(*netv1.ExternalNetwork)
+		return ok && serves(ext)
+	})
+	attachmentChange = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		before, okBefore := e.ObjectOld.(*netv1.ExternalNetwork)
+		after, okAfter := e.ObjectNew.(*netv1.ExternalNetwork)
+		if !okBefore || !okAfter {
+			return false
+		}
+		return before.Generation != after.Generation ||
+			before.DeletionTimestamp.IsZero() != after.DeletionTimestamp.IsZero() ||
+			before.Status.OVNName != after.Status.OVNName ||
+			readiness(before) != readiness(after)
+	}}
+)
+
+// readiness is what of the SharedServicesReady condition decides about identities.
+func readiness(ext *netv1.ExternalNetwork) string {
+	c := meta.FindStatusCondition(ext.Status.Conditions, netv1.ConditionSharedServicesReady)
+	if c == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%d", c.Status, c.Reason, c.ObservedGeneration)
+}
+
+// permitted says whether n may be on ext.
+func permitted(ctx context.Context, c client.Reader, ext *netv1.ExternalNetwork, n *netv1.Network) (bool, error) {
+	ok, err := netapi.Permitted(ctx, c, "", ext.Spec.AllowedNamespaces, n.Namespace)
+	if err != nil {
+		return false, fmt.Errorf("ExternalNetwork %s: %w", ext.Name, err)
+	}
+	return ok, nil
+}
+
+func networkOf(s *netv1.Subnet) types.NamespacedName {
+	namespace := s.Spec.NetworkRef.Namespace
+	if namespace == "" {
+		namespace = s.Namespace
+	}
+	return types.NamespacedName{Namespace: namespace, Name: s.Spec.NetworkRef.Name}
 }
 
 // listExternals returns every ExternalNetwork by name.
