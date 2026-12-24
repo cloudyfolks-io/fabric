@@ -68,6 +68,20 @@ func TestParts(t *testing.T) {
 		Peerings:     []fabricv1.VpcPeering{peer("y.b", "100.96.0.5/30")},
 		StaticRoutes: linked.StaticRoutes,
 	}
+	// A working Network whose last edit is refused.
+	edited := network("x", "b", "10.2.0.0/16", "10.9.0.0/16")
+	netapi.Refuse(&edited.Status.Status, 1, netv1.ReasonCIDRReserved, "")
+	unprogrammed := edited.DeepCopy()
+	unprogrammed.Status.OVNName = ""
+	record := func(name string, p fabricv1.VpcPeering, routes ...fabricv1.StaticRoute) *fabricv1.Vpc {
+		v := vpc(name, p)
+		for i := range routes {
+			v.Spec.StaticRoutes = append(v.Spec.StaticRoutes, &routes[i])
+		}
+		return v
+	}
+	recordA := record("x.a", peer("x.b", "100.96.0.5/30"), route("10.2.0.0/16", "100.96.0.6"))
+
 	for name, tc := range map[string]struct {
 		of      *netv1.Network
 		objects []client.Object
@@ -84,6 +98,15 @@ func TestParts(t *testing.T) {
 		"the other side names a third Network": {a, []client.Object{other, peering("x", "a", "y", "b", "100.96.0.4/30", 1), peering("y", "b", "x", "c", "", 2)}, netapi.RouterParts{}},
 		"a deleted object":                     {a, []client.Object{b, deleting}, netapi.RouterParts{}},
 		"a refused Network":                    {a, []client.Object{refused, peering("x", "a", "", "b", "100.96.0.4/30", 1)}, netapi.RouterParts{}},
+		"a Network refused after it was programmed keeps the recorded routes": {a, []client.Object{
+			edited, peering("x", "a", "", "b", "100.96.0.4/30", 1), recordA,
+		}, netapi.RouterParts{
+			Peerings:     linked.Peerings,
+			StaticRoutes: []fabricv1.StaticRoute{route("10.2.0.0/16", "100.96.0.6")},
+		}},
+		"a refused Network that never had a record name": {a, []client.Object{
+			unprogrammed, peering("x", "a", "", "b", "100.96.0.4/30", 1), recordA,
+		}, netapi.RouterParts{}},
 		"routes filter the import": {a, []client.Object{b, filtered}, netapi.RouterParts{
 			Peerings:     linked.Peerings,
 			StaticRoutes: []fabricv1.StaticRoute{route("10.2.5.0/24", "100.96.0.6"), route("10.3.0.0/16", "100.96.0.6")},
@@ -112,6 +135,41 @@ func TestParts(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// A peer may add ranges at any time. They must not move traffic of the router's own Network
+// or of its other peerings, even when the peer's pair is the oldest.
+func TestPartsNewRanges(t *testing.T) {
+	a := network("ta", "a", "10.0.0.0/16")
+	evil := network("evil", "n", "10.9.0.0/16", "10.2.0.0/16", "10.3.5.0/24", "10.0.0.128/25", "10.7.0.0/16")
+	c := network("tc", "c", "10.2.0.0/16")
+	d := network("td", "d", "10.3.0.0/16")
+
+	toEvil := peering("ta", "a", "evil", "n", "100.96.0.0/30", 1)
+	toEvil.Status.Routes = []string{"10.9.0.0/16"}
+	toC := peering("ta", "a", "tc", "c", "100.96.0.4/30", 2)
+	toC.Status.Routes = []string{"10.2.0.0/16"}
+	// Only the record holds the route to d.
+	record := vpc("ta.a", peer("td.d", "100.96.0.9/30"))
+	record.Spec.StaticRoutes = []*fabricv1.StaticRoute{{Policy: fabricv1.PolicyDst, CIDR: "10.3.0.0/16", NextHopIP: "100.96.0.10"}}
+
+	scheme, err := netapi.NewScheme()
+	require.NoError(t, err)
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(copies([]client.Object{
+		evil, c, d, record,
+		toEvil, peering("evil", "n", "ta", "a", "", 4),
+		toC, peering("tc", "c", "ta", "a", "", 5),
+		peering("ta", "a", "td", "d", "100.96.0.8/30", 3), peering("td", "d", "ta", "a", "", 6),
+	})...).Build()
+
+	parts, err := networkpeering.Parts(context.Background(), client, a)
+	require.NoError(t, err)
+	require.Equal(t, []fabricv1.StaticRoute{
+		route("10.2.0.0/16", "100.96.0.6"),
+		route("10.3.0.0/16", "100.96.0.10"),
+		route("10.7.0.0/16", "100.96.0.1"),
+		route("10.9.0.0/16", "100.96.0.1"),
+	}, parts.StaticRoutes)
 }
 
 func copies(objs []client.Object) []client.Object {

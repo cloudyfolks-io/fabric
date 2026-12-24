@@ -3,14 +3,21 @@ package networkpeering
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -27,7 +34,7 @@ func init() {
 func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	r := &reconciler{client: mgr.GetClient(), live: mgr.GetAPIReader(), deps: d}
 	// One object can change the verdict of any other: a second side, an older holder of a
-	// range, a route that is in the way.
+	// range, a route that is in the way. Only changes that can do that count.
 	all := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		var list netv1.NetworkPeeringList
 		if err := r.client.List(ctx, &list); err != nil {
@@ -42,14 +49,42 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	})
 	return ctrl.NewControllerManagedBy(mgr).Named("networkpeering").
 		For(&netv1.NetworkPeering{}).
-		Watches(&netv1.NetworkPeering{}, all).
-		Watches(&netv1.Network{}, all).
-		Watches(&fabricv1.Vpc{}, all).
+		Watches(&netv1.NetworkPeering{}, all, changed(peeringMatters)).
+		Watches(&netv1.Network{}, all, changed(networkMatters)).
+		Watches(&fabricv1.Vpc{}, all, changed(vpcMatters)).
 		Complete(r)
 }
 
+func changed(matters func(before, after client.Object) bool) builder.WatchesOption {
+	return builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return !e.ObjectOld.GetDeletionTimestamp().Equal(e.ObjectNew.GetDeletionTimestamp()) || matters(e.ObjectOld, e.ObjectNew)
+	}})
+}
+
+func peeringMatters(before, after client.Object) bool {
+	a, aok := before.(*netv1.NetworkPeering)
+	b, bok := after.(*netv1.NetworkPeering)
+	return !aok || !bok || a.Generation != b.Generation || a.Status.ConnectCIDR != b.Status.ConnectCIDR || !slices.Equal(a.Status.Routes, b.Status.Routes)
+}
+
+func networkMatters(before, after client.Object) bool {
+	a, aok := before.(*netv1.Network)
+	b, bok := after.(*netv1.Network)
+	if !aok || !bok || a.Generation != b.Generation || a.Status.OVNName != b.Status.OVNName || !maps.Equal(a.Annotations, b.Annotations) {
+		return true
+	}
+	return meta.IsStatusConditionFalse(a.Status.Conditions, netv1.ConditionAccepted) != meta.IsStatusConditionFalse(b.Status.Conditions, netv1.ConditionAccepted)
+}
+
+// vpcMatters leaves out the spec: the Network controller writes it from what is decided here.
+func vpcMatters(before, after client.Object) bool {
+	a, aok := before.(*fabricv1.Vpc)
+	b, bok := after.(*fabricv1.Vpc)
+	return !aok || !bok || !slices.Equal(a.Status.VpcPeerings, b.Status.VpcPeerings)
+}
+
 // reconciler writes only the status. It runs one at a time and reads the NetworkPeerings
-// from the API server, so two pairs cannot take the same connect range.
+// from the API server before it gives out a connect range, so two pairs cannot take the same.
 type reconciler struct {
 	client client.Client
 	live   client.Reader
@@ -57,20 +92,34 @@ type reconciler struct {
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	s, err := load(ctx, r.live, r.client)
+	err := r.reconcile(ctx, req, r.client)
+	if errors.Is(err, errStale) {
+		err = r.reconcile(ctx, req, r.live)
+	}
+	return ctrl.Result{}, err
+}
+
+// errStale says that the cache is not enough to decide.
+var errStale = errors.New("a new connect range needs the NetworkPeerings of the API server")
+
+func (r *reconciler) reconcile(ctx context.Context, req ctrl.Request, peerings client.Reader) error {
+	s, err := load(ctx, peerings, r.client)
 	if err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
 	i := slices.IndexFunc(s.peerings, func(p *netv1.NetworkPeering) bool { return client.ObjectKeyFromObject(p) == req.NamespacedName })
 	if i < 0 {
-		return ctrl.Result{}, nil
+		return nil
 	}
 	p := s.peerings[i].DeepCopy()
-	r.resolve(s, p)
-	return ctrl.Result{}, netapi.Publish(ctx, r.client, p, s.peerings[i])
+	if err := r.resolve(s, p, peerings == r.live); err != nil {
+		return err
+	}
+	return netapi.Publish(ctx, r.client, p, s.peerings[i])
 }
 
-func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering) {
+// resolve sets the status of p. live says that s has the NetworkPeerings of the API server.
+func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering, live bool) error {
 	status, generation := &p.Status, p.Generation
 	clearLink := func() { status.Phase, status.ConnectCIDR, status.Routes = "", "", nil }
 	refuse := func(reason, message string) {
@@ -81,19 +130,19 @@ func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering) {
 	local, remote, k := localOf(p), remoteOf(p), pairOf(p)
 	if local == remote {
 		refuse(netv1.ReasonInvalid, "a Network cannot peer with itself")
-		return
+		return nil
 	}
 	if first := s.side(local, remote); first.Name != p.Name {
 		refuse(netv1.ReasonConflict, "the NetworkPeering "+first.Name+" already peers these Networks")
-		return
+		return nil
 	}
 	if s.networks[local] == nil {
 		refuse(netv1.ReasonRefNotFound, "the Network "+local.Name+" does not exist")
-		return
+		return nil
 	}
 	if local.Namespace == remote.Namespace && s.networks[remote] == nil {
 		refuse(netv1.ReasonRefNotFound, "the Network "+remote.Name+" does not exist")
-		return
+		return nil
 	}
 	// Until the other side agrees, nothing here depends on its Network, not even whether it exists.
 	if !s.agreed(k) {
@@ -102,41 +151,62 @@ func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering) {
 		netapi.Accept(&status.Status, generation)
 		netapi.NotReady(&status.Status, generation, netv1.ReasonPending,
 			fmt.Sprintf("waiting for a NetworkPeering of the Network %s that names %s", remote, local))
-		return
+		return nil
 	}
-	vpcs, ok := s.vpcsOf(k)
+	vpcs, _, ok := s.vpcsOf(k)
 	if !ok {
+		// Nothing is routed. The connect range stays for the return of the Network.
+		status.Phase, status.Routes = "", nil
 		netapi.Accept(&status.Status, generation)
 		netapi.NotReady(&status.Status, generation, netv1.ReasonRefNotFound, "a Network of the peering does not exist or is not accepted")
-		return
+		return nil
 	}
 
+	var next *fresh
 	cidr, connected := s.held(k, vpcs)
-	overlap := s.overlap(k)
-	switch {
-	case connected && overlap != "":
-		// Tearing down what carries traffic is worse than the lost route.
-		r.deps.Recorder.Event(p, corev1.EventTypeWarning, netv1.ReasonCIDROverlap, overlap)
-	case overlap != "":
-		refuse(netv1.ReasonCIDROverlap, overlap)
-		return
-	case !connected:
+	if !connected {
+		if !live {
+			return errStale
+		}
+		if overlap := s.overlap(k, local); overlap != "" {
+			refuse(netv1.ReasonCIDROverlap, overlap)
+			return nil
+		}
 		if cidr, ok = s.allocate(r.deps.Config().PeeringRange); !ok {
 			refuse(netv1.ReasonAddressExhausted, "no connect range is free in "+r.deps.Config().PeeringRange)
-			return
+			return nil
 		}
+		next = &fresh{pair: k, cidr: cidr}
 	}
 
+	links := s.links(next)
+	i := slices.IndexFunc(links, func(l link) bool { return l.pair == k })
 	side := slices.Index(k[:], local)
+	own := links[i].ends[side]
+	skipped := own.skipped
+	// Without an object of the other side, this one speaks for both routers.
+	if s.side(remote, local) == nil {
+		skipped = append(skipped, links[i].ends[1-side].skipped...)
+	}
+
 	status.Phase = netv1.PeeringActive
 	status.ConnectCIDR = cidr.String()
-	status.Routes = s.ends(k, vpcs, cidr)[side].imports
+	status.Routes = own.imports
 	netapi.Accept(&status.Status, generation)
-	if s.programmed(vpcs) {
+	switch {
+	case links[i].frozen:
+		netapi.NotReady(&status.Status, generation, netv1.ReasonRefNotFound, "a Network of the peering is not accepted: the peering keeps its routes and imports no new range")
+	case len(skipped) > 0:
+		// Tearing down what carries traffic is worse than the lost route.
+		message := strings.Join(skipped, "; ")
+		r.deps.Recorder.Event(p, corev1.EventTypeWarning, netv1.ReasonCIDROverlap, message)
+		netapi.NotReady(&status.Status, generation, netv1.ReasonCIDROverlap, message)
+	case s.programmed(vpcs):
 		netapi.Ready(&status.Status, generation)
-	} else {
+	default:
 		netapi.NotReady(&status.Status, generation, netv1.ReasonPending, "waiting for both routers to have the peering")
 	}
+	return nil
 }
 
 // programmed says whether the engine reports the peering on both routers.

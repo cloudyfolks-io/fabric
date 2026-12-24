@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -100,6 +101,57 @@ func TestController(t *testing.T) {
 		active(t, ab)
 		active(t, ac)
 		require.NotEqual(t, ab.Status.ConnectCIDR, ac.Status.ConnectCIDR)
+	})
+
+	t.Run("a range the peer adds later does not take another route", func(t *testing.T) {
+		ns := api.Namespace(t)
+		a, b, c := netapitest.Network(ns, "a", "10.1.0.0/16"), netapitest.Network(ns, "b", "10.2.0.0/16"), netapitest.Network(ns, "c", "10.3.0.0/16")
+		ab, ac := netapitest.NetworkPeering(ns, "ab", "a", "", "b"), netapitest.NetworkPeering(ns, "ac", "a", "", "c")
+		api.Create(t, a, b, c, ab, ac)
+		active(t, ab)
+		active(t, ac)
+
+		require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(b), b))
+		b.Spec.CIDRs = append(b.Spec.CIDRs, "10.3.5.0/24", "10.1.0.128/25", "10.4.0.0/16")
+		require.NoError(t, api.Client.Update(ctx, b))
+		api.Eventually(t, ab, func() bool { return reason(ab, netv1.ConditionReady) == netv1.ReasonCIDROverlap })
+		require.Equal(t, netv1.PeeringActive, ab.Status.Phase)
+		require.Equal(t, []string{"10.2.0.0/16", "10.4.0.0/16"}, ab.Status.Routes)
+		message := meta.FindStatusCondition(ab.Status.Conditions, netv1.ConditionReady).Message
+		require.Contains(t, message, "10.3.5.0/24")
+		require.Contains(t, message, "10.1.0.128/25")
+	})
+
+	t.Run("a refusal does not name the other peers of the peer", func(t *testing.T) {
+		mine, theirs, third := api.Namespace(t), api.Namespace(t), api.Namespace(t)
+		n, b := netapitest.Network(mine, "n", "10.5.0.0/16"), netapitest.Network(theirs, "b", "10.6.0.0/16")
+		payroll := netapitest.Network(third, "payroll", "10.5.0.0/16")
+		in, out := netapitest.NetworkPeering(theirs, "payroll", "b", third, "payroll"), netapitest.NetworkPeering(third, "p", "payroll", theirs, "b")
+		api.Create(t, n, b, payroll, in, out)
+		active(t, in)
+
+		ask, accept := netapitest.NetworkPeering(mine, "p", "n", theirs, "b"), netapitest.NetworkPeering(theirs, "n", "b", mine, "n")
+		api.Create(t, ask, accept)
+		refused(t, ask, netv1.ReasonCIDROverlap)
+		message := meta.FindStatusCondition(ask.Status.Conditions, netv1.ConditionAccepted).Message
+		require.Contains(t, message, "10.5.0.0/16")
+		require.NotContains(t, message, third)
+		require.NotContains(t, message, "payroll")
+	})
+
+	t.Run("a deleted peer Network leaves no route in the status", func(t *testing.T) {
+		left, right := api.Namespace(t), api.Namespace(t)
+		n, other := netapitest.Network(left, "n", "10.1.0.0/16"), netapitest.Network(right, "n", "10.8.0.0/16")
+		ask := netapitest.NetworkPeering(left, "p", "n", right, "n")
+		api.Create(t, n, other, ask, netapitest.NetworkPeering(right, "p", "n", left, "n"))
+		active(t, ask)
+		connect := ask.Status.ConnectCIDR
+
+		require.NoError(t, api.Client.Delete(ctx, other))
+		api.Eventually(t, ask, func() bool { return reason(ask, netv1.ConditionReady) == netv1.ReasonRefNotFound })
+		require.Empty(t, ask.Status.Phase)
+		require.Empty(t, ask.Status.Routes)
+		require.Equal(t, connect, ask.Status.ConnectCIDR)
 	})
 
 	t.Run("refusals", func(t *testing.T) {
