@@ -5,8 +5,12 @@
 // the Subnet that opens it or that it goes to. Replies always pass, as OVN lets the
 // packets of a connection through that one side has allowed.
 //
-// The exceptions are above the rules of SecurityGroups, so a group on a port does not
-// close them.
+// The exceptions are above the rules of SecurityGroups and of NetworkPolicies, so neither
+// closes them on a port.
+//
+// ARP passes only between a port and its gateway, so no port can give another a false
+// gateway over ARP. ACLs cannot do the same for IPv6: OVN passes neighbor discovery,
+// router advertisements and MLD on every switch, between all ports.
 package isolation
 
 import (
@@ -134,22 +138,18 @@ func desired(uplinks, gw4, gw6, from4, from6, to4, to6 []string) []rule {
 		add(in, netapi.ACLPriorityIsolationBase, ovnnb.ACLActionAllow, "outport == "+set(uplinks))
 	}
 	if len(gw4) > 0 {
-		arp := fmt.Sprintf("arp && (arp.tpa == %[1]s || arp.spa == %[1]s || arp.op == 2)", set(gw4))
-		base(out, arp)
-		base(in, arp)
+		// A port asks for its gateway only, and only the gateway speaks as the gateway.
+		base(out, fmt.Sprintf("arp && arp.tpa == %[1]s && arp.spa != %[1]s", set(gw4)))
+		base(in, "arp && arp.spa == "+set(gw4))
 		base(out, "ip4.dst == "+set(gw4))
 		base(in, "ip4.src == "+set(gw4))
-		base(out, "udp.src == 68 && udp.dst == 67 && ip4")
-		base(in, "udp.src == 67 && udp.dst == 68 && ip4")
+		// No rule for the answers: OVN passes those of its own DHCP server, and a relayed one comes from the gateway.
+		base(out, "udp.src == 68 && udp.dst == 67 && ip4.dst == 255.255.255.255")
 	}
 	if len(gw6) > 0 {
-		// A port asks for routers and never answers as one.
-		base(out, "nd || nd_rs")
-		base(in, "nd || nd_ra")
 		base(out, "ip6.dst == "+set(gw6))
 		base(in, "ip6.src == "+set(gw6))
-		base(out, "udp.src == 546 && udp.dst == 547 && ip6")
-		base(in, "udp.src == 547 && udp.dst == 546 && ip6")
+		base(out, "udp.src == 546 && udp.dst == 547 && ip6.dst == ff02::1:2")
 	}
 	for _, exception := range []struct {
 		direction, field string

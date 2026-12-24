@@ -75,22 +75,18 @@ func TestSync(t *testing.T) {
 		`from-lport 20000 drop ip || arp`,
 		`from-lport 20500 allow-related ip4.dst == {10.96.0.0/12}`,
 		`from-lport 21000 allow inport == {"ns-subnet-ns-network"}`,
-		`from-lport 21000 allow-related arp && (arp.tpa == {10.1.0.1} || arp.spa == {10.1.0.1} || arp.op == 2)`,
+		`from-lport 21000 allow-related arp && arp.tpa == {10.1.0.1} && arp.spa != {10.1.0.1}`,
 		`from-lport 21000 allow-related ip4.dst == {10.1.0.1}`,
 		`from-lport 21000 allow-related ip6.dst == {fd00:1::1}`,
-		`from-lport 21000 allow-related nd || nd_rs`,
-		`from-lport 21000 allow-related udp.src == 546 && udp.dst == 547 && ip6`,
-		`from-lport 21000 allow-related udp.src == 68 && udp.dst == 67 && ip4`,
+		`from-lport 21000 allow-related udp.src == 546 && udp.dst == 547 && ip6.dst == ff02::1:2`,
+		`from-lport 21000 allow-related udp.src == 68 && udp.dst == 67 && ip4.dst == 255.255.255.255`,
 		`to-lport 20000 drop ip || arp`,
 		`to-lport 20500 allow-related ip4.src == {172.16.0.0/12, 192.168.0.0/16}`,
 		`to-lport 20500 allow-related ip6.src == {fd00:aaaa::/48}`,
 		`to-lport 21000 allow outport == {"ns-subnet-ns-network"}`,
-		`to-lport 21000 allow-related arp && (arp.tpa == {10.1.0.1} || arp.spa == {10.1.0.1} || arp.op == 2)`,
+		`to-lport 21000 allow-related arp && arp.spa == {10.1.0.1}`,
 		`to-lport 21000 allow-related ip4.src == {10.1.0.1}`,
 		`to-lport 21000 allow-related ip6.src == {fd00:1::1}`,
-		`to-lport 21000 allow-related nd || nd_ra`,
-		`to-lport 21000 allow-related udp.src == 547 && udp.dst == 546 && ip6`,
-		`to-lport 21000 allow-related udp.src == 67 && udp.dst == 68 && ip4`,
 	}
 	require.Equal(t, want, rows(t, nb))
 
@@ -116,7 +112,7 @@ func TestSyncChangesAndOneFamily(t *testing.T) {
 	require.NoError(t, isolation.Sync(nb, owner, logicalSwitch, gateways[1:], netv1.IsolationExceptions{}))
 
 	got := rows(t, nb)
-	require.Len(t, got, 10)
+	require.Len(t, got, 9)
 	for _, row := range got {
 		require.NotContains(t, row, "10.0.0.0/8")
 		require.NotContains(t, row, "ip6")
@@ -124,7 +120,7 @@ func TestSyncChangesAndOneFamily(t *testing.T) {
 	}
 	acls, err := nb.ListAcls("", nil)
 	require.NoError(t, err)
-	require.Len(t, acls, 10, "replaced rows are gone")
+	require.Len(t, acls, 9, "replaced rows are gone")
 
 	// an object restored from a backup has another UID
 	restored := owner
