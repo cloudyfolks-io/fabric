@@ -573,25 +573,46 @@ func TestReconcileVpcBfdLRPNodesWithoutChassis(t *testing.T) {
 		return fake
 	}
 
-	t.Run("the next node takes its place", func(t *testing.T) {
-		fake := setup(t, "node-b")
+	expectGroup := func(fake *fakeController, chassis ...string) {
 		portName := "bfd@test-vpc-bfd"
 		networks := []string{"169.254.0.1/32"}
 		fake.mockOvnClient.EXPECT().CreateLogicalRouterPort(vpc.Name, portName, "", networks).Return(nil)
 		fake.mockOvnClient.EXPECT().UpdateLogicalRouterPortNetworks(portName, networks).Return(nil)
 		fake.mockOvnClient.EXPECT().UpdateLogicalRouterPortOptions(portName, map[string]string{"bfd-only": "true"}).Return(nil)
-		fake.mockOvnClient.EXPECT().CreateHAChassisGroup(portName, []string{"chassis-node-a", "chassis-node-c", "chassis-node-d"}, map[string]string{"lrp": portName}).Return(nil)
+		fake.mockOvnClient.EXPECT().CreateHAChassisGroup(portName, chassis, map[string]string{"lrp": portName}).Return(nil)
 		fake.mockOvnClient.EXPECT().SetLogicalRouterPortHAChassisGroup(portName, portName).Return(nil)
+	}
+
+	t.Run("the next node takes its place", func(t *testing.T) {
+		fake := setup(t, "node-b")
+		expectGroup(fake, "chassis-node-a", "chassis-node-c", "chassis-node-d")
 
 		_, names, err := fake.fakeController.reconcileVpcBfdLRP(vpc)
 		require.NoError(t, err)
 		require.Equal(t, []string{"node-a", "node-c", "node-d"}, names)
 	})
 
-	t.Run("too few chassis", func(t *testing.T) {
+	t.Run("fewer than three nodes have a chassis", func(t *testing.T) {
 		fake := setup(t, "node-b", "node-c")
+		expectGroup(fake, "chassis-node-a", "chassis-node-d")
+
+		_, names, err := fake.fakeController.reconcileVpcBfdLRP(vpc)
+		require.NoError(t, err)
+		require.Equal(t, []string{"node-a", "node-d"}, names)
+	})
+
+	t.Run("no node has a chassis", func(t *testing.T) {
+		fake := setup(t, "node-a", "node-b", "node-c", "node-d")
 		_, _, err := fake.fakeController.reconcileVpcBfdLRP(vpc)
-		require.ErrorContains(t, err, "failed to get chassis of node node-c")
+		require.ErrorContains(t, err, "failed to get chassis of node node-d")
+	})
+
+	t.Run("a selected node has no chassis", func(t *testing.T) {
+		fake := setup(t, "node-b")
+		selected := vpc.DeepCopy()
+		selected.Spec.BFDPort.NodeSelector = &metav1.LabelSelector{}
+		_, _, err := fake.fakeController.reconcileVpcBfdLRP(selected)
+		require.ErrorContains(t, err, "failed to get chassis of node node-b")
 	})
 }
 
