@@ -1,6 +1,7 @@
 package elasticip
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
 	"strings"
@@ -135,7 +136,21 @@ func (w *world) pod(name, ip string, change ...func(*corev1.Pod)) *corev1.Pod {
 		c(pod)
 	}
 	w.api.Create(w.t, pod)
+	podName := cmp.Or(pod.Annotations["fabric.cloudyfolks.io/virtualmachine"], name)
+	w.ipRecord(podName, w.ns, w.record, ip)
 	return pod
+}
+
+// ipRecord writes what Fabric records when it gives an interface its address.
+func (w *world) ipRecord(podName, namespace, record, ip string) {
+	w.t.Helper()
+	w.api.Create(w.t, &fabricv1.IP{
+		ObjectMeta: metav1.ObjectMeta{Name: podName + "." + namespace},
+		Spec: fabricv1.IPSpec{
+			PodName: podName, Namespace: namespace, Subnet: record, IPAddress: ip,
+			MacAddress: "00:00:5e:00:53:aa", AttachSubnets: []string{}, AttachIPs: []string{}, AttachMacs: []string{},
+		},
+	})
 }
 
 func (w *world) reconcile(eip *netv1.ElasticIP) {
@@ -144,6 +159,12 @@ func (w *world) reconcile(eip *netv1.ElasticIP) {
 	require.NoError(w.t, err)
 	err = w.api.Client.Get(context.Background(), client.ObjectKeyFromObject(eip), eip)
 	require.NoError(w.t, client.IgnoreNotFound(err))
+}
+
+func (w *world) ready(gateway *netv1.InternetGateway) {
+	w.t.Helper()
+	netapi.Ready(&gateway.Status.Status, gateway.Generation)
+	require.NoError(w.t, w.api.Client.Status().Update(context.Background(), gateway))
 }
 
 func (w *world) owner(eip *netv1.ElasticIP) netapi.Owner {
@@ -294,6 +315,74 @@ func TestTargetThatIsNotThere(t *testing.T) {
 	require.Equal(t, []string{"192.0.2.10"}, eip.Status.Addresses, "the claim stays")
 }
 
+// A tenant may patch the annotations of its pod. The router and the address of another
+// Network must not come from them.
+func TestAnnotationsOfAPodAreNotTrusted(t *testing.T) {
+	w := newWorld(t)
+	w.pod("web", "10.0.1.5", func(p *corev1.Pod) {
+		p.Annotations["fabric.cloudyfolks.io/logical_router"] = "victim"
+		p.Annotations["fabric.cloudyfolks.io/logical_switch"] = "victim-switch"
+	})
+	pod := &corev1.Pod{}
+	require.NoError(t, w.api.Client.Get(context.Background(), types.NamespacedName{Namespace: w.ns, Name: "web"}, pod))
+	pod.Annotations["fabric.cloudyfolks.io/ip_address"] = "172.16.5.5"
+	delete(pod.Annotations, "fabric.cloudyfolks.io/mac_address")
+	require.NoError(t, w.api.Client.Update(context.Background(), pod))
+	eip := w.eip("e", func(s *netv1.ElasticIPSpec) { s.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"} })
+	w.reconcile(eip)
+
+	requireReady(t, eip)
+	require.Equal(t, []netapi.NAT{w.nat("10.0.1.5", "192.0.2.10", "web")}, w.nats(eip))
+}
+
+func TestPodOnASwitchOfAnotherNamespace(t *testing.T) {
+	w := newWorld(t)
+	other := w.api.Namespace(t)
+	record := netv1.RecordName(other, "s")
+	subnet := netapitest.Subnet(other, "s", "n", "172.16.5.0/24")
+	w.api.Create(t, subnet, &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: record, Labels: map[string]string{
+		netv1.LabelOwnerKind: "Subnet", netv1.LabelOwnerNamespace: other, netv1.LabelOwnerName: "s", netv1.LabelOwnerUID: "u",
+	}}, Spec: fabricv1.SubnetSpec{Vpc: netv1.RecordName(other, "n"), CIDRBlock: "172.16.5.0/24"}})
+	router := netv1.RecordName(other, "n")
+	w.api.Create(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}})
+	require.NoError(t, w.f.OVN.CreateLogicalRouter(router))
+	w.routerPort(router, w.pool)
+	// Fabric writes the record again from the annotations when it starts, so the record
+	// of a pod of this namespace may name that switch.
+	w.ipRecord("web", w.ns, record, "172.16.5.5")
+	require.NoError(t, w.api.Client.Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: w.ns, Name: "web", Annotations: map[string]string{"fabric.cloudyfolks.io/allocated": "true"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
+	}))
+	eip := w.eip("e", func(s *netv1.ElasticIPSpec) { s.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"} })
+	w.reconcile(eip)
+	requireCondition(t, eip, netv1.ConditionAccepted, netv1.ReasonNotPermitted)
+	require.Empty(t, w.nats(eip))
+
+	// A Subnet that is shared with the namespace is fine.
+	require.NoError(t, w.api.Client.Get(context.Background(), client.ObjectKeyFromObject(subnet), subnet))
+	subnet.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll
+	require.NoError(t, w.api.Client.Update(context.Background(), subnet))
+	w.reconcile(eip)
+	requireReady(t, eip)
+	require.Equal(t, router, w.nats(eip)[0].Router)
+}
+
+func TestRestoreBeforeTheExternalNetworkHasAStatus(t *testing.T) {
+	w := newWorld(t)
+	name := w.ns + "-adopted"
+	extnet := netapitest.ExternalNetwork(name, "pn", "192.0.2.0/24", "192.0.2.1")
+	extnet.Annotations = map[string]string{netv1.AnnotationRecordName: w.pool}
+	w.api.Create(t, extnet)
+	eip := w.eip("e", func(s *netv1.ElasticIPSpec) { s.ExternalNetworkRef.Name = name })
+	eip.Status.ExternalNetwork, eip.Status.Addresses = name, []string{"192.0.2.50"}
+	require.NoError(t, w.api.Client.Status().Update(context.Background(), eip))
+
+	claims, err := restore(context.Background(), w.api.Client)
+	require.NoError(t, err)
+	require.Contains(t, claims, netapi.Claim{Pool: w.pool, Key: "ElasticIP/" + w.ns + "/e", Addresses: []string{"192.0.2.50"}})
+}
+
 func TestVirtualMachineTarget(t *testing.T) {
 	w := newWorld(t)
 	eip := w.eip("e", func(s *netv1.ElasticIPSpec) {
@@ -387,8 +476,7 @@ func TestUsedBy(t *testing.T) {
 	require.Equal(t, []netv1.KindName{{Kind: "InternetGateway", Name: "gw"}, {Kind: "LoadBalancer", Name: "lb"}}, eip.Status.UsedBy)
 
 	// A target cannot take an address that a gateway or a balancer serves already.
-	netapi.Ready(&gateway.Status.Status, gateway.Generation)
-	require.NoError(t, w.api.Client.Status().Update(context.Background(), gateway))
+	w.ready(gateway)
 	eip.Spec.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"}
 	require.NoError(t, w.api.Client.Update(context.Background(), eip))
 	w.reconcile(eip)
@@ -403,8 +491,7 @@ func TestTargetThatIsLiveStays(t *testing.T) {
 	w.reconcile(eip)
 	gateway := netapitest.InternetGateway(w.ns, "gw", "n", "e")
 	w.api.Create(t, gateway)
-	netapi.Ready(&gateway.Status.Status, gateway.Generation)
-	require.NoError(t, w.api.Client.Status().Update(context.Background(), gateway))
+	w.ready(gateway)
 	w.reconcile(eip)
 	requireReady(t, eip)
 	require.Len(t, w.nats(eip), 1)
@@ -448,13 +535,49 @@ func TestPortForwards(t *testing.T) {
 func TestPortForwardsAndAGatewayOfAnotherNetwork(t *testing.T) {
 	w := newWorld(t)
 	w.pod("web", "10.0.1.5")
-	w.api.Create(t, netapitest.Network(w.ns, "other", "10.1.0.0/16"), netapitest.InternetGateway(w.ns, "gw", "other", "e"))
+	gateway := netapitest.InternetGateway(w.ns, "gw", "other", "e")
+	w.api.Create(t, netapitest.Network(w.ns, "other", "10.1.0.0/16"), gateway)
+	w.ready(gateway)
 	eip := w.eip("e", func(s *netv1.ElasticIPSpec) {
 		s.PortForwards = []netv1.PortForward{{Protocol: netv1.ProtocolTCP, Port: 22, Target: netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"}}}
 	})
 	w.reconcile(eip)
 	requireCondition(t, eip, netv1.ConditionAccepted, netv1.ReasonConflict)
 	require.Empty(t, w.forwards)
+}
+
+func TestLivePortForwardsStayBesideALaterGateway(t *testing.T) {
+	for _, row := range []string{"own", "engine"} {
+		t.Run(row, func(t *testing.T) {
+			w := newWorld(t)
+			w.pod("web", "10.0.1.5")
+			eip := w.eip("e", func(s *netv1.ElasticIPSpec) {
+				s.PortForwards = []netv1.PortForward{{Protocol: netv1.ProtocolTCP, Port: 22, Target: netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"}}}
+			})
+			gateway := netapitest.InternetGateway(w.ns, "gw", "other", "e")
+			w.api.Create(t, netapitest.Network(w.ns, "other", "10.1.0.0/16"), gateway)
+			// A gateway that is not ready takes nothing away.
+			w.reconcile(eip)
+			requireReady(t, eip)
+
+			require.NoError(t, w.f.OVN.CreateLoadBalancer("lb", "tcp"))
+			require.NoError(t, w.f.OVN.LoadBalancerAddVip("lb", "192.0.2.10:22", "10.0.1.5:22"))
+			require.NoError(t, w.f.OVN.LogicalRouterUpdateLoadBalancers(w.network, "insert", "lb"))
+			if row == "own" {
+				// The row that the library of the port forwards writes.
+				lb, err := w.f.OVN.GetLoadBalancer("lb", false)
+				require.NoError(t, err)
+				lb.ExternalIDs = w.owner(eip).ExternalIDs(netapi.WriterPortForward)
+				ops, err := w.f.OVN.Where(lb).Update(lb, &lb.ExternalIDs)
+				require.NoError(t, err)
+				require.NoError(t, w.f.OVN.Transact("lb-owner", ops))
+			}
+			w.ready(gateway)
+			w.reconcile(eip)
+			requireReady(t, eip)
+			require.Len(t, w.forwards[w.owner(eip)], 1)
+		})
+	}
 }
 
 func TestPortForwardsTakeOverTheRulesOfTheEngine(t *testing.T) {

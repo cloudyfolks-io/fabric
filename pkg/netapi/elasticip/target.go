@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	vmNameLabel        = "vm.kubevirt.io/name"
-	ipAnnotationSuffix = ".cloudyfolks.io/ip_address"
+	vmNameLabel               = "vm.kubevirt.io/name"
+	allocatedAnnotationSuffix = ".cloudyfolks.io/allocated"
 )
 
 // endpoint is one private address of a workload.
@@ -59,7 +59,7 @@ func (r *reconciler) podEndpoints(ctx context.Context, namespace string, ref net
 	if terminated(pod) {
 		return nil, pending("the Pod %s has ended", ref.Name)
 	}
-	return interfaceOf(pod, record)
+	return r.interfaceOf(ctx, pod, record)
 }
 
 // vmEndpoints takes the newest pod that has an address. During a migration both pods of
@@ -87,9 +87,12 @@ func (r *reconciler) vmEndpoints(ctx context.Context, namespace string, ref netv
 		if terminated(&pods.Items[i]) {
 			continue
 		}
-		endpoints, err := interfaceOf(&pods.Items[i], record)
+		endpoints, err := r.interfaceOf(ctx, &pods.Items[i], record)
 		if err == nil {
 			return endpoints, nil
+		}
+		if !isProblem(err) {
+			return nil, err
 		}
 		problem = err
 	}
@@ -112,46 +115,103 @@ func (r *reconciler) switchOf(ctx context.Context, namespace string, ref *netv1.
 	return netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName), nil
 }
 
-// interfaceOf reads the interface of the pod on the switch. Without a switch it is the
+// interfaceOf finds the interface of the pod on the switch. Without a switch it is the
 // default one, or the only one that is on a router.
-func interfaceOf(pod *corev1.Pod, record string) ([]endpoint, error) {
-	annotation := func(template, provider string) string {
-		return pod.Annotations[strings.Replace(template, "%s", provider, 1)]
-	}
-	var providers []string
-	for key := range pod.Annotations {
-		provider, found := strings.CutSuffix(key, ipAnnotationSuffix)
-		if found && annotation(util.AllocatedAnnotationTemplate, provider) == "true" &&
-			annotation(util.LogicalRouterAnnotationTemplate, provider) != "" &&
-			(record == "" || annotation(util.LogicalSwitchAnnotationTemplate, provider) == record) {
-			providers = append(providers, provider)
+//
+// Whoever may patch a pod can write any router and address into its annotations, so they
+// only name the interfaces. The rest comes from the IP record, which only Fabric writes.
+func (r *reconciler) interfaceOf(ctx context.Context, pod *corev1.Pod, record string) ([]endpoint, error) {
+	found := map[string]iface{}
+	for key, value := range pod.Annotations {
+		provider, ok := strings.CutSuffix(key, allocatedAnnotationSuffix)
+		if !ok || value != "true" {
+			continue
+		}
+		i, ok, err := r.interfaceRecord(ctx, pod, provider)
+		if err != nil {
+			return nil, err
+		}
+		if ok && (record == "" || i.subnet.Name == record) {
+			found[provider] = i
 		}
 	}
-	if slices.Contains(providers, util.OvnProvider) {
-		providers = []string{util.OvnProvider}
+	if i, ok := found[util.OvnProvider]; ok {
+		found = map[string]iface{util.OvnProvider: i}
 	}
 	switch {
-	case len(providers) == 0:
+	case len(found) == 0:
 		return nil, pending("the pod %s has no address yet", pod.Name)
-	case len(providers) > 1:
+	case len(found) > 1:
 		return nil, refusal(netv1.ReasonInvalid, "the pod %s has several interfaces, set subnetRef", pod.Name)
 	}
-	provider := providers[0]
-	name := cmp.Or(annotation(util.VMAnnotationTemplate, provider), pod.Name)
+	var i iface
+	for _, only := range found {
+		i = only
+	}
+	if err := r.mayUse(ctx, pod.Namespace, i.subnet); err != nil {
+		return nil, err
+	}
 	var out []endpoint
-	for value := range strings.SplitSeq(annotation(util.IPAddressAnnotationTemplate, provider), ",") {
+	for value := range strings.SplitSeq(i.ip.Spec.IPAddress, ",") {
 		ip, err := netip.ParseAddr(value)
 		if err != nil {
 			return nil, pending("the pod %s has no address yet", pod.Name)
 		}
-		out = append(out, endpoint{
-			router: annotation(util.LogicalRouterAnnotationTemplate, provider),
-			ip:     ip,
-			mac:    annotation(util.MacAddressAnnotationTemplate, provider),
-			port:   ovs.PodNameToPortName(name, pod.Namespace, provider),
-		})
+		out = append(out, endpoint{router: i.subnet.Spec.Vpc, ip: ip, mac: i.ip.Spec.MacAddress, port: i.ip.Name})
 	}
 	return out, nil
+}
+
+// iface is what the engine records about an interface of a pod.
+type iface struct {
+	ip     *fabricv1.IP
+	subnet *fabricv1.Subnet
+}
+
+// interfaceRecord returns the records of the interface of a provider, if it is on a router.
+func (r *reconciler) interfaceRecord(ctx context.Context, pod *corev1.Pod, provider string) (iface, bool, error) {
+	name := cmp.Or(pod.Annotations[strings.Replace(util.VMAnnotationTemplate, "%s", provider, 1)], pod.Name)
+	ip := &fabricv1.IP{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: ovs.PodNameToPortName(name, pod.Namespace, provider)}, ip); err != nil {
+		return iface{}, false, client.IgnoreNotFound(err)
+	}
+	// Names with dots can make the port name of another namespace.
+	if ip.Spec.Namespace != pod.Namespace || ip.Spec.PodName != name {
+		return iface{}, false, nil
+	}
+	subnet := &fabricv1.Subnet{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: ip.Spec.Subnet}, subnet); err != nil {
+		return iface{}, false, client.IgnoreNotFound(err)
+	}
+	onRouter := subnet.Spec.Vpc != "" && (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection)
+	return iface{ip: ip, subnet: subnet}, onRouter, nil
+}
+
+// mayUse refuses a switch that is not the record of a Subnet that the namespace may attach to.
+func (r *reconciler) mayUse(ctx context.Context, namespace string, record *fabricv1.Subnet) error {
+	denied := refusal(netv1.ReasonNotPermitted, "the namespace %s may not use the switch %s", namespace, record.Name)
+	l := record.Labels
+	if l[netv1.LabelOwnerKind] != "Subnet" {
+		return denied
+	}
+	subnet := &netv1.Subnet{}
+	if err := r.client.Get(ctx, types.NamespacedName{Namespace: l[netv1.LabelOwnerNamespace], Name: l[netv1.LabelOwnerName]}, subnet); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return denied
+		}
+		return err
+	}
+	if netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName) != record.Name {
+		return denied
+	}
+	permitted, err := netapi.MayAttach(ctx, r.client, r.deps.Config(), namespace, subnet)
+	if err != nil {
+		return err
+	}
+	if !permitted {
+		return denied
+	}
+	return nil
 }
 
 func (r *reconciler) privateIPEndpoints(ctx context.Context, namespace, name string) ([]endpoint, error) {
