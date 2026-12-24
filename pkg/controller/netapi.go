@@ -21,6 +21,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/all"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/routerports"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // publicAPI is what the pod handlers need of the public network API.
@@ -36,15 +37,16 @@ func (c *Controller) networkClientConfig() *rest.Config {
 	return cfg
 }
 
-// networkAddresses shares the addresses of the OvnEips and Vips that public objects take over.
-func (c *Controller) networkAddresses() netapi.Addresses {
+// networkAddresses shares the addresses of the OvnEips and Vips that public objects take
+// over. The OvnEips of router and switch ports are never taken over.
+func (c *Controller) networkAddresses(reader client.Reader) netapi.Addresses {
 	return addresses.New(c.ipam, addresses.Replaces(func(holder string) bool {
-		if _, err := c.ovnEipsLister.Get(holder); err == nil {
-			return true
+		if eip, err := c.ovnEipsLister.Get(holder); err == nil {
+			return eip.Spec.Type != util.OvnEipTypeLRP && eip.Spec.Type != util.OvnEipTypeLSP
 		}
 		_, err := c.virtualIpsLister.Get(holder)
 		return err == nil
-	}))
+	}, reader, netapi.Restorers()...))
 }
 
 // networkProgrammer writes the NAT and load balancer rows of public objects.
@@ -70,7 +72,7 @@ func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create the client of the network API: %w", err)
 	}
-	return addresses.Restore(ctx, reader, c.networkAddresses(), restorers)
+	return addresses.Restore(ctx, reader, c.networkAddresses(reader), restorers)
 }
 
 // startNetworkAPI runs the controllers of the public network API. Without a
@@ -107,7 +109,7 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 	added, err := all.Setup(mgr, &netapi.Deps{
 		NB:           c.OVNNbClient,
 		Program:      c.networkProgrammer(config),
-		Addresses:    c.networkAddresses(),
+		Addresses:    c.networkAddresses(reader),
 		Router:       routerports.New(c.OVNNbClient, c.ipam),
 		GatewayNodes: netapi.GatewayNodes,
 		Config:       config,

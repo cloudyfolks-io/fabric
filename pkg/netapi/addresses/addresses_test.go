@@ -73,7 +73,8 @@ func TestClaimSharesTheAddressOfAReplacedObject(t *testing.T) {
 	require.NoError(t, err)
 	_, _, _, err = i.GetStaticAddress("tenant/pod", "pod.tenant", "203.0.113.4", nil, pool, true)
 	require.NoError(t, err)
-	a := New(i, Replaces(func(holder string) bool { return holder == "eip-web" }))
+	a := New(i, Replaces(func(holder string) bool { return holder == "eip-web" }, nil,
+		inStatus("ElasticIP/a/web", "203.0.113.3"), inStatus("ElasticIP/a/pod", "203.0.113.4")))
 	ctx := context.Background()
 
 	got, err := a.Claim(ctx, netapi.Claim{Pool: pool, Key: "ElasticIP/a/web", Addresses: []string{"203.0.113.3"}, MAC: mac})
@@ -88,6 +89,68 @@ func TestClaimSharesTheAddressOfAReplacedObject(t *testing.T) {
 	i.ReleaseAddressByPod("eip-web", pool)
 	_, err = a.Claim(ctx, netapi.Claim{Pool: pool, Key: "ElasticIP/a/two", Addresses: []string{"203.0.113.3"}})
 	require.Equal(t, netv1.ReasonAddressInUse, refusal(t, err))
+}
+
+// inStatus is a restorer for one object that holds one address in its status.
+func inStatus(key, address string) netapi.Restorer {
+	return func(context.Context, client.Reader) ([]netapi.Claim, error) {
+		return []netapi.Claim{{Pool: pool, Key: key, Addresses: []string{address}}}, nil
+	}
+}
+
+// replacedEip holds 203.0.113.3 as an OvnEip of the code before the public objects.
+func replacedEip(t *testing.T) *ipam.IPAM {
+	t.Helper()
+	i := newIPAM(t)
+	mac := "00:00:5e:00:53:01"
+	_, _, _, err := i.GetStaticAddress("eip-web", "eip-web", "203.0.113.3", &mac, pool, true)
+	require.NoError(t, err)
+	return i
+}
+
+func isEip(holder string) bool { return holder == "eip-web" }
+
+func TestClaimSharesOnlyWithTheObjectWhoseStatusHoldsTheAddress(t *testing.T) {
+	a := New(replacedEip(t), Replaces(isEip, nil, inStatus("ElasticIP/a/web", "203.0.113.3")))
+	ctx := context.Background()
+
+	// The spec of a tenant names the address of somebody else.
+	_, err := a.Claim(ctx, netapi.Claim{Pool: pool, Key: "ElasticIP/b/web", Addresses: []string{"203.0.113.3"}})
+	require.Equal(t, netv1.ReasonAddressInUse, refusal(t, err))
+
+	_, err = a.Claim(ctx, netapi.Claim{Pool: pool, Key: "ElasticIP/a/web", Addresses: []string{"203.0.113.3"}})
+	require.NoError(t, err)
+}
+
+func TestClaimDoesNotShareWhenTheStatusCannotBeRead(t *testing.T) {
+	failing := func(context.Context, client.Reader) ([]netapi.Claim, error) { return nil, errors.New("no API") }
+	a := New(replacedEip(t), Replaces(isEip, nil, failing))
+
+	_, err := a.Claim(context.Background(), netapi.Claim{Pool: pool, Key: "ElasticIP/a/web", Addresses: []string{"203.0.113.3"}})
+	require.ErrorContains(t, err, "no API")
+}
+
+func TestRestoreSharesWithAReplacedObject(t *testing.T) {
+	i := replacedEip(t)
+	a := New(i, Replaces(isEip, nil))
+	require.NoError(t, Restore(context.Background(), nil, a, []netapi.Restorer{inStatus("ElasticIP/a/web", "203.0.113.3")}))
+
+	i.ReleaseAddressByPod("eip-web", pool)
+	require.True(t, i.ContainAddress("203.0.113.3"))
+}
+
+func TestReleaseOfASharedClaimForgetsItsKey(t *testing.T) {
+	i := replacedEip(t)
+	a := New(i, Replaces(isEip, nil, inStatus("ElasticIP/a/web", "203.0.113.3")))
+	ctx := context.Background()
+	_, err := a.Claim(ctx, netapi.Claim{Pool: pool, Key: "ElasticIP/a/web", Addresses: []string{"203.0.113.3"}})
+	require.NoError(t, err)
+	a.Release(pool, "ElasticIP/a/web")
+
+	// The object comes again under the same name, without an address.
+	got, err := a.Claim(ctx, netapi.Claim{Pool: pool, Key: "ElasticIP/a/web"})
+	require.NoError(t, err)
+	require.NotEqual(t, []string{"203.0.113.3"}, got.Addresses)
 }
 
 func TestRestoreGoesOnAfterARefusedClaim(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -17,8 +18,10 @@ import (
 )
 
 type addresses struct {
-	ipam     *ipam.IPAM
-	replaced func(holder string) bool
+	ipam      *ipam.IPAM
+	replaced  func(holder string) bool
+	reader    client.Reader
+	restorers []netapi.Restorer
 }
 
 // Option changes the Addresses.
@@ -26,8 +29,10 @@ type Option func(*addresses)
 
 // Replaces names the holders of IPAM that public objects take over, such as an OvnEip. A
 // claim of an address they hold shares it, so the address stays when the holder goes.
-func Replaces(replaced func(holder string) bool) Option {
-	return func(a *addresses) { a.replaced = replaced }
+// Only an object whose status holds the address already, as the restorers read it, may
+// share it: a tenant writes the spec and so can ask for any address, never the status.
+func Replaces(replaced func(holder string) bool, reader client.Reader, restorers ...netapi.Restorer) Option {
+	return func(a *addresses) { a.replaced, a.reader, a.restorers = replaced, reader, restorers }
 }
 
 // New returns the Addresses over the IPAM.
@@ -39,7 +44,12 @@ func New(i *ipam.IPAM, options ...Option) netapi.Addresses {
 	return a
 }
 
-func (a *addresses) Claim(_ context.Context, c netapi.Claim) (netapi.Claim, error) {
+func (a *addresses) Claim(ctx context.Context, c netapi.Claim) (netapi.Claim, error) {
+	return a.claim(c, func(address string) (bool, error) { return a.recorded(ctx, c, address) })
+}
+
+// claim is Claim with recorded to say whether the status of the object holds an address.
+func (a *addresses) claim(c netapi.Claim, recorded func(string) (bool, error)) (netapi.Claim, error) {
 	var mac *string
 	if c.MAC != "" {
 		mac = &c.MAC
@@ -51,7 +61,7 @@ func (a *addresses) Claim(_ context.Context, c netapi.Claim) (netapi.Claim, erro
 		v4, v6, gotMAC, err = a.ipam.GetRandomAddress(c.Key, c.Key, mac, c.Pool, "", nil, true)
 	} else {
 		var shared bool
-		if shared, err = a.sharesWithReplaced(c); err != nil {
+		if shared, err = a.sharesWithReplaced(c, recorded); err != nil {
 			return netapi.Claim{}, err
 		}
 		v4, v6, gotMAC, err = a.ipam.GetStaticAddress(c.Key, c.Key, strings.Join(c.Addresses, ","), mac, c.Pool, !shared)
@@ -67,7 +77,7 @@ func (a *addresses) Claim(_ context.Context, c netapi.Claim) (netapi.Claim, erro
 
 // sharesWithReplaced says whether an address of the claim is held only by objects that the
 // claim replaces. IPAM then must not check for a conflict.
-func (a *addresses) sharesWithReplaced(c netapi.Claim) (bool, error) {
+func (a *addresses) sharesWithReplaced(c netapi.Claim, recorded func(string) (bool, error)) (bool, error) {
 	shared := false
 	for _, address := range c.Addresses {
 		holders, ok := a.ipam.IsIPAssignedToOtherPod(address, c.Pool, c.Key)
@@ -76,12 +86,45 @@ func (a *addresses) sharesWithReplaced(c netapi.Claim) (bool, error) {
 		}
 		for holder := range strings.SplitSeq(holders, ",") {
 			if !a.replaced(holder) {
-				return false, &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: address + " is held by " + holder}
+				return false, heldBy(address, holder)
 			}
+		}
+		own, err := recorded(address)
+		if err != nil {
+			return false, err
+		}
+		if !own {
+			return false, heldBy(address, holders)
 		}
 		shared = true
 	}
 	return shared, nil
+}
+
+func heldBy(address, holder string) error {
+	return &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: address + " is held by " + holder}
+}
+
+// recorded says whether the status of the object of the claim holds the address.
+func (a *addresses) recorded(ctx context.Context, c netapi.Claim, address string) (bool, error) {
+	for _, restore := range a.restorers {
+		claims, err := restore(ctx, a.reader)
+		if err != nil {
+			return false, fmt.Errorf("read address claims: %w", err)
+		}
+		for _, held := range claims {
+			if held.Key == c.Key && held.Pool == c.Pool && slices.ContainsFunc(held.Addresses, func(h string) bool { return sameAddress(h, address) }) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func sameAddress(a, b string) bool {
+	x, errX := netip.ParseAddr(a)
+	y, errY := netip.ParseAddr(b)
+	return errX == nil && errY == nil && x == y
 }
 
 func claimError(c netapi.Claim, err error) error {
@@ -110,13 +153,20 @@ func (a *addresses) Release(pool, key string) {
 // Restore takes every claim that the restorers return. A claim that IPAM refuses is logged
 // and left out: it must not keep the controller from starting.
 func Restore(ctx context.Context, reader client.Reader, a netapi.Addresses, restorers []netapi.Restorer) error {
+	take := a.Claim
+	if own, ok := a.(*addresses); ok {
+		// The claims come from the status, so nothing has to be read again.
+		take = func(_ context.Context, c netapi.Claim) (netapi.Claim, error) {
+			return own.claim(c, func(string) (bool, error) { return true, nil })
+		}
+	}
 	for _, restore := range restorers {
 		claims, err := restore(ctx, reader)
 		if err != nil {
 			return fmt.Errorf("read address claims: %w", err)
 		}
 		for _, claim := range claims {
-			if _, err := a.Claim(ctx, claim); err != nil {
+			if _, err := take(ctx, claim); err != nil {
 				klog.Errorf("failed to restore claim %s of pool %s: %v", claim.Key, claim.Pool, err)
 			}
 		}
