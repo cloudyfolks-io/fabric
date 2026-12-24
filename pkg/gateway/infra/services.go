@@ -26,7 +26,8 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-// fieldOwner is the field manager of the Services. What others write into them stays.
+// fieldOwner is the field manager of the Services. What others write into them stays, except
+// a port that no listener has.
 const fieldOwner = "fabric-gateway"
 
 // Apply makes the Services of the Gateways and adds their addresses to the statuses. The
@@ -129,11 +130,12 @@ func applyService(ctx context.Context, c client.Client, gw *gwv1.Gateway, listen
 	spec := corev1apply.ServiceSpec().
 		WithType(corev1.ServiceTypeLoadBalancer).
 		WithExternalTrafficPolicy(corev1.ServiceExternalTrafficPolicyLocal).
+		WithIPFamilyPolicy(corev1.IPFamilyPolicyPreferDualStack).
 		WithSelector(map[string]string{"app.kubernetes.io/name": gatewayapi.EnvoyAppLabel})
 	slices.SortFunc(listeners, func(a, b ir.Listener) int { return cmp.Compare(a.Port, b.Port) })
 	for _, l := range listeners {
 		spec.WithPorts(corev1apply.ServicePort().
-			WithName(fmt.Sprintf("p%d", l.Port)).
+			WithName(portName(l)).
 			WithProtocol(corev1.ProtocolTCP).
 			WithPort(l.Port).
 			WithTargetPort(intstr.FromInt32(l.Bind)))
@@ -162,6 +164,8 @@ func applyService(ctx context.Context, c client.Client, gw *gwv1.Gateway, listen
 			if err := client.IgnoreNotFound(c.Delete(ctx, existing)); err != nil {
 				return nil, err
 			}
+		} else if err := dropPorts(ctx, c, existing, listeners); err != nil {
+			return nil, fmt.Errorf("remove the ports without a listener: %w", err)
 		}
 	}
 
@@ -184,6 +188,30 @@ func applyService(ctx context.Context, c client.Client, gw *gwv1.Gateway, listen
 	}
 	return applied, nil
 }
+
+// dropPorts leaves a Service that has a port without a listener with the ports of the
+// listeners only. An apply keeps the ports that others wrote, and it fails when one of them
+// has no name or the name of a port of ours, so this comes first.
+func dropPorts(ctx context.Context, c client.Client, service *corev1.Service, listeners []ir.Listener) error {
+	served := func(p corev1.ServicePort) bool {
+		return p.Protocol == corev1.ProtocolTCP && slices.ContainsFunc(listeners, func(l ir.Listener) bool { return l.Port == p.Port })
+	}
+	if !slices.ContainsFunc(service.Spec.Ports, func(p corev1.ServicePort) bool { return !served(p) }) {
+		return nil
+	}
+	next := service.DeepCopy()
+	next.Spec.Ports = nil
+	for _, l := range listeners {
+		port := corev1.ServicePort{Name: portName(l), Protocol: corev1.ProtocolTCP, Port: l.Port, TargetPort: intstr.FromInt32(l.Bind)}
+		if i := slices.IndexFunc(service.Spec.Ports, func(p corev1.ServicePort) bool { return served(p) && p.Port == l.Port }); i >= 0 {
+			port.NodePort = service.Spec.Ports[i].NodePort
+		}
+		next.Spec.Ports = append(next.Spec.Ports, port)
+	}
+	return c.Patch(ctx, next, client.MergeFrom(service), client.FieldOwner(fieldOwner))
+}
+
+func portName(l ir.Listener) string { return fmt.Sprintf("p%d", l.Port) }
 
 // setStatus adds the addresses of the Service to the status. A Gateway without an address,
 // or without the one that it asks for, is not programmed.

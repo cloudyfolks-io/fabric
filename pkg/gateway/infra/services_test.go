@@ -115,6 +115,8 @@ func TestApplyCreatesTheServiceOfAGateway(t *testing.T) {
 	s := service(t, api, gw)
 	assert.Equal(t, corev1.ServiceTypeLoadBalancer, s.Spec.Type)
 	assert.Equal(t, corev1.ServiceExternalTrafficPolicyLocal, s.Spec.ExternalTrafficPolicy)
+	require.NotNil(t, s.Spec.IPFamilyPolicy)
+	assert.Equal(t, corev1.IPFamilyPolicyPreferDualStack, *s.Spec.IPFamilyPolicy)
 	assert.Equal(t, map[string]string{"app.kubernetes.io/name": gatewayapi.EnvoyAppLabel}, s.Spec.Selector)
 	assert.Equal(t, map[int32]int32{80: 10000, 443: 10001}, ports(s))
 	assert.Equal(t, "edge", s.Labels["tier"])
@@ -214,23 +216,44 @@ func TestApplyMakesTheServiceAgainForAnotherClass(t *testing.T) {
 }
 
 func TestApplyTakesOverAServiceThatNamesTheGateway(t *testing.T) {
-	api := start(t)
-	gw := newGateway("team", "public")
-	existing := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: gatewayapi.Namespace, Name: "by-hand", Labels: map[string]string{gatewayapi.ManagedByLabel: "team.public"}},
-		Spec: corev1.ServiceSpec{
-			Type:  corev1.ServiceTypeLoadBalancer,
-			Ports: []corev1.ServicePort{{Name: "p80", Port: 80, TargetPort: intstr.FromInt32(10007)}},
+	// A Service that somebody else wrote keeps no port of its own.
+	for name, ports := range map[string][]corev1.ServicePort{
+		"with a port too many": {
+			{Name: "p80", Port: 80, TargetPort: intstr.FromInt32(10007)},
+			{Name: "p443", Port: 443, TargetPort: intstr.FromInt32(443)},
 		},
+		"with one port without a name": {{Port: 8080}},
+		"with the name of the port on another number": {{Name: "p80", Port: 8080}},
+		"with the number of the port for UDP": {
+			{Name: "p80", Port: 80, TargetPort: intstr.FromInt32(10007)},
+			{Name: "quic", Port: 80, Protocol: corev1.ProtocolUDP},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := start(t)
+			gw := newGateway("team", "public")
+			existing := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: gatewayapi.Namespace, Name: "by-hand", Labels: map[string]string{gatewayapi.ManagedByLabel: "team.public"}},
+				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, Ports: ports},
+			}
+			api.Create(t, existing)
+
+			apply(t, api, []gwv1.Gateway{gw}, []ir.Listener{listener(gw, 80, 10007)})
+
+			s := service(t, api, gw)
+			assert.Equal(t, "by-hand", s.Name)
+			assert.Equal(t, existing.Spec.ClusterIP, s.Spec.ClusterIP)
+			assert.Equal(t, corev1.ServiceExternalTrafficPolicyLocal, s.Spec.ExternalTrafficPolicy)
+			require.Len(t, s.Spec.Ports, 1)
+			assert.Equal(t, corev1.ProtocolTCP, s.Spec.Ports[0].Protocol)
+			assert.EqualValues(t, 80, s.Spec.Ports[0].Port)
+			assert.EqualValues(t, 10007, s.Spec.Ports[0].TargetPort.IntVal)
+			// The node port of a port that stays does not move.
+			if ports[0].Port == 80 {
+				assert.Equal(t, existing.Spec.Ports[0].NodePort, s.Spec.Ports[0].NodePort)
+			}
+		})
 	}
-	api.Create(t, existing)
-
-	apply(t, api, []gwv1.Gateway{gw}, []ir.Listener{listener(gw, 80, 10007)})
-
-	s := service(t, api, gw)
-	assert.Equal(t, "by-hand", s.Name)
-	assert.Equal(t, existing.Spec.ClusterIP, s.Spec.ClusterIP)
-	assert.Equal(t, corev1.ServiceExternalTrafficPolicyLocal, s.Spec.ExternalTrafficPolicy)
 }
 
 func TestApplyRemovesOnlyTheServicesOfGatewaysThatAreGone(t *testing.T) {
