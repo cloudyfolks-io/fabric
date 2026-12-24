@@ -702,14 +702,17 @@ func (c *Controller) reconcileVpcBfdLRP(vpc *fabricv1.Vpc) (string, []string, er
 		chassis, err := c.OVNSbClient.GetChassisByHost(node.Name)
 		if err != nil {
 			chassisErr = fmt.Errorf("failed to get chassis of node %s: %w", node.Name, err)
-			klog.Warning(chassisErr)
+			klog.Error(chassisErr)
+			// a selector names the members, without one another node takes the place
+			if vpc.Spec.BFDPort.NodeSelector != nil {
+				return portName, nil, chassisErr
+			}
 			continue
 		}
 		chassisNames = append(chassisNames, chassis.Name)
 		nodeNames = append(nodeNames, node.Name)
 	}
-	if len(chassisNames) < chassisCount {
-		klog.Error(chassisErr)
+	if len(chassisNames) == 0 && chassisErr != nil {
 		return portName, nil, chassisErr
 	}
 
