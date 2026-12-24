@@ -1,6 +1,7 @@
 package loadbalancer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,13 +11,17 @@ import (
 	"strconv"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -25,6 +30,10 @@ import (
 
 // The southbound database has the state of the health checks and nothing watches it.
 const healthPeriod = 10 * time.Second
+
+// The programmer reads the whole database for each balancer, so one must not queue behind
+// all the others.
+const workers = 4
 
 // targets are the backends of one listener.
 type targets struct {
@@ -39,6 +48,9 @@ type frontend struct {
 	Router string
 	// ExternalNetwork is the ExternalNetwork of a public address.
 	ExternalNetwork string
+	// Listeners are those that may have a public address, Conflict is why others may not.
+	Listeners []netv1.Listener
+	Conflict  error
 }
 
 // parts are what the controller takes from the targets and the internal frontend.
@@ -90,8 +102,14 @@ func add(mgr manager.Manager, d *netapi.Deps, p parts) error {
 			ref := lb.Spec.Frontend.ElasticIPRef
 			return lb.Namespace == changed.GetNamespace() && ref != nil && ref.Name == changed.GetName()
 		})).
-		Watches(&netv1.Network{}, r.enqueue(allBalancers)).
-		Watches(&netv1.Subnet{}, r.enqueue(allBalancers))
+		Watches(&netv1.Network{}, r.enqueue(allBalancers), changedIn(func(n *netv1.Network) []any {
+			return []any{n.Status.OVNName, n.Status.Subnets, n.Status.ExternalAddresses, n.Status.Conditions}
+		})).
+		// The address counts of a Subnet change with every pod.
+		Watches(&netv1.Subnet{}, r.enqueue(allBalancers), changedIn(func(s *netv1.Subnet) []any {
+			return []any{s.Spec.NetworkRef, s.Status.OVNName, s.Status.Conditions}
+		})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: workers})
 	if p.watch != nil {
 		p.watch(b)
 	}
@@ -99,6 +117,15 @@ func add(mgr manager.Manager, d *netapi.Deps, p parts) error {
 }
 
 func allBalancers(client.Object, *netv1.LoadBalancer) bool { return true }
+
+// changedIn passes the updates that change what a balancer reads of an object.
+func changedIn[T client.Object](read func(T) []any) builder.WatchesOption {
+	return builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		before, ok := e.ObjectOld.(T)
+		after, also := e.ObjectNew.(T)
+		return !ok || !also || !equality.Semantic.DeepEqual(read(before), read(after))
+	}})
+}
 
 func (r *reconciler) enqueue(affects func(client.Object, *netv1.LoadBalancer) bool) handler.EventHandler {
 	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, changed client.Object) []reconcile.Request {
@@ -127,17 +154,18 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.client.Get(ctx, req.NamespacedName, lb); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	dry := r.deps.Config().DryRun
 	if !lb.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.finalize(ctx, lb)
+		return r.finalize(ctx, lb, dry)
 	}
-	if controllerutil.AddFinalizer(lb, netv1.Finalizer) {
+	if !dry && controllerutil.AddFinalizer(lb, netv1.Finalizer) {
 		if err := r.client.Update(ctx, lb); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
 	before := lb.DeepCopy()
-	result, err := r.program(ctx, lb)
+	result, err := r.program(ctx, lb, dry)
 	// The internal frontend writes its claim to the status while it runs.
 	before.ResourceVersion = lb.ResourceVersion
 	var refusal *netapi.Refusal
@@ -145,32 +173,53 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	switch {
 	case errors.As(err, &refusal):
 		netapi.Refuse(&lb.Status.Status, lb.Generation, refusal.Reason, refusal.Message)
+		// An address becomes free without a change that is watched.
+		if refusal.Reason == netv1.ReasonAddressExhausted || refusal.Reason == netv1.ReasonAddressInUse {
+			result.RequeueAfter = healthPeriod
+		}
 	case errors.As(err, &wait):
 		netapi.Accept(&lb.Status.Status, lb.Generation)
 		netapi.NotReady(&lb.Status.Status, lb.Generation, wait.reason, wait.message)
+		// Not everything that is waited for is watched.
+		result.RequeueAfter = healthPeriod
 	case errors.Is(err, netapi.ErrNotBuilt):
 		netapi.Accept(&lb.Status.Status, lb.Generation)
 		netapi.NotReady(&lb.Status.Status, lb.Generation, netv1.ReasonNotProgrammed, err.Error())
 	case err != nil:
 		return ctrl.Result{}, err
+	case dry:
+		netapi.Accept(&lb.Status.Status, lb.Generation)
+		netapi.NotReady(&lb.Status.Status, lb.Generation, netv1.ReasonNotProgrammed, "dry run: nothing is written")
+	default:
+		netapi.Accept(&lb.Status.Status, lb.Generation)
+		netapi.Ready(&lb.Status.Status, lb.Generation)
+	}
+	// Nothing watches the end of the dry run.
+	if dry {
+		result.RequeueAfter = healthPeriod
 	}
 	return result, netapi.Publish(ctx, r.client, lb, before)
 }
 
-func (r *reconciler) finalize(ctx context.Context, lb *netv1.LoadBalancer) error {
+func (r *reconciler) finalize(ctx context.Context, lb *netv1.LoadBalancer, dry bool) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(lb, netv1.Finalizer) {
-		return nil
+		return ctrl.Result{}, nil
+	}
+	if dry {
+		before := lb.DeepCopy()
+		netapi.NotReady(&lb.Status.Status, lb.Generation, netv1.ReasonNotProgrammed, "dry run: the rows stay")
+		return ctrl.Result{RequeueAfter: healthPeriod}, netapi.Publish(ctx, r.client, lb, before)
 	}
 	if err := r.deps.Program.Remove(ctx, ownerOf(lb)); err != nil {
-		return err
+		return ctrl.Result{}, err
 	}
 	if lb.Spec.Frontend.Internal != nil && r.parts.release != nil {
 		if err := r.parts.release(ctx, r.client, r.deps, lb); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 	}
 	controllerutil.RemoveFinalizer(lb, netv1.Finalizer)
-	return client.IgnoreNotFound(r.client.Update(ctx, lb))
+	return ctrl.Result{}, client.IgnoreNotFound(r.client.Update(ctx, lb))
 }
 
 // withdraw takes the rows of a balancer that may not have its frontend.
@@ -186,12 +235,20 @@ func (r *reconciler) withdraw(ctx context.Context, lb *netv1.LoadBalancer, refus
 	return refusal
 }
 
-func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer) (ctrl.Result, error) {
+// program writes the rows and the status. A refusal can come with rows: those of the
+// listeners that it is not about.
+func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bool) (ctrl.Result, error) {
 	var front frontend
 	var err error
-	if lb.Spec.Frontend.ElasticIPRef != nil {
+	served := lb.DeepCopy()
+	switch {
+	case lb.Spec.Frontend.ElasticIPRef != nil:
 		front, err = r.public(ctx, lb)
-	} else {
+		served.Spec.Listeners = front.Listeners
+	case dry && lb.Status.Address == "":
+		// The internal frontend keeps a new address in the status.
+		return ctrl.Result{}, nil
+	default:
 		front.Addresses, front.Router, err = r.parts.internal(ctx, r.client, r.deps, lb)
 	}
 	if err != nil {
@@ -206,15 +263,16 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer) (ctrl.
 	}
 	lb.Status.Address = front.Addresses[0]
 
-	resolved, router, err := r.resolve(ctx, lb, front.Router)
+	resolved, router, problem, err := r.resolve(ctx, served, front.Router)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	problem = cmp.Or(front.Conflict, problem)
 	network, switches, err := r.place(ctx, router)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	rows, err := rowsOf(lb, front.Addresses, resolved, router, switches)
+	rows, err := rowsOf(served, front.Addresses, resolved, router, switches)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -222,7 +280,7 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer) (ctrl.
 		var refusal *netapi.Refusal
 		if errors.As(err, &refusal) {
 			// Another object has the address until it lets go of it.
-			return ctrl.Result{RequeueAfter: healthPeriod}, &pending{refusal.Reason, refusal.Message}
+			return ctrl.Result{}, &pending{refusal.Reason, refusal.Message}
 		}
 		return ctrl.Result{}, err
 	}
@@ -235,36 +293,46 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer) (ctrl.
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	lb.Status.Listeners = listenerStatus(lb, front.Addresses, resolved, health)
+	lb.Status.Listeners = listenerStatus(served, front.Addresses, resolved, health)
 
 	if front.ExternalNetwork != "" && network != nil {
-		if err := r.announce(ctx, network, front); err != nil {
+		if err := r.announce(ctx, network, front, dry); err != nil {
 			return result, err
 		}
 	}
-	netapi.Accept(&lb.Status.Status, lb.Generation)
-	netapi.Ready(&lb.Status.Status, lb.Generation)
-	return result, nil
+	return result, problem
 }
 
-// resolve returns the targets of each listener and the one router that serves them.
-func (r *reconciler) resolve(ctx context.Context, lb *netv1.LoadBalancer, router string) ([]targets, string, error) {
-	out := make([]targets, len(lb.Spec.Listeners))
-	for i, listener := range lb.Spec.Listeners {
+// resolve returns the targets of each listener and the one router that serves them. It
+// takes out of lb the listeners whose targets are not permitted and returns why.
+func (r *reconciler) resolve(ctx context.Context, lb *netv1.LoadBalancer, router string) ([]targets, string, error, error) {
+	var out []targets
+	var served []netv1.Listener
+	var problem error
+	for _, listener := range lb.Spec.Listeners {
 		on, backends, sources, err := r.parts.targets(ctx, r.client, r.deps, lb, listener)
 		if err != nil {
-			// The rows stay: a refusal of a target must not cut the connections.
-			return nil, "", err
+			var refusal *netapi.Refusal
+			// Every other failure passes, so the rows stay until then.
+			if !errors.As(err, &refusal) || refusal.Reason != netv1.ReasonInvalid {
+				return nil, "", nil, err
+			}
+			problem = err
 		}
 		if len(backends) != 0 {
 			if router != "" && on != router {
-				return nil, "", &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "the targets are on another Network than the rest of the balancer"}
+				problem = &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: fmt.Sprintf("the targets of %d/%s are on another Network than the rest of the balancer", listener.Port, protocolOf(listener))}
+				continue
 			}
 			router = on
+		} else if err != nil {
+			continue
 		}
-		out[i] = targets{Backends: backends, SourceIP: sources}
+		served = append(served, listener)
+		out = append(out, targets{Backends: backends, SourceIP: sources})
 	}
-	return out, router, nil
+	lb.Spec.Listeners = served
+	return out, router, problem, nil
 }
 
 // place returns the Network of the router and the switches of its Subnets. A balancer is
@@ -384,27 +452,40 @@ func listenerStatus(lb *netv1.LoadBalancer, addresses []string, resolved []targe
 	return out
 }
 
-// announce makes the address reachable once the router is on its ExternalNetwork, which the
-// Network controller sees to.
-func (r *reconciler) announce(ctx context.Context, network *netv1.Network, front frontend) error {
-	if !slices.ContainsFunc(network.Status.ExternalAddresses, func(a netv1.ExternalAddress) bool {
-		return a.ExternalNetwork == front.ExternalNetwork
-	}) {
-		return &pending{netv1.ReasonPending, "waiting for the router of Network " + network.Name + " on " + front.ExternalNetwork}
-	}
-	external := &netv1.ExternalNetwork{}
-	if err := r.client.Get(ctx, client.ObjectKey{Name: front.ExternalNetwork}, external); err != nil {
+// announce makes the address reachable once the router is on the network that carries it,
+// which the Network controller sees to. With BGP that is the transit network and not the one
+// of the address.
+func (r *reconciler) announce(ctx context.Context, network *netv1.Network, front frontend, dry bool) error {
+	carrier := &netv1.ExternalNetwork{}
+	if err := r.client.Get(ctx, client.ObjectKey{Name: front.ExternalNetwork}, carrier); err != nil {
 		return err
 	}
-	if !meta.IsStatusConditionTrue(external.Status.Conditions, netv1.ConditionAccepted) || external.Status.OVNName == "" {
-		return &pending{netv1.ReasonPending, "ExternalNetwork " + external.Name + " is not ready"}
+	if ref := carrier.Spec.BGPTransitRef; carrier.Spec.Announce == netv1.AnnounceBGP && ref != nil {
+		carrier = &netv1.ExternalNetwork{}
+		if err := r.client.Get(ctx, client.ObjectKey{Name: ref.Name}, carrier); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			return &pending{netv1.ReasonPending, "there is no transit ExternalNetwork " + ref.Name}
+		}
+	}
+	if !slices.ContainsFunc(network.Status.ExternalAddresses, func(a netv1.ExternalAddress) bool {
+		return a.ExternalNetwork == carrier.Name
+	}) {
+		return &pending{netv1.ReasonPending, "waiting for the router of Network " + network.Name + " on " + carrier.Name}
+	}
+	if !meta.IsStatusConditionTrue(carrier.Status.Conditions, netv1.ConditionAccepted) || carrier.Status.OVNName == "" {
+		return &pending{netv1.ReasonPending, "ExternalNetwork " + carrier.Name + " is not ready"}
+	}
+	if dry {
+		return nil
 	}
 	for _, value := range front.Addresses {
 		address, err := netip.ParseAddr(value)
 		if err != nil {
 			return err
 		}
-		if err := r.deps.Router.Announce(network.Status.OVNName, external.Status.OVNName, address); err != nil {
+		if err := r.deps.Router.Announce(network.Status.OVNName, carrier.Status.OVNName, address); err != nil {
 			return err
 		}
 	}

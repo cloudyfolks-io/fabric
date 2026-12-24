@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,6 +45,7 @@ type resolved struct {
 	Router   string
 	Backends []netapi.Backend
 	SourceIP map[string]string
+	Err      error
 }
 
 func (e *env) setTargets(port int32, t resolved) {
@@ -119,7 +121,7 @@ func (e *env) run(t *testing.T) {
 				e.mu.Lock()
 				defer e.mu.Unlock()
 				found := e.targets[l.Port]
-				return found.Router, found.Backends, found.SourceIP, nil
+				return found.Router, found.Backends, found.SourceIP, found.Err
 			},
 		})
 	})
@@ -265,8 +267,27 @@ func TestElasticIPRefusals(t *testing.T) {
 		require.Empty(t, lb.Status.Address)
 	}
 
+	// The ElasticIP has to refuse a target that comes while the balancer serves.
 	eip(func(s *netv1.ElasticIPSpec) { s.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "p"} })
+	require.Never(t, func() bool {
+		_, ok := e.rows(lb)
+		return !ok
+	}, time.Second, publicTick)
+	e.updateStatus(t, e.eip, func() {
+		netapi.Refuse(&e.eip.Status.Status, e.eip.Generation, netv1.ReasonConflict, "the balancer has the address")
+	})
+	e.touch(t, lb)
+	e.ready(t, lb)
+
+	// One that is programmed has the address.
+	e.updateStatus(t, e.eip, func() {
+		netapi.Accept(&e.eip.Status.Status, e.eip.Generation)
+		netapi.Ready(&e.eip.Status.Status, e.eip.Generation)
+	})
 	released()
+	late := e.create(t, "late")
+	e.refused(t, late, netv1.ReasonConflict)
+	require.NoError(t, e.api.Client.Delete(context.Background(), late))
 	eip(func(*netv1.ElasticIPSpec) {})
 	e.ready(t, lb)
 
@@ -390,4 +411,240 @@ func TestInternalFrontendKeepsItsAddress(t *testing.T) {
 	_, ok := e.rows(lb)
 	require.False(t, ok)
 	require.Equal(t, "10.0.1.200", lb.Status.Address)
+}
+
+// eventually is Eventually for what happens with the next periodic look.
+func (e *env) eventually(t *testing.T, obj client.Object, done func() bool) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), obj) == nil && done()
+	}, 2*healthPeriod, publicTick)
+}
+
+func TestBGPPool(t *testing.T) {
+	e := newEnv(t)
+	e.setTargets(80, e.backends("10.0.1.10"))
+	transit := netapitest.ExternalNetwork("transit-"+e.ns, "pn", "198.51.100.0/24", "198.51.100.1")
+	e.api.Create(t, transit)
+	e.updateStatus(t, transit, func() {
+		netapi.Accept(&transit.Status.Status, transit.Generation)
+		transit.Status.OVNName = "rec-" + transit.Name
+	})
+	pool := &netv1.ExternalNetwork{ObjectMeta: metav1.ObjectMeta{Name: e.extName}}
+	require.Eventually(t, func() bool {
+		if e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(pool), pool) != nil {
+			return false
+		}
+		pool.Spec.Announce = netv1.AnnounceBGP
+		pool.Spec.BGPTransitRef = &netv1.LocalRef{Name: transit.Name}
+		return e.api.Client.Update(context.Background(), pool) == nil
+	}, publicWait, publicTick)
+	network := &netv1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "n"}}
+	e.updateStatus(t, network, func() {
+		network.Status.ExternalAddresses = []netv1.ExternalAddress{{ExternalNetwork: transit.Name, Address: "198.51.100.2"}}
+	})
+	e.run(t)
+	lb := e.create(t, "l")
+	e.ready(t, lb)
+	require.Equal(t, e.router, e.f.Router.AnnouncedBy(netip.MustParseAddr("192.0.2.10")))
+}
+
+func TestDryRun(t *testing.T) {
+	e := newEnv(t)
+	e.setTargets(80, e.backends("10.0.1.10"))
+	var internalCalls atomic.Int32
+	e.internal = func(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error) {
+		internalCalls.Add(1)
+		return []string{"10.0.1.200"}, e.router, nil
+	}
+	dry := netapi.DefaultConfig()
+	dry.DryRun = true
+	e.f.SetConfig(dry)
+	e.run(t)
+
+	notProgrammed := func(lb *netv1.LoadBalancer) {
+		e.api.Eventually(t, lb, func() bool {
+			return condition(lb, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonNotProgrammed)
+		})
+	}
+	lb := e.create(t, "l")
+	notProgrammed(lb)
+	require.Empty(t, lb.Finalizers)
+	require.Empty(t, e.f.Router.AnnouncedBy(netip.MustParseAddr("192.0.2.10")))
+
+	internal := netapitest.LoadBalancer(e.ns, "internal", "e")
+	internal.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "s"}}}
+	e.api.Create(t, internal)
+	notProgrammed(internal)
+	require.Zero(t, internalCalls.Load(), "a claim is a write")
+
+	e.f.SetConfig(netapi.DefaultConfig())
+	e.eventually(t, lb, func() bool {
+		return condition(lb, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
+	})
+
+	e.f.SetConfig(dry)
+	require.NoError(t, e.api.Client.Delete(context.Background(), lb))
+	e.api.Eventually(t, lb, func() bool {
+		return condition(lb, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonNotProgrammed)
+	})
+	_, ok := e.rows(lb)
+	require.True(t, ok, "the rows stay")
+	e.f.SetConfig(netapi.DefaultConfig())
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(lb), lb))
+	}, 2*healthPeriod, publicTick)
+	_, ok = e.rows(lb)
+	require.False(t, ok)
+}
+
+func TestConflictLeavesTheOtherListeners(t *testing.T) {
+	e := newEnv(t)
+	for _, port := range []int32{80, 443, 8080} {
+		e.setTargets(port, e.backends("10.0.1.10"))
+	}
+	e.run(t)
+	listener := func(port int32) netv1.Listener { return netv1.Listener{Port: port, TargetPort: 8080} }
+
+	first := e.create(t, "first", listener(8080))
+	e.ready(t, first)
+	time.Sleep(1100 * time.Millisecond)
+	second := e.create(t, "second", listener(80), listener(443))
+	e.ready(t, second)
+
+	require.Eventually(t, func() bool {
+		if e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(second), second) != nil {
+			return false
+		}
+		added := second.Spec.Listeners[0]
+		added.Port = 8080
+		second.Spec.Listeners = append(second.Spec.Listeners, added)
+		return e.api.Client.Update(context.Background(), second) == nil
+	}, publicWait, publicTick)
+	e.refused(t, second, netv1.ReasonConflict)
+	rows, ok := e.rows(second)
+	require.True(t, ok)
+	require.Len(t, rows, 2)
+	require.Equal(t, "192.0.2.10:80", rows[0].VIP)
+	require.Equal(t, "192.0.2.10:443", rows[1].VIP)
+	require.Len(t, second.Status.Listeners, 2)
+	require.Equal(t, "192.0.2.10", second.Status.Address)
+}
+
+func TestRefusedTargetsLeaveTheOtherListeners(t *testing.T) {
+	e := newEnv(t)
+	several := &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "several Networks"}
+	e.setTargets(80, e.backends("10.0.1.10"))
+	e.setTargets(81, resolved{Err: several})
+	e.run(t)
+	lb := e.create(t, "l", netv1.Listener{Port: 80, TargetPort: 80}, netv1.Listener{Port: 81, TargetPort: 81})
+	e.refused(t, lb, netv1.ReasonInvalid)
+
+	e.setTargets(80, e.backends("10.0.1.20"))
+	e.touch(t, lb)
+	e.api.Eventually(t, lb, func() bool {
+		rows, _ := e.rows(lb)
+		return len(rows) == 1 && rows[0].Backends[0].Address == "10.0.1.20"
+	})
+
+	// Targets that come with the refusal serve.
+	partly := e.backends("10.0.1.30")
+	partly.Err = several
+	e.setTargets(81, partly)
+	e.touch(t, lb)
+	e.api.Eventually(t, lb, func() bool {
+		rows, _ := e.rows(lb)
+		return len(rows) == 2 && condition(lb, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonInvalid)
+	})
+}
+
+// Nothing watches ExternalNetworks or the addresses of a pool.
+func TestLooksAgainWithoutAWatch(t *testing.T) {
+	e := newEnv(t)
+	e.setTargets(80, e.backends("10.0.1.10"))
+	external := &netv1.ExternalNetwork{ObjectMeta: metav1.ObjectMeta{Name: e.extName}}
+	e.updateStatus(t, external, func() { external.Status.Conditions = nil })
+	var exhausted atomic.Bool
+	exhausted.Store(true)
+	e.internal = func(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error) {
+		if exhausted.Load() {
+			return nil, "", &netapi.Refusal{Reason: netv1.ReasonAddressExhausted, Message: "full"}
+		}
+		return []string{"10.0.1.200"}, e.router, nil
+	}
+	e.run(t)
+
+	public := e.create(t, "public")
+	e.api.Eventually(t, public, func() bool {
+		return condition(public, netv1.ConditionReady, metav1.ConditionFalse, netv1.ReasonPending)
+	})
+	internal := netapitest.LoadBalancer(e.ns, "internal", "e")
+	internal.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "s"}}}
+	// No health check, so that only the refusal asks for another look.
+	disabled := false
+	internal.Spec.Listeners[0].HealthCheck.Enabled = &disabled
+	e.api.Create(t, internal)
+	e.refused(t, internal, netv1.ReasonAddressExhausted)
+
+	e.updateStatus(t, external, func() { netapi.Accept(&external.Status.Status, external.Generation) })
+	exhausted.Store(false)
+	for _, lb := range []*netv1.LoadBalancer{public, internal} {
+		e.eventually(t, lb, func() bool {
+			return condition(lb, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
+		})
+	}
+}
+
+// countingProgram counts what is applied and can hold up the balancers of one name.
+type countingProgram struct {
+	netapi.Programmer
+	namespace string
+	applies   atomic.Int32
+	hold      chan struct{}
+}
+
+func (p *countingProgram) Apply(ctx context.Context, o netapi.Owner, nats []netapi.NAT, lbs []netapi.LB) error {
+	if o.Namespace == p.namespace {
+		p.applies.Add(1)
+		if o.Name == "slow" {
+			select {
+			case <-p.hold:
+			case <-ctx.Done():
+			}
+		}
+	}
+	return p.Programmer.Apply(ctx, o, nats, lbs)
+}
+
+func TestPodChurnAndSlowBalancers(t *testing.T) {
+	e := newEnv(t)
+	program := &countingProgram{Programmer: e.f.Program, namespace: e.ns, hold: make(chan struct{})}
+	e.f.Deps.Program = program
+	e.setTargets(80, e.backends("10.0.1.10"))
+	e.setTargets(81, e.backends("10.0.1.10"))
+	e.run(t)
+	disabled := false
+	quiet := func(port int32) netv1.Listener {
+		return netv1.Listener{Port: port, TargetPort: 80, HealthCheck: netv1.HealthCheck{Enabled: &disabled}}
+	}
+
+	e.create(t, "slow", quiet(81))
+	require.Eventually(t, func() bool { return program.applies.Load() > 0 }, publicWait, publicTick)
+	lb := e.create(t, "l", quiet(80))
+	e.ready(t, lb)
+	close(program.hold)
+
+	settled := func() int32 {
+		var n int32
+		require.Eventually(t, func() bool {
+			n = program.applies.Load()
+			time.Sleep(500 * time.Millisecond)
+			return n == program.applies.Load()
+		}, publicWait, publicTick)
+		return n
+	}
+	before := settled()
+	subnet := &netv1.Subnet{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "s"}}
+	e.updateStatus(t, subnet, func() { subnet.Status.Addresses = []netv1.AddressUsage{{Family: "IPv4", Used: 3}} })
+	require.Never(t, func() bool { return program.applies.Load() != before }, time.Second, publicTick)
 }
