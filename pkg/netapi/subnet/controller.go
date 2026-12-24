@@ -80,7 +80,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	switch {
 	case errors.As(err, &refusal):
 		netapi.Refuse(&subnet.Status.Status, subnet.Generation, refusal.Reason, refusal.Message)
-		err = nil
+		// The configuration has no watch, and it may permit this later.
+		result = ctrl.Result{RequeueAfter: resync}
 	case err != nil:
 		return ctrl.Result{}, err
 	}
