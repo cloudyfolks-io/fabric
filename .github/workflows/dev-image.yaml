@@ -1,0 +1,78 @@
+name: Development image
+
+# Bedrock tests a branch with the image of one Fabric commit before there is a release of it
+# (hack/use-fabric.sh of Bedrock). Only members can start a workflow by hand.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit SHA of this repository
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build and push the x86 image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the commit
+        id: commit
+        run: |
+          sha=$(git rev-parse HEAD)
+          # A ref can name a pull request of a fork. Its code must not run in a job with this token.
+          if [ -z "$(git for-each-ref --contains "$sha" refs/remotes/origin refs/tags)" ]; then
+            echo "$sha is on no branch or tag of this repository"
+            exit 1
+          fi
+          base=$(hack/base-image-tag.sh base)
+          if ! docker manifest inspect "$(make -s print-base-image):$base" >/dev/null 2>&1; then
+            echo "base-image.yaml has not published the base image $base of this source"
+            exit 1
+          fi
+          printf 'sha=%s\nbase=%s\n' "$sha" "$base" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: false
+
+      - name: Build the image
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+          BASE: ${{ steps.commit.outputs.base }}
+          IMAGE: ghcr.io/cloudyfolks-io/fabric:dev-${{ steps.commit.outputs.sha }}
+        run: |
+          make image-fabric-amd64 BASE_VERSION_TAG="$BASE" IMAGE_REVISION="$SHA" IMAGE_REF_NAME="dev-$SHA"
+          docker tag "ghcr.io/cloudyfolks-io/fabric:$(cat VERSION)" "$IMAGE"
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Bedrock pins the digest, so a second run keeps the image that is there.
+      - name: Push the image
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+          IMAGE: ghcr.io/cloudyfolks-io/fabric:dev-${{ steps.commit.outputs.sha }}
+        run: |
+          if ! docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            hack/push-image.sh "$IMAGE"
+          fi
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE")
+          printf 'Image `%s@%s`\n\nPair a Bedrock branch with `hack/use-fabric.sh %s`\n' "$IMAGE" "$digest" "$SHA" >>"$GITHUB_STEP_SUMMARY"
