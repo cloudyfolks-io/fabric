@@ -14,13 +14,13 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Build and push the x86 image
+  resolve:
+    name: Check the commit
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      base: ${{ steps.commit.outputs.base }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,6 +44,27 @@ jobs:
           fi
           printf 'sha=%s\nbase=%s\n' "$sha" "$base" >>"$GITHUB_OUTPUT"
 
+  publish:
+    name: Build and push the x86 image
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Two builds of one commit differ. One at a time, so that the second finds the image of the first.
+    # A job of its own, because only the resolved commit is the same for a branch and its SHA.
+    concurrency:
+      group: dev-image-${{ needs.resolve.outputs.sha }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -52,9 +73,9 @@ jobs:
 
       - name: Build the image
         env:
-          SHA: ${{ steps.commit.outputs.sha }}
-          BASE: ${{ steps.commit.outputs.base }}
-          IMAGE: ghcr.io/cloudyfolks-io/fabric:dev-${{ steps.commit.outputs.sha }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          BASE: ${{ needs.resolve.outputs.base }}
+          IMAGE: ghcr.io/cloudyfolks-io/fabric:dev-${{ needs.resolve.outputs.sha }}
         run: |
           make image-fabric-amd64 BASE_VERSION_TAG="$BASE" IMAGE_REVISION="$SHA" IMAGE_REF_NAME="dev-$SHA"
           docker tag "ghcr.io/cloudyfolks-io/fabric:$(cat VERSION)" "$IMAGE"
@@ -68,8 +89,8 @@ jobs:
       # Bedrock pins the digest, so a second run keeps the image that is there.
       - name: Push the image
         env:
-          SHA: ${{ steps.commit.outputs.sha }}
-          IMAGE: ghcr.io/cloudyfolks-io/fabric:dev-${{ steps.commit.outputs.sha }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          IMAGE: ghcr.io/cloudyfolks-io/fabric:dev-${{ needs.resolve.outputs.sha }}
         run: |
           if ! docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
             hack/push-image.sh "$IMAGE"

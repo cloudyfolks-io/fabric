@@ -56,6 +56,15 @@ class DevImageWorkflowTest(unittest.TestCase):
     def test_the_token_reaches_the_job_after_the_build(self):
         self.assertLess(self.workflow.index("make image-fabric-amd64"), self.workflow.index("docker/login-action"))
 
+    def test_one_commit_is_published_by_one_run_at_a_time(self):
+        publish = self.workflow.split("\n  publish:\n", 1)[1]
+        self.assertIn("\n    needs: resolve\n", publish)
+        self.assertIn("\n    concurrency:\n      group: dev-image-${{ needs.resolve.outputs.sha }}\n"
+                      "      cancel-in-progress: false\n      queue: max\n", publish)
+        self.assertIn("ref: ${{ needs.resolve.outputs.sha }}\n", publish)
+        self.assertIn("docker manifest inspect \"$IMAGE\"", publish)
+        self.assertNotIn("steps.", publish)
+
     def test_a_commit_outside_the_branches_and_tags_is_refused(self):
         result, _, output, _ = self.run_step("Check the commit", on_branch=False)
         self.assertNotEqual(result.returncode, 0)
