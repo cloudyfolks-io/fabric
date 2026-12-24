@@ -4,7 +4,6 @@ package internetgateway
 import (
 	"context"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,8 +24,8 @@ func init() {
 	netapi.RegisterContributor(name, contribute, &netv1.InternetGateway{})
 }
 
-// contribute says that a Network with a gateway that works leaves by its own address. The
-// Network controller itself attaches the router and lists the dedicated sources.
+// contribute says that a Network with a gateway that has rows leaves by its own address.
+// status.address says so also while the gateway is not Ready. The Network controller itself attaches the router and lists the dedicated sources.
 func contribute(ctx context.Context, c client.Reader, network *netv1.Network) (netapi.RouterParts, error) {
 	var list netv1.InternetGatewayList
 	if err := c.List(ctx, &list, client.InNamespace(network.Namespace)); err != nil {
@@ -34,7 +33,7 @@ func contribute(ctx context.Context, c client.Reader, network *netv1.Network) (n
 	}
 	for i := range list.Items {
 		g := &list.Items[i]
-		if g.Spec.NetworkRef.Name == network.Name && meta.IsStatusConditionTrue(g.Status.Conditions, netv1.ConditionReady) {
+		if g.Spec.NetworkRef.Name == network.Name && g.Status.Address != "" {
 			return netapi.RouterParts{Egress: netv1.EgressDedicated}, nil
 		}
 	}

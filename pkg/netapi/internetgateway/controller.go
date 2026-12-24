@@ -34,7 +34,7 @@ type reconciler struct {
 type plan struct {
 	nats    []netapi.NAT
 	address string
-	// refused takes the rows away. pending leaves them as they are.
+	// refused takes the rows away. pending leaves those of an unchanged spec as they are.
 	refused *netapi.Refusal
 	pending string
 	// left is why a part of spec.subnetRefs has no rows while the rest has.
@@ -69,9 +69,14 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	before := gateway.DeepCopy()
+	applied := gateway.Status.ObservedGeneration // 0 after a restore or a conversion
 	result, err := r.program(ctx, gateway, owner, p)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// A dry run changes no row, so the rows stay those of the generation before it.
+	if applied != 0 && r.deps.Config().DryRun {
+		gateway.Status.ObservedGeneration = applied
 	}
 	return result, netapi.Publish(ctx, r.client, gateway, before)
 }
@@ -79,11 +84,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // program writes the rows of the plan and sets the status of the gateway.
 func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway, owner netapi.Owner, p plan) (ctrl.Result, error) {
 	status, generation := &gateway.Status.Status, gateway.Generation
+	// Rows of another spec must not stay while this one cannot be written: their ElasticIP
+	// counts as unused and may be released and given to someone else.
+	stale := status.ObservedGeneration != 0 && status.ObservedGeneration != generation && !r.deps.Config().DryRun
 	if p.refused != nil {
-		if err := r.deps.Program.Remove(ctx, owner); err != nil {
+		if err := r.withdraw(ctx, gateway, owner); err != nil {
 			return ctrl.Result{}, err
 		}
-		gateway.Status.Address = ""
 		netapi.Refuse(status, generation, p.refused.Reason, p.refused.Message)
 		return ctrl.Result{}, nil
 	}
@@ -93,6 +100,11 @@ func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway
 		netapi.Accept(status, generation)
 	}
 	if p.pending != "" {
+		if stale {
+			if err := r.withdraw(ctx, gateway, owner); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		netapi.NotReady(status, generation, netv1.ReasonPending, p.pending)
 		return ctrl.Result{RequeueAfter: pendingRequeue}, nil
 	}
@@ -101,6 +113,11 @@ func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway
 	var refusal *netapi.Refusal
 	switch {
 	case errors.As(err, &refusal):
+		if stale {
+			if err := r.withdraw(ctx, gateway, owner); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		netapi.NotReady(status, generation, refusal.Reason, refusal.Message)
 		return ctrl.Result{RequeueAfter: pendingRequeue}, nil
 	case err != nil:
@@ -112,6 +129,15 @@ func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway
 	gateway.Status.Address = p.address
 	netapi.Ready(status, generation)
 	return ctrl.Result{}, nil
+}
+
+// withdraw takes the rows and the address of the gateway away.
+func (r *reconciler) withdraw(ctx context.Context, gateway *netv1.InternetGateway, owner netapi.Owner) error {
+	if err := r.deps.Program.Remove(ctx, owner); err != nil {
+		return err
+	}
+	gateway.Status.Address = ""
+	return nil
 }
 
 func (r *reconciler) finalize(ctx context.Context, gateway *netv1.InternetGateway, owner netapi.Owner) error {
@@ -198,6 +224,10 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 			Router: router, Type: ovnnb.NATTypeSNAT, ExternalIP: address, LogicalIP: cidr, ExternalNetwork: external.Status.OVNName,
 		})
 	}
+	// Other gateways have every range of the Network, so nothing leaves by this address.
+	if len(p.nats) == 0 {
+		p.address = ""
+	}
 	return p, nil
 }
 
@@ -206,10 +236,11 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 func (r *reconciler) ranges(ctx context.Context, gateway *netv1.InternetGateway, network *netv1.Network, winners []netv1.InternetGateway) ([]string, *netapi.Refusal, error) {
 	if len(gateway.Spec.SubnetRefs) == 0 {
 		// OVN picks the longest range, so only a Subnet as large as a range of the Network
-		// needs that range taken out.
+		// needs that range taken out, and only once that gateway has its rows: status.address
+		// says so.
 		var overridden []string
 		for _, w := range winners {
-			if w.Spec.NetworkRef != gateway.Spec.NetworkRef {
+			if w.Spec.NetworkRef != gateway.Spec.NetworkRef || w.Status.Address == "" {
 				continue
 			}
 			for _, ref := range w.Spec.SubnetRefs {

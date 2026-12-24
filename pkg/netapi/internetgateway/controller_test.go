@@ -2,6 +2,8 @@ package internetgateway_test
 
 import (
 	"context"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -27,6 +30,20 @@ type world struct {
 	ns       string
 	router   string
 	external string
+	refusing *refusing
+}
+
+// refusing refuses to write the NAT rows of one external address.
+type refusing struct {
+	netapi.Programmer
+	address atomic.Value
+}
+
+func (r *refusing) Apply(ctx context.Context, o netapi.Owner, nats []netapi.NAT, lbs []netapi.LB) error {
+	if slices.ContainsFunc(nats, func(n netapi.NAT) bool { return n.ExternalIP == r.address.Load() }) {
+		return &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: "taken"}
+	}
+	return r.Programmer.Apply(ctx, o, nats, lbs)
 }
 
 func newWorld(t *testing.T) *world {
@@ -40,6 +57,8 @@ func newWorld(t *testing.T) *world {
 	api.Create(t, external)
 	external.Status.OVNName = w.external
 	w.status(external)
+	w.refusing = &refusing{Programmer: w.f.Program}
+	w.f.Deps.Program = w.refusing
 	api.Run(t, w.f.Deps, internetgateway.Setup)
 	return w
 }
@@ -334,8 +353,141 @@ func TestContributor(t *testing.T) {
 		return out.Egress
 	}
 
-	w.gateway("main", "nat")
+	g := w.gateway("main", "nat")
 	require.Empty(t, egress())
+	w.attach()
 	w.elasticIP("nat", "192.0.2.10")
 	require.Eventually(t, func() bool { return egress() == netv1.EgressDedicated }, 10*time.Second, 20*time.Millisecond)
+
+	// A gateway that is not Ready but has its rows, as a converted one, still counts.
+	w.ready(g)
+	require.NoError(t, w.api.Client.Get(context.Background(), client.ObjectKeyFromObject(network), network))
+	network.Status.OVNName = ""
+	w.status(network)
+	w.condition(g, netv1.ConditionReady, netv1.ReasonPending)
+	require.Equal(t, netv1.EgressDedicated, egress())
+}
+
+// keeps asserts that the rows of the gateway stay while the controller runs.
+func (w *world) keeps(g *netv1.InternetGateway, want ...netapi.NAT) {
+	w.t.Helper()
+	require.Never(w.t, func() bool {
+		rows, _ := w.f.Program.Of(owner(g))
+		return !slices.Equal(rows.NATs, want)
+	}, time.Second, 20*time.Millisecond)
+}
+
+// use points the gateway at another ElasticIP.
+func (w *world) use(g *netv1.InternetGateway, eip string) {
+	w.t.Helper()
+	w.update(g, func() { g.Spec.ElasticIPRef.Name = eip })
+}
+
+func (w *world) update(g *netv1.InternetGateway, change func()) {
+	w.t.Helper()
+	require.NoError(w.t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := w.api.Client.Get(context.Background(), client.ObjectKeyFromObject(g), g); err != nil {
+			return err
+		}
+		change()
+		return w.api.Client.Update(context.Background(), g)
+	}))
+}
+
+func (w *world) withdrawn(g *netv1.InternetGateway) {
+	w.t.Helper()
+	w.api.Eventually(w.t, g, func() bool {
+		_, ok := w.f.Program.Of(owner(g))
+		return !ok && g.Status.Address == ""
+	})
+}
+
+func TestOverrideThatProgramsNothing(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/24")
+	w.subnet("a", "10.1.0.0/24")
+	w.elasticIP("nat", "192.0.2.10")
+	whole := w.gateway("main", "nat")
+	w.ready(whole)
+
+	override := w.gateway("a", "nat-a", "a")
+	w.condition(override, netv1.ConditionReady, netv1.ReasonRefNotFound)
+	w.keeps(whole, w.snat("192.0.2.10", "10.1.0.0/24"))
+	eip := netapitest.ElasticIP(w.ns, "nat-a")
+	w.api.Create(t, eip)
+	w.condition(override, netv1.ConditionReady, netv1.ReasonPending)
+	w.keeps(whole, w.snat("192.0.2.10", "10.1.0.0/24"))
+
+	w.claim(eip, "192.0.2.11")
+	w.rows(override, w.snat("192.0.2.11", "10.1.0.0/24"))
+	w.rows(whole)
+	// Nothing leaves by the address of the whole gateway now.
+	w.api.Eventually(t, whole, func() bool { return whole.Status.Address == "" })
+}
+
+func TestChangedElasticIPWithoutAnAddress(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/16")
+	w.elasticIP("a", "192.0.2.10")
+	b := netapitest.ElasticIP(w.ns, "b")
+	w.api.Create(t, b)
+	g := w.gateway("main", "a")
+	w.ready(g)
+
+	w.use(g, "b")
+	w.withdrawn(g)
+	w.claim(b, "192.0.2.11")
+	w.rows(g, w.snat("192.0.2.11", "10.1.0.0/16"))
+}
+
+func TestChangedElasticIPThatIsRefused(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/16")
+	w.elasticIP("a", "192.0.2.10")
+	w.elasticIP("b", "192.0.2.11")
+	g := w.gateway("main", "a")
+	w.ready(g)
+
+	w.refusing.address.Store("192.0.2.11")
+	w.use(g, "b")
+	w.condition(g, netv1.ConditionReady, netv1.ReasonAddressInUse)
+	w.withdrawn(g)
+}
+
+func TestChangedElasticIPInADryRun(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/16")
+	w.elasticIP("a", "192.0.2.10")
+	w.api.Create(t, netapitest.ElasticIP(w.ns, "b"))
+	g := w.gateway("main", "a")
+	w.ready(g)
+
+	cfg := netapi.DefaultConfig()
+	cfg.DryRun = true
+	w.f.SetConfig(cfg)
+	w.use(g, "b")
+	w.condition(g, netv1.ConditionReady, netv1.ReasonPending)
+	require.Equal(t, "192.0.2.10", g.Status.Address)
+
+	w.f.SetConfig(netapi.DefaultConfig())
+	w.withdrawn(g)
+}
+
+func TestSubnetReplacedByOneThatIsNotReady(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/16")
+	w.subnet("a", "10.1.1.0/24")
+	b := netapitest.Subnet(w.ns, "b", "net", "10.1.2.0/24")
+	w.api.Create(t, b)
+	w.elasticIP("nat", "192.0.2.10")
+	g := w.gateway("main", "nat", "a")
+	w.ready(g)
+
+	w.update(g, func() { g.Spec.SubnetRefs = []netv1.LocalRef{{Name: "b"}} })
+	w.withdrawn(g)
 }
