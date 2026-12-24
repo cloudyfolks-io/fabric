@@ -548,6 +548,11 @@ func (c *Controller) InitIPAM() error {
 	}
 
 	klog.Infof("take %.2f seconds to initialize IPAM", time.Since(start).Seconds())
+	if err := c.restoreNetworkClaims(context.Background()); err != nil {
+		klog.Errorf("failed to restore the address claims of public objects: %v", err)
+		return err
+	}
+
 	return nil
 }
 

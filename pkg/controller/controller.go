@@ -277,6 +277,7 @@ type Controller struct {
 	serviceCIDRInformerFactory kubeinformers.SharedInformerFactory
 
 	recorder              record.EventRecorder
+	publicAPI             publicAPI
 	informerFactory       kubeinformers.SharedInformerFactory
 	cmInformerFactory     kubeinformers.SharedInformerFactory
 	deployInformerFactory kubeinformers.SharedInformerFactory
@@ -1014,6 +1015,10 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 
 	c.startFabricTLSManager(ctx)
+
+	if err := c.startNetworkAPI(ctx); err != nil {
+		util.LogFatalAndExit(err, "failed to start the network API")
+	}
 
 	c.startWorkers(ctx)
 

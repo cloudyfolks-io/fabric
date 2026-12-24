@@ -660,6 +660,12 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 			return nil, err
 		}
 		podNet.Subnet = subnet
+		admitted, err := c.admitPodNet(pod, podNet)
+		if err != nil {
+			recordFailure("admitPodNet", err)
+			return nil, err
+		}
+		maps.Copy(patch, admitted)
 		ipStr := util.GetStringIP(v4IP, v6IP)
 		patch[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)] = ipStr
 		if mac == "" {
@@ -762,7 +768,11 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				oldSgList, _ = c.getPortSg(existingLsp)
 			}
 
-			securityGroups := podSecurityGroups(pod, podNet.ProviderName)
+			securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName)
+			if err != nil {
+				recordFailure("securityGroupRecords", err)
+				return nil, err
+			}
 			if err := c.OVNNbClient.CreateLogicalSwitchPort(subnet.Name, portName, ipStr, mac, podName, pod.Namespace,
 				portSecurity, securityGroups, vips, enableDHCP, dhcpOptions, subnet.Spec.Vpc); err != nil {
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", "stage=createLogicalSwitchPort error=%v", err)
@@ -1348,7 +1358,11 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 
 		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-		for sgName := range strings.SplitSeq(podSecurityGroups(pod, podNet.ProviderName), ",") {
+		securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName)
+		if err != nil {
+			klog.Error(err)
+		}
+		for sgName := range strings.SplitSeq(securityGroups, ",") {
 			if sgName != "" {
 				c.syncSgPortsQueue.Add(sgName)
 			}
@@ -1432,7 +1446,10 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		}
 
 		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-		securityGroups := podSecurityGroups(pod, podNet.ProviderName)
+		securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName)
+		if err != nil {
+			return err
+		}
 		for sgName := range strings.SplitSeq(securityGroups, ",") {
 			if sgName != "" {
 				c.syncSgPortsQueue.Add(sgName)
@@ -1825,6 +1842,10 @@ func (c *Controller) getPodDefaultSubnet(pod *v1.Pod) (*fabricv1.Subnet, error) 
 	ignoreSubnetNotExist := !pod.DeletionTimestamp.IsZero()
 
 	if lsName := pod.Annotations[util.LogicalSwitchAnnotation]; lsName != "" {
+		lsName, err := c.subnetRecordName(pod, lsName)
+		if err != nil {
+			klog.Error(err)
+		}
 		subnet, err := c.subnetsLister.Get(lsName)
 		if err != nil {
 			klog.Errorf("failed to get subnet %s: %v", lsName, err)
@@ -1840,6 +1861,7 @@ func (c *Controller) getPodDefaultSubnet(pod *v1.Pod) (*fabricv1.Subnet, error) 
 	}
 	if poolName := strings.TrimSpace(pod.Annotations[util.IPPoolAnnotation]); poolName != "" &&
 		!strings.ContainsAny(poolName, ",;") && net.ParseIP(poolName) == nil {
+		poolName = c.ipPoolRecordName(pod, poolName)
 		pool, err := c.ippoolLister.Get(poolName)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get ippool %s: %w", poolName, err)
@@ -2041,7 +2063,10 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*fabricNet, error) {
 
 				ipamProviderName := fmt.Sprintf("%s.%s", attach.Name, attach.Namespace)
 
-				subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
+				subnetName, err := c.subnetRecordName(pod, pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)])
+				if err != nil {
+					klog.Error(err)
+				}
 				if subnetName == "" {
 					for _, subnet := range subnets {
 						if subnet.Spec.Provider == providerName || subnet.Spec.Provider == ipamProviderName {
@@ -2106,7 +2131,10 @@ func (c *Controller) getPodAttachmentNet(pod *v1.Pod) ([]*fabricNet, error) {
 				allowLiveMigration = true
 			}
 
-			subnetName := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)]
+			subnetName, err := c.subnetRecordName(pod, pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, providerName)])
+			if err != nil {
+				klog.Error(err)
+			}
 
 			subnetMatches := func(subnet *fabricv1.Subnet, providerName, ifName string) bool {
 				var subnetProviderName string
@@ -2366,9 +2394,14 @@ func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, str
 
 	var nsNets []*fabricNet
 	ippoolStr := pod.Annotations[fmt.Sprintf(util.IPPoolAnnotationTemplate, podNet.ProviderName)]
-	subnetStr := pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)]
+	if ippoolStr != "" {
+		ippoolStr = c.ipPoolRecordName(pod, ippoolStr)
+	}
+	subnetStr, err := c.subnetRecordName(pod, pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, podNet.ProviderName)])
+	if err != nil {
+		klog.Error(err)
+	}
 
-	var err error
 	if subnetStr != "" {
 		nsNets = []*fabricNet{podNet}
 	} else if nsNets, err = c.getNsAvailableSubnets(pod, podNet); err != nil {
@@ -2686,6 +2719,11 @@ func appendCheckPodNonMultusNetToDel(c *Controller, pod *v1.Pod, ownerRefName st
 			}
 		} else {
 			podIP := pod.Annotations[util.IPAddressAnnotation]
+			ownerRefSubnet, err := c.subnetRecordName(pod, ownerRefSubnet)
+			if err != nil {
+				klog.Error(err)
+				return ""
+			}
 			if shouldCleanPodNet(c, pod, ownerRefName, ownerRefSubnet, podDefaultSwitch, podIP) {
 				return defaultIPCRName
 			}
@@ -2700,7 +2738,11 @@ func appendCheckPodMultusNetToDel(c *Controller, pod *v1.Pod, ownerRefName strin
 	for _, attachmentNet := range attachmentNets {
 		ipCRName := ovs.PodNameToPortName(ownerRefName, pod.Namespace, attachmentNet.ProviderName)
 		podSwitch := strings.TrimSpace(pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachmentNet.ProviderName)])
-		ownerRefSubnet := ownerRefAnnotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachmentNet.ProviderName)]
+		ownerRefSubnet, err := c.subnetRecordName(pod, ownerRefAnnotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, attachmentNet.ProviderName)])
+		if err != nil {
+			klog.Error(err)
+			continue
+		}
 		podIP := pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, attachmentNet.ProviderName)]
 		if shouldCleanPodNet(c, pod, ownerRefName, ownerRefSubnet, podSwitch, podIP) {
 			multusIPCRNames = append(multusIPCRNames, ipCRName)
@@ -3071,6 +3113,10 @@ func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) map[string
 		}
 
 		vipsListMap[key] = vipsList
+	}
+
+	for key, ips := range c.portVIPsFor(pod, podNets) {
+		vipsListMap[key] = append(vipsListMap[key], ips...)
 	}
 
 	vipsMap := make(map[string]string)
