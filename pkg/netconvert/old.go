@@ -1,0 +1,75 @@
+package netconvert
+
+import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+// The kinds of the engine that are gone. Only what the conversion reads of them.
+
+type oldEip struct {
+	metav1.ObjectMeta `json:"metadata"`
+	Spec              struct {
+		ExternalSubnet string `json:"externalSubnet"`
+		V4Ip           string `json:"v4Ip"`
+		V6Ip           string `json:"v6Ip"`
+		MacAddress     string `json:"macAddress"`
+		Type           string `json:"type"`
+	} `json:"spec"`
+}
+
+type oldFip struct {
+	metav1.ObjectMeta `json:"metadata"`
+	Spec              struct {
+		OvnEip string `json:"ovnEip"`
+		Vpc    string `json:"vpc"`
+		V4Ip   string `json:"v4Ip"`
+		V6Ip   string `json:"v6Ip"`
+		IPType string `json:"ipType"`
+		IPName string `json:"ipName"`
+		Type   string `json:"type"`
+	} `json:"spec"`
+	Status struct {
+		Vpc  string `json:"vpc"`
+		V4Ip string `json:"v4Ip"`
+	} `json:"status"`
+}
+
+type oldSnat struct {
+	metav1.ObjectMeta `json:"metadata"`
+	Spec              struct {
+		OvnEip    string `json:"ovnEip"`
+		VpcSubnet string `json:"vpcSubnet"`
+		IPName    string `json:"ipName"`
+		Vpc       string `json:"vpc"`
+		V4IpCidr  string `json:"v4IpCidr"`
+		V6IpCidr  string `json:"v6IpCidr"`
+	} `json:"spec"`
+	Status struct {
+		Vpc string `json:"vpc"`
+	} `json:"status"`
+}
+
+type oldPort struct {
+	Name       string `json:"name"`
+	Port       int32  `json:"port"`
+	TargetPort int32  `json:"targetPort"`
+	Protocol   string `json:"protocol"`
+}
+
+// oldBalancer is a LoadBalancer, a SwitchLBRule or a RouterLBRule.
+type oldBalancer struct {
+	metav1.ObjectMeta `json:"metadata"`
+	Spec              struct {
+		Vpc      string `json:"vpc"`
+		Frontend struct {
+			Vip    string `json:"vip"`
+			OvnEip string `json:"ovnEip"`
+		} `json:"frontend"`
+		// SwitchLBRule and RouterLBRule name their frontend directly.
+		Vip             string    `json:"vip"`
+		OvnEip          string    `json:"ovnEip"`
+		Namespace       string    `json:"namespace"`
+		Selector        []string  `json:"selector"`
+		Endpoints       []string  `json:"endpoints"`
+		SessionAffinity string    `json:"sessionAffinity"`
+		Ports           []oldPort `json:"ports"`
+	} `json:"spec"`
+}
