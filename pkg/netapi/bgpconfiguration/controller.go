@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -27,6 +28,8 @@ type reconciler struct {
 	// reader reads records from the API server: a record is compared right after it is written.
 	reader client.Reader
 	config func() netapi.Config
+	// namespace is Fabric's: the only one whose Secrets the agent may read.
+	namespace string
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -77,15 +80,35 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 // apply writes the record and sets the status of obj.
 func (r *reconciler) apply(ctx context.Context, obj *netv1.BGPConfiguration, owner netapi.Owner, name string, dryRun bool) (ctrl.Result, error) {
+	if ref := obj.Spec.PasswordRef; ref != nil && ref.Namespace != r.namespace {
+		netapi.Refuse(&obj.Status.Status, obj.Generation, netv1.ReasonInvalid,
+			"spec.passwordRef must name a Secret in the namespace "+r.namespace)
+		return ctrl.Result{}, nil
+	}
 	record := &fabricv1.BgpConf{}
 	if err := r.reader.Get(ctx, client.ObjectKey{Name: name}, record); client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
 	labels := record.Labels
-	if labels[netv1.LabelOwnerUID] == "" && record.Spec.Password != "" && obj.Spec.PasswordRef == nil {
-		netapi.Refuse(&obj.Status.Status, obj.Generation, netv1.ReasonInvalid,
-			fmt.Sprintf("the record %s holds a password: put it into a Secret and name that in spec.passwordRef", name))
-		return ctrl.Result{}, nil
+	// ApplyRecord refuses this too, but a dry run does not get there.
+	if labels[netv1.LabelOwnerUID] != "" && (labels[netv1.LabelOwnerKind] != owner.Kind || labels[netv1.LabelOwnerName] != owner.Name) {
+		netapi.Refuse(&obj.Status.Status, obj.Generation, netv1.ReasonConflict,
+			fmt.Sprintf("the record %s belongs to another object", name))
+		return ctrl.Result{RequeueAfter: retry}, nil
+	}
+	if labels[netv1.LabelOwnerUID] == "" {
+		var missing string
+		switch {
+		case record.Spec.Password != "" && obj.Spec.PasswordRef == nil:
+			missing = "holds a password: put it into a Secret and name that in spec.passwordRef"
+		// Without a selector no node takes the record, and every session of it drops.
+		case len(record.Spec.NodeSelector) != 0 && len(obj.Spec.NodeSelector) == 0:
+			missing = "has a node selector: set spec.nodeSelector"
+		}
+		if missing != "" {
+			netapi.Refuse(&obj.Status.Status, obj.Generation, netv1.ReasonInvalid, "the record "+name+" "+missing)
+			return ctrl.Result{}, nil
+		}
 	}
 
 	want := recordSpec(obj)
@@ -108,9 +131,37 @@ func (r *reconciler) apply(ctx context.Context, obj *netv1.BGPConfiguration, own
 		}
 	}
 
+	nodes, err := r.selected(ctx, obj.Spec.NodeSelector, record.Status.Nodes)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	netapi.Accept(&obj.Status.Status, obj.Generation)
-	report(obj, record.Status.Nodes)
+	report(obj, nodes)
 	return ctrl.Result{}, nil
+}
+
+// selected keeps the entries of the nodes that selector matches now: the speaker of a node
+// that is not selected any more leaves its entry in the record.
+func (r *reconciler) selected(ctx context.Context, selector map[string]string, entries []fabricv1.BgpNodeStatus) ([]fabricv1.BgpNodeStatus, error) {
+	// An empty selector selects no node here, and every node in a list.
+	if len(selector) == 0 || len(entries) == 0 {
+		return nil, nil
+	}
+	nodes := &corev1.NodeList{}
+	if err := r.client.List(ctx, nodes, client.MatchingLabels(selector)); err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for i := range nodes.Items {
+		names[nodes.Items[i].Name] = true
+	}
+	var out []fabricv1.BgpNodeStatus
+	for _, entry := range entries {
+		if names[entry.Node] {
+			out = append(out, entry)
+		}
+	}
+	return out, nil
 }
 
 // write makes the spec of the record exactly want. ApplyRecord claims the record, and the

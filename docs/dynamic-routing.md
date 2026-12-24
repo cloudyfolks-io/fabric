@@ -142,7 +142,13 @@ its node status back. `spec.passwordRef` is the only way to set a
 password, and there is no router id: set the annotation on the Node. An
 existing BgpConf that Fabric takes over keeps its `routerId`. One that
 holds a password is not taken over until `spec.passwordRef` names a
-Secret. A configuration without `spec.nodeSelector` selects no node.
+Secret. One that has a `nodeSelector` is not taken over until the
+configuration sets `spec.nodeSelector`.
+
+`spec.passwordRef` must name a Secret in the namespace of Fabric. A
+configuration without `spec.nodeSelector` selects no node. The status
+lists only the nodes that `spec.nodeSelector` matches, and the
+configuration is not Ready while none of them reports.
 
 ## Host tables
 
