@@ -93,10 +93,10 @@
       "reason": "VPC dynamic routing control plane and end-to-end coverage"
     },
     {
-      "patterns": ["test/e2e/network/**", "pkg/netapi/**", "api/**"],
+      "patterns": ["test/e2e/network/**", "api/**"],
       "groups": ["network-api"],
       "owner": "networking-e2e",
-      "reason": "public network API controllers and their end-to-end suite"
+      "reason": "public network API types and their end-to-end suite"
     },
     {
       "patterns": ["test/e2e/multus/**", "test/e2e/non-primary-cni/**", "yamls/cilium-chaining.yaml"],

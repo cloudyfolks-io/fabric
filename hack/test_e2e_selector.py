@@ -200,6 +200,9 @@ class E2ESelectorTest(unittest.TestCase):
             "pkg/controller/new_shared.go",
             "pkg/controller/pki.go",
             "pkg/controller/signer.go",
+            # The engine calls the shared code of the network API, for example in gc.
+            "pkg/netapi/owner.go",
+            "pkg/netapi/subnet/setup.go",
         ]:
             with self.subTest(path=path):
                 plan = self.select([path])
@@ -590,7 +593,7 @@ class E2ESelectorTest(unittest.TestCase):
             ("test/e2e/webhook/e2e_test.go", "security-webhook"),
             ("test/e2e/security/e2e_test.go", "ha-hosted"),
             ("pkg/webhook/webhook.go", "security-webhook"),
-            ("pkg/netapi/subnet/setup.go", "network-api"),
+            ("api/network/v1/subnet_types.go", "network-api"),
         ]
         self.assertEqual(len(cases), len(self.catalog["pathRules"]))
 
