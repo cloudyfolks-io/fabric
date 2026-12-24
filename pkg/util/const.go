@@ -45,6 +45,9 @@ const (
 	// fabric-frr agent of that node renders.
 	BgpRouterIDAnnotation = "fabric.cloudyfolks.io/bgp_router_id"
 
+	// HealthSourceAnnotation is on a Subnet record: the addresses that health checks of its ports come from.
+	HealthSourceAnnotation = "fabric.cloudyfolks.io/health-source"
+
 	VpcEipAnnotation  = "fabric.cloudyfolks.io/vpc_eip"
 	VpcDnatEPortLabel = "fabric.cloudyfolks.io/vpc_dnat_eport"
 	VpcNatAnnotation  = "fabric.cloudyfolks.io/vpc_nat"

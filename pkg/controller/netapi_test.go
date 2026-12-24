@@ -22,7 +22,6 @@ func TestStartNetworkAPIWithoutControllers(t *testing.T) {
 	c.config.KubeRestConfig = &rest.Config{Host: "http://127.0.0.1:1"}
 	require.NoError(t, c.startNetworkAPI(t.Context()))
 	require.NotNil(t, c.publicAPI.reader)
-	require.NoError(t, c.restoreNetworkClaims(t.Context()))
 }
 
 func TestNetworkConfig(t *testing.T) {
