@@ -50,14 +50,7 @@ func (r routerPorts) EnsureRouter(router string, owner netapi.Owner) error {
 		}
 		return nil
 	}
-	if err := r.nb.CreateLogicalRouter(router); err != nil {
-		return err
-	}
-	if lr, err = r.nb.GetLogicalRouter(router, false); err != nil {
-		return err
-	}
-	lr.ExternalIDs[netapi.OwnerKey] = owner.Value(netapi.WriterRouterPorts)
-	return r.nb.UpdateLogicalRouter(lr, &lr.ExternalIDs)
+	return r.nb.CreateLogicalRouter(router, map[string]string{netapi.OwnerKey: owner.Value(netapi.WriterRouterPorts)})
 }
 
 // DeleteRouter deletes a router that EnsureRouter created for this owner, and leaves
@@ -114,17 +107,27 @@ func (r routerPorts) AttachExternal(router, externalNetwork string) (string, []n
 
 func (r routerPorts) create(router, subnet string) (*ovnnb.LogicalRouterPort, error) {
 	port := router + "-" + subnet
+	recorded, err := r.engine.Recorded(router, subnet)
+	if err != nil {
+		return nil, err
+	}
+	// The mark is part of the transaction that creates the port: a restart takes the
+	// address of a marked port back into IPAM.
+	var ids map[string]string
+	if !recorded {
+		ids = map[string]string{util.RouterPortKey: subnet}
+	}
 	networks, mac, err := r.engine.Allocate(port, subnet)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.nb.CreateLogicalPatchPort(subnet, router, subnet+"-"+router, port, networks, mac); err != nil {
+	if err := r.nb.CreateMarkedPatchPort(subnet, router, subnet+"-"+router, port, networks, mac, ids); err != nil {
 		return nil, err
 	}
 	return r.nb.GetLogicalRouterPort(port, false)
 }
 
-// mark notes on the port that it is of RouterPorts, unless the Vpc record has it.
+// mark notes on a port that exists that it is of RouterPorts, unless the Vpc record has it.
 func (r routerPorts) mark(lrp *ovnnb.LogicalRouterPort, router, subnet string) error {
 	if lrp.ExternalIDs[util.RouterPortKey] != "" {
 		return nil

@@ -11,6 +11,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/routerports"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -170,4 +171,42 @@ func TestAnnounce(t *testing.T) {
 	lsp, err := nb.GetLogicalSwitchPort("public-vpc1", false)
 	require.NoError(t, err)
 	require.Equal(t, "router", lsp.Options["nat-addresses"])
+}
+
+// stopped is a database on which every write after the first of a row is lost.
+type stopped struct{ ovs.NbClient }
+
+func (stopped) UpdateLogicalRouter(*ovnnb.LogicalRouter, ...any) error { return errStopped }
+
+func (stopped) UpdateLogicalRouterPort(*ovnnb.LogicalRouterPort, ...any) error { return errStopped }
+
+var errStopped = errors.New("stopped")
+
+func TestARouterAndItsPortHaveTheirMarksFromTheStart(t *testing.T) {
+	_, nb, e := newPorts(t)
+	ports := routerports.New(stopped{nb}, e)
+
+	require.NoError(t, ports.EnsureRouter("egw.out", owner))
+	_, _, err := ports.AttachExternal("egw.out", "public")
+	require.NoError(t, err)
+
+	lr, err := nb.GetLogicalRouter("egw.out", false)
+	require.NoError(t, err)
+	require.Equal(t, owner.Value(netapi.WriterRouterPorts), lr.ExternalIDs[netapi.OwnerKey])
+	lrp, err := nb.GetLogicalRouterPort("egw.out-public", false)
+	require.NoError(t, err)
+	require.Equal(t, "public", lrp.ExternalIDs[util.RouterPortKey])
+}
+
+func TestAttachExternalMakesThePortOfTheVpcRecordWithoutAMark(t *testing.T) {
+	ports, nb, e := newPorts(t)
+	require.NoError(t, nb.CreateLogicalRouter("vpc1"))
+	e.recorded = true
+
+	_, _, err := ports.AttachExternal("vpc1", "public")
+	require.NoError(t, err)
+
+	lrp, err := nb.GetLogicalRouterPort("vpc1-public", false)
+	require.NoError(t, err)
+	require.NotContains(t, lrp.ExternalIDs, util.RouterPortKey)
 }
