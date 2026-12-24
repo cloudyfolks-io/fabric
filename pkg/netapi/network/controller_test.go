@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -261,8 +262,12 @@ func TestNetworkRefusals(t *testing.T) {
 func TestNetworkMergesContributorsAndFollowsTheirObjects(t *testing.T) {
 	// The registry is shared, so the contributor acts on one namespace only.
 	var ns string
+	var unnamed atomic.Bool
 	netapi.RegisterContributor("test", func(ctx context.Context, c client.Reader, n *netv1.Network) (netapi.RouterParts, error) {
 		var zones netv1.DNSZoneList
+		if n.Namespace == ns && n.Status.OVNName == "" {
+			unnamed.Store(true)
+		}
 		if n.Namespace != ns || c.List(ctx, &zones, client.InNamespace(n.Namespace)) != nil || len(zones.Items) == 0 {
 			return netapi.RouterParts{}, nil
 		}
@@ -281,6 +286,7 @@ func TestNetworkMergesContributorsAndFollowsTheirObjects(t *testing.T) {
 
 	require.NoError(t, h.api.Client.Delete(context.Background(), zone))
 	h.api.Eventually(t, vpc, func() bool { return len(vpc.Spec.VpcPeerings) == 0 })
+	require.False(t, unnamed.Load(), "a contributor knows the router")
 }
 
 func TestNetworkDeletionWaitsForSubnets(t *testing.T) {

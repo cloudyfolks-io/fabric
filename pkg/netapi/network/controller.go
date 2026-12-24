@@ -104,7 +104,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return refuse(breach.Reason, breach.Message)
 	}
 
-	parts, err := r.contributions(ctx, network)
+	// A contributor names rows after the router, which a new status does not hold yet.
+	named := network.DeepCopy()
+	named.Status.OVNName = name
+	parts, err := r.contributions(ctx, named)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -163,7 +166,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	} else {
 		applied, err := r.apply(ctx, network, name, wanted)
 		if errors.Is(err, netapi.ErrRecordTaken) {
-			network.Status = before.Status
+			network.Status = before.DeepCopy().Status
 			return refuse(netv1.ReasonConflict, err.Error())
 		}
 		if err != nil {
