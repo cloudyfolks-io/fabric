@@ -126,7 +126,7 @@ func (c *Controller) getSubnetsDistributedGateway(subnets []*fabricv1.Subnet, pr
 			(subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway) &&
 			subnet.Spec.Vpc == c.config.ClusterRouter &&
 			subnet.Spec.CIDRBlock != "" &&
-			subnet.Spec.GatewayType == fabricv1.GWDistributedType &&
+			subnet.Spec.GatewayType == fabricv1.GWDistributedType && !subnet.Spec.Transit &&
 			(subnet.Spec.Protocol == fabricv1.ProtocolDual || subnet.Spec.Protocol == protocol) {
 			cidrBlock, err := getCidrByProtocol(subnet.Spec.CIDRBlock, protocol)
 			if err != nil {
@@ -153,7 +153,7 @@ func (c *Controller) getDefaultVpcSubnetsCIDR(subnets []*fabricv1.Subnet, protoc
 	subnetMap := make(map[string]string, len(subnets)+1)
 
 	for _, subnet := range subnets {
-		if subnet.Spec.Vpc == c.config.ClusterRouter && (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway) && subnet.Spec.CIDRBlock != "" {
+		if subnet.Spec.Vpc == c.config.ClusterRouter && (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway) && subnet.Spec.CIDRBlock != "" && !subnet.Spec.Transit {
 			cidrBlock, err := getCidrByProtocol(subnet.Spec.CIDRBlock, protocol)
 			if err != nil {
 				klog.Errorf("failed to get subnet %s CIDR block by protocol: %v", subnet.Name, err)

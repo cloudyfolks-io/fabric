@@ -157,6 +157,10 @@ type SubnetSpec struct {
 	NamespaceSelectors []metav1.LabelSelector `json:"namespaceSelectors,omitempty"`
 	// Node network name for underlay.
 	NodeNetwork string `json:"nodeNetwork,omitempty"`
+	// A transit switch: it gets no router port, no cluster load balancers and no Subnet
+	// ACLs. Whoever uses it attaches the routers. Set it when the subnet is created: turning
+	// it on later leaves the routes and ACLs of before.
+	Transit bool `json:"transit,omitempty"`
 }
 
 type U2OFeatures struct {
