@@ -433,7 +433,8 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		newVips := newPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
 		oldAAPs := oldPod.Annotations[util.AAPsAnnotation]
 		newAAPs := newPod.Annotations[util.AAPsAnnotation]
-		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips || oldAAPs != newAAPs {
+		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips || oldAAPs != newAAPs ||
+			rateAnnotationsChanged(oldPod, newPod, podNet.Subnet, podNet.ProviderName) {
 			c.updatePodSecurityQueue.Add(key)
 			break
 		}
@@ -1419,6 +1420,10 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 	if err != nil {
 		klog.Errorf("failed to pod nets %v", err)
 		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodSecurityUpdateFailed", "stage=getPodFabricNets error=%v", err)
+		return err
+	}
+
+	if err = c.reconcilePodRates(pod, podNets); err != nil {
 		return err
 	}
 
