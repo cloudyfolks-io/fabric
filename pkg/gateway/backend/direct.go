@@ -148,6 +148,12 @@ func (d *Direct) permitted(ctx context.Context, namespace string, address netip.
 		// The slice of a deleted pod is behind.
 		return false, "", client.IgnoreNotFound(err)
 	}
+	// Fabric releases the address of a pod that is finished or past its deletion grace and may
+	// give it to a pod of another namespace, while the status of the pod keeps it. A deleting
+	// pod counts as gone at once: nothing tells us when its grace ends.
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || !pod.DeletionTimestamp.IsZero() {
+		return false, "", nil
+	}
 	if !slices.ContainsFunc(pod.Status.PodIPs, func(ip corev1.PodIP) bool {
 		got, err := netip.ParseAddr(ip.IP)
 		return err == nil && got == address

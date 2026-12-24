@@ -66,14 +66,18 @@ func (r *reconciler) setup(mgr ctrl.Manager) error {
 	} {
 		b = b.Watches(obj, changed)
 	}
-	// Of a pod only its addresses matter.
-	b = b.Watches(&corev1.Pod{}, changed, builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		old, current := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
-		return !slices.Equal(old.Status.PodIPs, current.Status.PodIPs) ||
-			old.Annotations[util.AllocatedAnnotation] != current.Annotations[util.AllocatedAnnotation]
-	}}))
+	b = b.Watches(&corev1.Pod{}, changed, builder.WithPredicates(podChanged))
 	return b.WatchesMetadata(&corev1.ConfigMap{}, changed).Complete(r)
 }
+
+// Of a pod only its addresses matter, and whether it still holds them.
+var podChanged = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+	old, current := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
+	return !slices.Equal(old.Status.PodIPs, current.Status.PodIPs) ||
+		old.Status.Phase != current.Status.Phase ||
+		old.DeletionTimestamp.IsZero() != current.DeletionTimestamp.IsZero() ||
+		old.Annotations[util.AllocatedAnnotation] != current.Annotations[util.AllocatedAnnotation]
+}}
 
 // Reconcile runs only after the caches are synced, so it never publishes a configuration
 // that lacks objects, which would stop traffic.

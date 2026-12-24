@@ -119,6 +119,24 @@ func TestDirect(t *testing.T) {
 		})
 	}
 
+	// Fabric gives the address of such a pod to others, and the pod's status keeps it.
+	for name, end := range map[string]func(*corev1.Pod){
+		"a succeeded pod": func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded },
+		"a failed pod":    func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed },
+		"a deleting pod": func(p *corev1.Pod) {
+			p.DeletionTimestamp, p.Finalizers = new(metav1.Now()), []string{"example.com/hold"}
+		},
+	} {
+		t.Run(name+" holds no address", func(t *testing.T) {
+			done := pod("app", "done", "10.16.0.5", "ovn-cluster")
+			end(done)
+			got, reason := resolve(t, "app", "web", 80, service("app", "web"), done,
+				slice("app", "web", 8080, endpoint("10.16.0.5", "done")))
+			require.Empty(t, reason)
+			require.Empty(t, got)
+		})
+	}
+
 	t.Run("hostNetwork only in a platform namespace", func(t *testing.T) {
 		host := pod("app", "host", "192.168.0.1", "")
 		host.Spec.HostNetwork = true
