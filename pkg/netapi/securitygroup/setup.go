@@ -142,8 +142,10 @@ func recordOf(group *netv1.SecurityGroup) string {
 }
 
 // resolve returns the port groups of the referenced groups and the names without one. A
-// group counts once it owns its record, which status.ovnName says.
-func (r *reconciler) resolve(ctx context.Context, group *netv1.SecurityGroup, dryRun bool) (map[string]string, []string, error) {
+// group need not be reconciled yet: its port group follows from the name of its record. A
+// group that counted as missing until then would lose the allow rules that an adopted
+// referrer already has.
+func (r *reconciler) resolve(ctx context.Context, group *netv1.SecurityGroup) (map[string]string, []string, error) {
 	found := map[string]string{}
 	var missing []string
 	for _, name := range referenced(group.Spec) {
@@ -154,8 +156,15 @@ func (r *reconciler) resolve(ctx context.Context, group *netv1.SecurityGroup, dr
 			if client.IgnoreNotFound(err) != nil {
 				return nil, nil, err
 			}
-			// A dry run writes no status.ovnName.
-			if err != nil || !other.DeletionTimestamp.IsZero() || (other.Status.OVNName == "" && !dryRun) {
+			if err != nil || !other.DeletionTimestamp.IsZero() {
+				missing = append(missing, name)
+				continue
+			}
+			taken, err := r.recordTaken(ctx, other)
+			if err != nil {
+				return nil, nil, err
+			}
+			if taken {
 				missing = append(missing, name)
 				continue
 			}
@@ -165,11 +174,29 @@ func (r *reconciler) resolve(ctx context.Context, group *netv1.SecurityGroup, dr
 	return found, missing, nil
 }
 
+// recordTaken says whether the group cannot have its record, because another object owns it.
+func (r *reconciler) recordTaken(ctx context.Context, group *netv1.SecurityGroup) (bool, error) {
+	if group.Status.OVNName != "" {
+		return false, nil
+	}
+	record := &fabricv1.SecurityGroup{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: recordOf(group)}, record); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return record.Labels[netv1.LabelOwnerUID] != "" && !ownedBy(record, group), nil
+}
+
+// ownedBy compares by name, as netapi.ApplyRecord does.
+func ownedBy(record *fabricv1.SecurityGroup, group *netv1.SecurityGroup) bool {
+	l := record.Labels
+	return l[netv1.LabelOwnerKind] == kind && l[netv1.LabelOwnerNamespace] == group.Namespace && l[netv1.LabelOwnerName] == group.Name
+}
+
 func (r *reconciler) program(ctx context.Context, group *netv1.SecurityGroup, dryRun bool) (reconcile.Result, error) {
 	status, generation := &group.Status.Status, group.Generation
 	name := recordOf(group)
 	portGroup := ovs.GetSgPortGroupName(name)
-	remotes, missing, err := r.resolve(ctx, group, dryRun)
+	remotes, missing, err := r.resolve(ctx, group)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -202,9 +229,13 @@ func (r *reconciler) program(ctx context.Context, group *netv1.SecurityGroup, dr
 		return pg, ok
 	})
 	if len(missing) != 0 {
-		// The error of the compiler says which rules are programmed without the group.
-		if err != nil {
-			notFound = err.Error()
+		// The error of the compiler says which rules are programmed without the group. It
+		// joins a failed write to it, so only the bare error stands for the reference alone.
+		if bare, ok := err.(*secgroup.MissingGroupsError); ok { //nolint:errorlint
+			notFound = bare.Error()
+		} else if err != nil {
+			netapi.Refuse(status, generation, netv1.ReasonRefNotFound, notFound+"; "+err.Error())
+			return reconcile.Result{}, fmt.Errorf("program port group %s: %w", portGroup, err)
 		}
 		netapi.Refuse(status, generation, netv1.ReasonRefNotFound, notFound)
 		return reconcile.Result{RequeueAfter: recheck}, nil
@@ -264,8 +295,7 @@ func (r *reconciler) remove(ctx context.Context, group *netv1.SecurityGroup, dry
 	// Without a record only a group that had it leaves a port group behind.
 	ours := err != nil && group.Status.OVNName != ""
 	if err == nil {
-		l := record.Labels
-		ours = l[netv1.LabelOwnerKind] == kind && l[netv1.LabelOwnerNamespace] == group.Namespace && l[netv1.LabelOwnerName] == group.Name
+		ours = ownedBy(record, group)
 	}
 	if ours {
 		// The record first: the engine then deletes what it still writes for it.

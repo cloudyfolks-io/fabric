@@ -3,6 +3,8 @@ package securitygroup
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -20,6 +23,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
 
 func TestMain(m *testing.M) { netapitest.Main(m) }
@@ -277,4 +281,121 @@ func TestDryRun(t *testing.T) {
 	require.Empty(t, group.Status.OVNName)
 	require.False(t, fake.wasSynced(portGroupOf(group)))
 	require.True(t, k8serrors.IsNotFound(api.Client.Get(context.Background(), client.ObjectKey{Name: recordName(group)}, &fabricv1.SecurityGroup{})))
+}
+
+// reconcileOnce runs one reconcile without a manager, so no other group is reconciled.
+func reconcileOnce(api *netapitest.API, f *netapitest.Fixture, fake *fakeCompiler, group *netv1.SecurityGroup) error {
+	r := &reconciler{client: api.Client, deps: f.Deps, compiler: fake.compiler()}
+	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(group)})
+	return err
+}
+
+func referrer(ns, name, to string) *netv1.SecurityGroup {
+	group := netapitest.SecurityGroup(ns, name)
+	group.Spec.Ingress = []netv1.IngressRule{{From: netv1.Peer{SecurityGroupRef: &netv1.LocalRef{Name: to}}}}
+	return group
+}
+
+// A converted region has the port groups before any SecurityGroup is reconciled.
+func TestReferenceToGroupNotReconciledYet(t *testing.T) {
+	fake := newFake()
+	api, f := netapitest.Start(t), netapitest.NewDeps(t)
+	db := legacy(t, api)
+	web := referrer(db.Namespace, "web", db.Name)
+	api.Create(t, db)
+	api.Create(t, web)
+
+	require.NoError(t, reconcileOnce(api, f, fake, web))
+
+	require.Equal(t, map[string]string{db.Name: ovs.GetSgPortGroupName(db.Annotations[netv1.AnnotationRecordName])}, fake.remotes[portGroupOf(web)])
+	require.NoError(t, api.Client.Get(context.Background(), client.ObjectKeyFromObject(web), web))
+	require.True(t, has(web, netv1.ConditionAccepted, metav1.ConditionTrue, netv1.ReasonAccepted))
+}
+
+func TestReferenceToGroupWhoseRecordIsTaken(t *testing.T) {
+	fake := newFake()
+	api, f := netapitest.Start(t), netapitest.NewDeps(t)
+	first := netapitest.SecurityGroup(api.Namespace(t), "first")
+	api.Create(t, first)
+	require.NoError(t, reconcileOnce(api, f, fake, first))
+
+	ns := api.Namespace(t)
+	second := netapitest.SecurityGroup(ns, "thief")
+	second.Annotations = map[string]string{netv1.AnnotationRecordName: recordName(first)}
+	api.Create(t, second)
+	web := referrer(ns, "web", second.Name)
+	api.Create(t, web)
+	require.NoError(t, reconcileOnce(api, f, fake, web))
+
+	require.Empty(t, fake.remotes[portGroupOf(web)])
+	require.NoError(t, api.Client.Get(context.Background(), client.ObjectKeyFromObject(web), web))
+	require.True(t, has(web, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonRefNotFound))
+}
+
+func TestCompilerFailureBesideMissingReference(t *testing.T) {
+	fake := newFake()
+	fake.err = errors.New("no database")
+	api, f := netapitest.Start(t), netapitest.NewDeps(t)
+	web := referrer(api.Namespace(t), "web", "db")
+	api.Create(t, web)
+
+	require.ErrorIs(t, reconcileOnce(api, f, fake, web), fake.err)
+
+	require.NoError(t, api.Client.Get(context.Background(), client.ObjectKeyFromObject(web), web))
+	require.True(t, has(web, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonRefNotFound))
+	message := meta.FindStatusCondition(web.Status.Conditions, netv1.ConditionAccepted).Message
+	require.Contains(t, message, "security group not found: db")
+	require.Contains(t, message, "no database")
+}
+
+// The compiler names a missing reference with its own error, which is not a failure. A
+// failed write beside it is one.
+func TestMissingReferenceOfCompiler(t *testing.T) {
+	missing := &secgroup.MissingGroupsError{Groups: []string{"db"}, Applied: true}
+	failed := errors.New("no database")
+	fake := newFake()
+	api, f := netapitest.Start(t), netapitest.NewDeps(t)
+	web := referrer(api.Namespace(t), "web", "db")
+	api.Create(t, web)
+	message := func() string {
+		require.NoError(t, api.Client.Get(context.Background(), client.ObjectKeyFromObject(web), web))
+		require.True(t, has(web, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonRefNotFound))
+		return meta.FindStatusCondition(web.Status.Conditions, netv1.ConditionAccepted).Message
+	}
+
+	fake.err = missing
+	require.NoError(t, reconcileOnce(api, f, fake, web))
+	require.Equal(t, missing.Error(), message())
+
+	fake.err = errors.Join(missing, failed)
+	require.ErrorIs(t, reconcileOnce(api, f, fake, web), failed)
+	require.Contains(t, message(), failed.Error())
+}
+
+// Two adopted records with a group reference, in the order that reconciles the referrer
+// first: the allow rule is there after every sync.
+func TestAdoptedReferenceKeepsAllow(t *testing.T) {
+	api, f := netapitest.Start(t), netapitest.NewDeps(t)
+	if errors.Is(secgroup.Delete(f.OVN, "ovn.sg.probe"), netapi.ErrNotBuilt) {
+		t.Skip("pkg/feature/secgroup is not built")
+	}
+	db := legacy(t, api)
+	web := referrer(db.Namespace, "web", db.Name)
+	web.Annotations = map[string]string{netv1.AnnotationRecordName: "legacy-web-" + db.Namespace}
+	api.Create(t, &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: "legacy-web-" + db.Namespace}})
+	api.Create(t, db)
+	api.Create(t, web)
+	dbSet, _ := secgroup.AddressSetNames(ovs.GetSgPortGroupName(db.Annotations[netv1.AnnotationRecordName]))
+	portGroup := ovs.GetSgPortGroupName(web.Annotations[netv1.AnnotationRecordName])
+	r := &reconciler{client: api.Client, deps: f.Deps, compiler: compiler{sync: secgroup.Sync, delete: secgroup.Delete}}
+
+	for _, group := range []*netv1.SecurityGroup{web, db, web} {
+		_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(group)})
+		require.NoError(t, err)
+		acls, err := f.OVN.ListAcls("", map[string]string{"parent": portGroup})
+		require.NoError(t, err)
+		require.True(t, slices.ContainsFunc(acls, func(a ovnnb.ACL) bool {
+			return a.Action == ovnnb.ACLActionAllowRelated && strings.Contains(a.Match, "ip4.src == $"+dbSet)
+		}), "no rule allows from %s after the sync of %s", db.Name, group.Name)
+	}
 }
