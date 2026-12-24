@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,8 +20,8 @@ import (
 )
 
 const (
-	waitFor = 10 * time.Second
-	tick    = 50 * time.Millisecond
+	publicWait = 10 * time.Second
+	publicTick = 50 * time.Millisecond
 )
 
 // env is a namespace with a Network on an ExternalNetwork, one Subnet and one ElasticIP.
@@ -34,17 +35,25 @@ type env struct {
 	eip     *netv1.ElasticIP
 
 	mu      sync.Mutex
-	targets map[int32]targets // by listener port
+	targets map[int32]resolved // by listener port
+	// internal is the internal frontend of the test.
+	internal func(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error)
 }
 
-func (e *env) setTargets(port int32, t targets) {
+type resolved struct {
+	Router   string
+	Backends []netapi.Backend
+	SourceIP map[string]string
+}
+
+func (e *env) setTargets(port int32, t resolved) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.targets[port] = t
 }
 
-func (e *env) backends(addresses ...string) targets {
-	t := targets{Router: e.router, SourceIP: map[string]string{}}
+func (e *env) backends(addresses ...string) resolved {
+	t := resolved{Router: e.router, SourceIP: map[string]string{}}
 	for _, a := range addresses {
 		t.Backends = append(t.Backends, netapi.Backend{Address: a, Port: 8080, LogicalPort: "pod." + e.ns})
 		t.SourceIP[a] = "10.0.1.254"
@@ -60,14 +69,14 @@ func (e *env) updateStatus(t *testing.T, obj client.Object, change func()) {
 		}
 		change()
 		return e.api.Client.Status().Update(context.Background(), obj) == nil
-	}, waitFor, tick)
+	}, publicWait, publicTick)
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	api := netapitest.Start(t)
 	ns := api.Namespace(t)
-	e := &env{api: api, f: netapitest.NewDeps(t), ns: ns, router: "r-" + ns, ls: "ls-" + ns, extName: "ext-" + ns, targets: map[int32]targets{}}
+	e := &env{api: api, f: netapitest.NewDeps(t), ns: ns, router: "r-" + ns, ls: "ls-" + ns, extName: "ext-" + ns, targets: map[int32]resolved{}, internal: unbuiltInternal}
 	require.NoError(t, e.f.OVN.CreateBareLogicalSwitch(e.ls))
 
 	external := netapitest.ExternalNetwork(e.extName, "pn", "192.0.2.0/24", "192.0.2.1")
@@ -96,15 +105,21 @@ func (e *env) run(t *testing.T) {
 	t.Helper()
 	e.api.Run(t, e.f.Deps, func(mgr manager.Manager, d *netapi.Deps) error {
 		return add(mgr, d, parts{
-			internal: unbuiltInternal,
-			targets: func(_ context.Context, _ client.Reader, _ *netapi.Deps, lb *netv1.LoadBalancer, l netv1.Listener) (targets, error) {
+			internal: func(ctx context.Context, c client.Client, d *netapi.Deps, lb *netv1.LoadBalancer) ([]string, string, error) {
+				if lb.Namespace != e.ns {
+					return nil, "", netapi.NotBuilt("another test")
+				}
+				return e.internal(ctx, c, d, lb)
+			},
+			targets: func(_ context.Context, _ client.Client, _ *netapi.Deps, lb *netv1.LoadBalancer, l netv1.Listener) (string, []netapi.Backend, map[string]string, error) {
 				// The controller of this test sees the balancers of the other tests too.
 				if lb.Namespace != e.ns {
-					return targets{}, netapi.NotBuilt("another test")
+					return "", nil, nil, netapi.NotBuilt("another test")
 				}
 				e.mu.Lock()
 				defer e.mu.Unlock()
-				return e.targets[l.Port], nil
+				found := e.targets[l.Port]
+				return found.Router, found.Backends, found.SourceIP, nil
 			},
 		})
 	})
@@ -192,7 +207,7 @@ func TestHealth(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(lb), lb) == nil &&
 			len(lb.Status.Listeners) == 1 && lb.Status.Listeners[0].Healthy == 1
-	}, 2*healthPeriod, tick)
+	}, 2*healthPeriod, publicTick)
 }
 
 func TestNoTargets(t *testing.T) {
@@ -202,7 +217,7 @@ func TestNoTargets(t *testing.T) {
 	lb := e.create(t, "l")
 	e.ready(t, lb)
 
-	e.setTargets(80, targets{})
+	e.setTargets(80, resolved{})
 	e.touch(t, lb)
 	e.api.Eventually(t, lb, func() bool {
 		rows, ok := e.rows(lb)
@@ -219,7 +234,7 @@ func (e *env) touch(t *testing.T, lb *netv1.LoadBalancer) {
 		}
 		lb.Spec.Listeners[0].TargetPort++
 		return e.api.Client.Update(context.Background(), lb) == nil
-	}, waitFor, tick)
+	}, publicWait, publicTick)
 }
 
 func TestElasticIPRefusals(t *testing.T) {
@@ -241,7 +256,7 @@ func TestElasticIPRefusals(t *testing.T) {
 			e.eip.Spec.Target, e.eip.Spec.PortForwards = nil, nil
 			change(&e.eip.Spec)
 			return e.api.Client.Update(context.Background(), e.eip) == nil
-		}, waitFor, tick)
+		}, publicWait, publicTick)
 	}
 	released := func() {
 		e.refused(t, lb, netv1.ReasonConflict)
@@ -336,5 +351,43 @@ func TestProgrammerRefusal(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return e.api.Client.Get(context.Background(), client.ObjectKeyFromObject(lb), lb) == nil &&
 			condition(lb, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
-	}, 2*healthPeriod, tick)
+	}, 2*healthPeriod, publicTick)
+}
+
+// The internal frontend keeps its address in the status while the balancer is reconciled.
+// That address is its claim, so a later refusal takes the rows and leaves it.
+func TestInternalFrontendKeepsItsAddress(t *testing.T) {
+	e := newEnv(t)
+	e.setTargets(80, e.backends("10.0.1.10"))
+	refuse := atomic.Bool{}
+	e.internal = func(ctx context.Context, c client.Client, _ *netapi.Deps, lb *netv1.LoadBalancer) ([]string, string, error) {
+		if refuse.Load() {
+			return nil, "", &netapi.Refusal{Reason: netv1.ReasonNotPermitted, Message: "no"}
+		}
+		if lb.Status.Address == "" {
+			before := lb.DeepCopy()
+			lb.Status.Address = "10.0.1.200"
+			if err := c.Status().Patch(ctx, lb, client.MergeFrom(before)); err != nil {
+				return nil, "", err
+			}
+		}
+		return []string{lb.Status.Address}, e.router, nil
+	}
+	e.run(t)
+	lb := netapitest.LoadBalancer(e.ns, "l", "e")
+	lb.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "s"}}}
+	e.api.Create(t, lb)
+	e.ready(t, lb)
+	require.Equal(t, "10.0.1.200", lb.Status.Address)
+	rows, _ := e.rows(lb)
+	require.Len(t, rows, 1)
+	require.Equal(t, "10.0.1.200:80", rows[0].VIP)
+	require.Empty(t, e.f.Router.AnnouncedBy(netip.MustParseAddr("10.0.1.200")), "a private address is not announced")
+
+	refuse.Store(true)
+	e.touch(t, lb)
+	e.refused(t, lb, netv1.ReasonNotPermitted)
+	_, ok := e.rows(lb)
+	require.False(t, ok)
+	require.Equal(t, "10.0.1.200", lb.Status.Address)
 }

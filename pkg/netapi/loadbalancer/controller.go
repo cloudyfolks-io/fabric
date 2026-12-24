@@ -28,10 +28,7 @@ const healthPeriod = 10 * time.Second
 
 // targets are the backends of one listener.
 type targets struct {
-	// Router is the router that the targets are on. Empty when there are none.
-	Router   string
 	Backends []netapi.Backend
-	// SourceIP is where the health check of a backend comes from, by backend address.
 	SourceIP map[string]string
 }
 
@@ -46,20 +43,24 @@ type frontend struct {
 
 // parts are what the controller takes from the targets and the internal frontend.
 type parts struct {
-	targets  func(context.Context, client.Reader, *netapi.Deps, *netv1.LoadBalancer, netv1.Listener) (targets, error)
-	internal func(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) (frontend, error)
+	// targets returns the router that the targets of a listener are on, the backends and
+	// where the health check of each comes from, by backend address.
+	targets func(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer, netv1.Listener) (string, []netapi.Backend, map[string]string, error)
+	// internal returns the addresses of an internal frontend and their router, or nothing
+	// while it has to wait. It keeps the address in the status, which is the claim.
+	internal func(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error)
 	// release gives back what internal took. It may be nil.
 	release func(context.Context, client.Reader, *netapi.Deps, *netv1.LoadBalancer) error
 	// watch adds the watches of both. It may be nil.
 	watch func(*builder.Builder)
 }
 
-func unbuiltTargets(context.Context, client.Reader, *netapi.Deps, *netv1.LoadBalancer, netv1.Listener) (targets, error) {
-	return targets{}, netapi.NotBuilt("netapi/loadbalancer targets")
+func unbuiltTargets(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer, netv1.Listener) (string, []netapi.Backend, map[string]string, error) {
+	return "", nil, nil, netapi.NotBuilt("netapi/loadbalancer targets")
 }
 
-func unbuiltInternal(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) (frontend, error) {
-	return frontend{}, netapi.NotBuilt("netapi/loadbalancer internal frontend")
+func unbuiltInternal(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error) {
+	return nil, "", netapi.NotBuilt("netapi/loadbalancer internal frontend")
 }
 
 // pending says why a balancer that is accepted is not programmed yet. Its rows stay.
@@ -137,6 +138,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	before := lb.DeepCopy()
 	result, err := r.program(ctx, lb)
+	// The internal frontend writes its claim to the status while it runs.
+	before.ResourceVersion = lb.ResourceVersion
 	var refusal *netapi.Refusal
 	var wait *pending
 	switch {
@@ -175,7 +178,11 @@ func (r *reconciler) withdraw(ctx context.Context, lb *netv1.LoadBalancer, refus
 	if err := r.deps.Program.Remove(ctx, ownerOf(lb)); err != nil {
 		return err
 	}
-	lb.Status.Address, lb.Status.Listeners = "", nil
+	// The address of an internal frontend in the status is its claim.
+	if lb.Spec.Frontend.Internal == nil {
+		lb.Status.Address = ""
+	}
+	lb.Status.Listeners = nil
 	return refusal
 }
 
@@ -185,7 +192,7 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer) (ctrl.
 	if lb.Spec.Frontend.ElasticIPRef != nil {
 		front, err = r.public(ctx, lb)
 	} else {
-		front, err = r.parts.internal(ctx, r.client, r.deps, lb)
+		front.Addresses, front.Router, err = r.parts.internal(ctx, r.client, r.deps, lb)
 	}
 	if err != nil {
 		var refusal *netapi.Refusal
@@ -244,18 +251,18 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer) (ctrl.
 func (r *reconciler) resolve(ctx context.Context, lb *netv1.LoadBalancer, router string) ([]targets, string, error) {
 	out := make([]targets, len(lb.Spec.Listeners))
 	for i, listener := range lb.Spec.Listeners {
-		t, err := r.parts.targets(ctx, r.client, r.deps, lb, listener)
+		on, backends, sources, err := r.parts.targets(ctx, r.client, r.deps, lb, listener)
 		if err != nil {
 			// The rows stay: a refusal of a target must not cut the connections.
 			return nil, "", err
 		}
-		if len(t.Backends) != 0 {
-			if router != "" && t.Router != router {
+		if len(backends) != 0 {
+			if router != "" && on != router {
 				return nil, "", &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "the targets are on another Network than the rest of the balancer"}
 			}
-			router = t.Router
+			router = on
 		}
-		out[i] = t
+		out[i] = targets{Backends: backends, SourceIP: sources}
 	}
 	return out, router, nil
 }
