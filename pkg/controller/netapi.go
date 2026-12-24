@@ -47,6 +47,15 @@ func (c *Controller) networkAddresses() netapi.Addresses {
 	}))
 }
 
+// networkProgrammer writes the NAT and load balancer rows of public objects.
+func (c *Controller) networkProgrammer(config func() netapi.Config) netapi.Programmer {
+	options := []program.Option{program.WithGatewayPort(c.natGatewayPort)}
+	if monitors, ok := c.OVNSbClient.(program.Monitors); ok {
+		options = append(options, program.WithMonitors(monitors))
+	}
+	return program.New(c.OVNNbClient, config, options...)
+}
+
 // restoreNetworkClaims takes the addresses that public objects hold into IPAM.
 func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	restorers := netapi.Restorers()
@@ -97,7 +106,7 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 
 	added, err := all.Setup(mgr, &netapi.Deps{
 		NB:           c.OVNNbClient,
-		Program:      program.New(c.OVNNbClient, config),
+		Program:      c.networkProgrammer(config),
 		Addresses:    c.networkAddresses(),
 		Router:       routerports.New(c.OVNNbClient, c.ipam),
 		GatewayNodes: netapi.GatewayNodes,
