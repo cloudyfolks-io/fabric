@@ -150,6 +150,19 @@ func (c *Controller) requeueOvnLbServices() {
 	}
 }
 
+func (c *Controller) requeueOvnLbServicesIn(namespace string) {
+	svcs, err := c.servicesLister.Services(namespace).List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list services of namespace %s: %v", namespace, err)
+		return
+	}
+	for _, svc := range svcs {
+		if isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+			c.addOrUpdateOvnLbSvcQueue.Add(cache.MetaObjectToName(svc).String())
+		}
+	}
+}
+
 func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	if !c.ovnLbSvcEnabled() {
 		return nil
@@ -184,6 +197,10 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	ctx := context.Background()
 	network, err := c.serviceExternalNetwork(ctx, svc)
 	if err != nil {
+		var refusal *netapi.Refusal
+		if !errors.As(err, &refusal) {
+			return err
+		}
 		// an address that is already served stays: nothing shows where it would have to go
 		c.recorder.Event(svc, corev1.EventTypeWarning, reasonOvnLbSvcNetworkSelectionFailed, err.Error())
 		c.setOvnLbSvcCondition(svc, metav1.ConditionFalse, reasonOvnLbSvcNetworkSelectionFailed, err.Error())
@@ -235,6 +252,10 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	current := ingressIPs(svc)
 	moved := slices.ContainsFunc(requested, func(ip string) bool { return !slices.Contains(current, ip) })
 	if len(current) != 0 && (moved || !networkContains(network, current)) {
+		// the old address goes only when the next one can be had
+		if err = c.reserveServiceAddresses(ctx, svc, network, requested); err != nil {
+			return c.refuseOvnLbSvcAddress(svc, err)
+		}
 		if err = c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter)); err != nil {
 			return err
 		}
@@ -243,27 +264,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 
 	lbIPs, err := c.claimServiceAddresses(ctx, svc, network, requested)
 	if err != nil {
-		var refusal *netapi.Refusal
-		if !errors.As(err, &refusal) {
-			return err
-		}
-		reason = reasonOvnLbSvcAllocationFailed
-		switch refusal.Reason {
-		case netv1.ReasonAddressExhausted:
-			reason = reasonOvnLbSvcAddressExhausted
-		case netv1.ReasonConflict:
-			reason = reasonOvnLbSvcPortConflict
-		}
-		c.recorder.Event(svc, corev1.EventTypeWarning, reason, refusal.Message)
-		c.setOvnLbSvcCondition(svc, metav1.ConditionFalse, reason, refusal.Message)
-		return err
-	}
-
-	if conflictKey := c.findOvnLbSvcPortConflict(svc, lbIPs); conflictKey != "" {
-		msg := fmt.Sprintf("ports of service %s overlap with service %s on ip %s", key, conflictKey, strings.Join(lbIPs, ","))
-		c.recorder.Event(svc, corev1.EventTypeWarning, reasonOvnLbSvcPortConflict, msg)
-		c.setOvnLbSvcCondition(svc, metav1.ConditionFalse, reasonOvnLbSvcPortConflict, msg)
-		return fmt.Errorf("%s", msg)
+		return c.refuseOvnLbSvcAddress(svc, err)
 	}
 
 	if err = c.attachVpcLBsToRouter(vpcName); err != nil {
@@ -294,6 +295,24 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
 	return nil
+}
+
+// refuseOvnLbSvcAddress shows on the Service why it cannot have an address.
+func (c *Controller) refuseOvnLbSvcAddress(svc *corev1.Service, err error) error {
+	var refusal *netapi.Refusal
+	if !errors.As(err, &refusal) {
+		return err
+	}
+	reason := reasonOvnLbSvcAllocationFailed
+	switch refusal.Reason {
+	case netv1.ReasonAddressExhausted:
+		reason = reasonOvnLbSvcAddressExhausted
+	case netv1.ReasonConflict:
+		reason = reasonOvnLbSvcPortConflict
+	}
+	c.recorder.Event(svc, corev1.EventTypeWarning, reason, refusal.Message)
+	c.setOvnLbSvcCondition(svc, metav1.ConditionFalse, reason, refusal.Message)
+	return err
 }
 
 func vpcAdvertisesLoadBalancerVips(vpc *fabricv1.Vpc) bool {
@@ -382,25 +401,6 @@ func (c *Controller) claimedOvnLbServices() ([]*corev1.Service, error) {
 	return claimed, nil
 }
 
-func (c *Controller) findOvnLbSvcPortConflict(svc *corev1.Service, ips []string) string {
-	claimed, err := c.claimedOvnLbServices()
-	if err != nil {
-		klog.Errorf("failed to list services: %v", err)
-		return ""
-	}
-	for _, cand := range claimed {
-		if cand.UID == svc.UID {
-			continue
-		}
-		candIPs := serviceAddresses(cand)
-		shared := slices.ContainsFunc(candIPs, func(ip string) bool { return slices.Contains(ips, ip) })
-		if shared && servicePortsOverlap(svc.Spec.Ports, cand.Spec.Ports) {
-			return cache.MetaObjectToName(cand).String()
-		}
-	}
-	return ""
-}
-
 func (c *Controller) setOvnLbSvcCondition(svc *corev1.Service, status metav1.ConditionStatus, reason, message string) {
 	newSvc := svc.DeepCopy()
 	meta.SetStatusCondition(&newSvc.Status.Conditions, metav1.Condition{
@@ -473,6 +473,9 @@ func (c *Controller) releaseOvnLbSvc(rel *ovnLbSvcRelease) error {
 		}
 	} else if !k8serrors.IsNotFound(err) {
 		klog.Error(err)
+		return err
+	}
+	if err := c.releaseServiceReservation(context.Background(), rel.key); err != nil {
 		return err
 	}
 	return c.withdrawOvnLbSvc(rel)

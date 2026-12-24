@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -49,6 +50,22 @@ func (c *Controller) startExternalNetworkSource(ctx context.Context) error {
 	}); err != nil {
 		return fmt.Errorf("handle external networks: %w", err)
 	}
+	// A namespace can gain or lose the permission of a network. The same cache answers
+	// netapi.Permitted, so it has the new labels when the Service is synced again.
+	namespaces, err := source.GetInformer(ctx, &corev1.Namespace{}, ctrlcache.BlockUntilSynced(false))
+	if err != nil {
+		return fmt.Errorf("watch namespaces: %w", err)
+	}
+	if _, err = namespaces.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(oldObj, newObj any) {
+			before, after := oldObj.(*corev1.Namespace), newObj.(*corev1.Namespace)
+			if !maps.Equal(before.Labels, after.Labels) {
+				c.requeueOvnLbServicesIn(after.Name)
+			}
+		},
+	}); err != nil {
+		return fmt.Errorf("handle namespaces: %w", err)
+	}
 	go func() {
 		if err := source.Start(ctx); err != nil {
 			util.LogFatalAndExit(err, "failed to watch external networks")
@@ -65,8 +82,8 @@ func announceMode(network *netv1.ExternalNetwork) string {
 	return cmp.Or(network.Spec.Announce, netv1.AnnounceL2)
 }
 
-// addressNetworks returns the ExternalNetworks that hand out addresses, the default
-// ones first and then the older ones.
+// addressNetworks returns the ExternalNetworks that Services can have addresses in, the
+// default ones first and then the older ones.
 func addressNetworks(ctx context.Context, reader client.Reader) ([]*netv1.ExternalNetwork, error) {
 	list := &netv1.ExternalNetworkList{}
 	if err := reader.List(ctx, list); err != nil {
@@ -74,7 +91,7 @@ func addressNetworks(ctx context.Context, reader client.Reader) ([]*netv1.Extern
 	}
 	var networks []*netv1.ExternalNetwork
 	for i := range list.Items {
-		if cmp.Or(list.Items[i].Spec.Purpose, netv1.PurposeAddresses) == netv1.PurposeAddresses {
+		if list.Items[i].Spec.Purpose != netv1.PurposeTransit {
 			networks = append(networks, &list.Items[i])
 		}
 	}
@@ -99,8 +116,18 @@ func networkContains(network *netv1.ExternalNetwork, ips []string) bool {
 	return !slices.ContainsFunc(ips, func(ip string) bool { return !util.CIDRContainIP(cidrs, ip) })
 }
 
+// A shared services network is only for a Service that names it or has an address in it.
+func sharedServicesNetwork(network *netv1.ExternalNetwork) bool {
+	return network.Spec.Purpose == netv1.PurposeSharedServices
+}
+
+func noServiceNetwork(reason, format string, args ...any) error {
+	return &netapi.Refusal{Reason: reason, Message: fmt.Sprintf(format, args...)}
+}
+
 // serviceExternalNetwork returns the network of the Service: the one it names, else the
-// one that holds its address, else one that selects it, else the default.
+// one that holds its address, else one that selects it, else the default. A refusal says
+// that there is none.
 func (c *Controller) serviceExternalNetwork(ctx context.Context, svc *corev1.Service) (*netv1.ExternalNetwork, error) {
 	networks, err := addressNetworks(ctx, c.externalNetworks)
 	if err != nil {
@@ -109,17 +136,24 @@ func (c *Controller) serviceExternalNetwork(ctx context.Context, svc *corev1.Ser
 	permitted := func(network *netv1.ExternalNetwork) (bool, error) {
 		return netapi.Permitted(ctx, c.externalNetworks, "", network.Spec.AllowedNamespaces, svc.Namespace)
 	}
+	current := ingressIPs(svc)
 	if name := svc.Annotations[util.LoadBalancerPoolAnnotation]; name != "" {
 		i := slices.IndexFunc(networks, func(n *netv1.ExternalNetwork) bool { return n.Name == name })
 		if i < 0 {
-			return nil, fmt.Errorf("there is no external network %s for addresses", name)
+			// the annotation may still name the old pool of a shared services network
+			i = slices.IndexFunc(networks, func(n *netv1.ExternalNetwork) bool {
+				return len(current) != 0 && sharedServicesNetwork(n) && networkContains(n, current)
+			})
+		}
+		if i < 0 {
+			return nil, noServiceNetwork(netv1.ReasonRefNotFound, "there is no external network %s for addresses", name)
 		}
 		ok, err := permitted(networks[i])
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("external network %s does not permit namespace %s", name, svc.Namespace)
+			return nil, noServiceNetwork(netv1.ReasonNotPermitted, "external network %s does not permit namespace %s", networks[i].Name, svc.Namespace)
 		}
 		return networks[i], nil
 	}
@@ -134,36 +168,36 @@ func (c *Controller) serviceExternalNetwork(ctx context.Context, svc *corev1.Ser
 			continue
 		}
 		usable = append(usable, network)
-		if network.Spec.ServiceSelector == nil {
+		if network.Spec.ServiceSelector == nil || sharedServicesNetwork(network) {
 			continue
 		}
 		selector, err := metav1.LabelSelectorAsSelector(network.Spec.ServiceSelector)
 		if err != nil {
-			return nil, fmt.Errorf("serviceSelector of external network %s: %w", network.Name, err)
+			return nil, noServiceNetwork(netv1.ReasonInvalid, "serviceSelector of external network %s: %v", network.Name, err)
 		}
 		if selector.Matches(labels.Set(svc.Labels)) {
 			selecting = append(selecting, network)
 		}
 	}
-	if current := ingressIPs(svc); len(current) != 0 {
+	if len(current) != 0 {
 		for _, network := range usable {
 			if networkContains(network, current) {
 				return network, nil
 			}
 		}
 		if servedByOvnLb(svc) {
-			return nil, fmt.Errorf("no external network that permits namespace %s holds %s", svc.Namespace, strings.Join(current, ","))
+			return nil, noServiceNetwork(netv1.ReasonRefNotFound, "no external network that permits namespace %s holds %s", svc.Namespace, strings.Join(current, ","))
 		}
 	}
 	if len(selecting) != 0 {
 		return selecting[0], nil
 	}
 	for _, network := range usable {
-		if network.Spec.Default && network.Spec.ServiceSelector == nil {
+		if network.Spec.Default && network.Spec.ServiceSelector == nil && !sharedServicesNetwork(network) {
 			return network, nil
 		}
 	}
-	return nil, fmt.Errorf("no external network selects service %s/%s and there is no default one", svc.Namespace, svc.Name)
+	return nil, noServiceNetwork(netv1.ReasonRefNotFound, "no external network selects service %s/%s and there is no default one", svc.Namespace, svc.Name)
 }
 
 // checkNetworkAnnouncePath says why addresses of the network would not be reachable

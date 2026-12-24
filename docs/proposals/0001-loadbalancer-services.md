@@ -50,7 +50,10 @@ spec:
     from: All
 ```
 
-Only networks with purpose `Addresses` serve Services. Addresses come
+Networks with purpose `Addresses` serve Services. A network with purpose
+`SharedServices` serves only a Service that names it or already has an
+address in it; its selector and `default` do not count. Networks with
+purpose `Transit` serve none. Addresses come
 from the IPAM of the Subnet record of the network (`status.ovnName`), so
 fabric keeps one IPAM.
 
@@ -58,6 +61,10 @@ A Service takes its network in this order: the one that the annotation
 names, the one that holds its current address, one whose
 `serviceSelector` matches (a default one first, then the oldest), the
 default one without a selector. The network must permit the namespace.
+
+A Service keeps the address of its status. It takes another one only when
+`ips` or `address-pool` asks for it, and only after the new one is free and
+claimed. Otherwise the old address stays and a condition says why.
 
 ### Service contract
 

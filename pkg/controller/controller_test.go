@@ -26,6 +26,7 @@ import (
 	fabricinformerfactory "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions"
 	fabricinformer "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions/fabric/v1"
 	ovnipam "github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -34,7 +35,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "failed to set KUBE_FEATURE_WatchListClient: %v\n", err)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	netapitest.Main(m)
 }
 
 type fakeControllerInformers struct {
