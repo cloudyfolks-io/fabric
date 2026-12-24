@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/keymutex"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 	netpolv1alpha2 "sigs.k8s.io/network-policy-api/apis/v1alpha2"
 	anpinformer "sigs.k8s.io/network-policy-api/pkg/client/informers/externalversions"
@@ -43,6 +44,8 @@ import (
 	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/informer"
 	ovnipam "github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/addresses"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -114,10 +117,10 @@ type Controller struct {
 	updateRouterLBRuleQueue workqueue.TypedRateLimitingInterface[*RouterLBRuleInfo]
 	delRouterLBRuleQueue    workqueue.TypedRateLimitingInterface[*RouterLBRuleInfo]
 
-	loadBalancerPoolLister   fabriclister.LoadBalancerPoolLister
-	loadBalancerPoolSynced   cache.InformerSynced
 	addOrUpdateOvnLbSvcQueue workqueue.TypedRateLimitingInterface[string]
 	delOvnLbSvcQueue         workqueue.TypedRateLimitingInterface[*ovnLbSvcRelease]
+	externalNetworks         ctrlclient.Reader
+	serviceAddressClaims     netapi.Addresses
 
 	switchLBRuleLister      fabriclister.SwitchLBRuleLister
 	switchLBRuleSynced      cache.InformerSynced
@@ -380,7 +383,6 @@ func Run(ctx context.Context, config *Configuration) {
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
 	routerLBRuleInformer := fabricInformerFactory.Fabric().V1().RouterLBRules()
 	loadBalancerInformer := fabricInformerFactory.Fabric().V1().LoadBalancers()
-	loadBalancerPoolInformer := fabricInformerFactory.Fabric().V1().LoadBalancerPools()
 	switchLBRuleInformer := fabricInformerFactory.Fabric().V1().SwitchLBRules()
 	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
 	ovnFipInformer := fabricInformerFactory.Fabric().V1().OvnFips()
@@ -603,8 +605,7 @@ func Run(ctx context.Context, config *Configuration) {
 	}
 
 	if config.EnableOvnLbSvc && config.EnableLb {
-		controller.loadBalancerPoolLister = loadBalancerPoolInformer.Lister()
-		controller.loadBalancerPoolSynced = loadBalancerPoolInformer.Informer().HasSynced
+		controller.serviceAddressClaims = addresses.New(controller.ipam)
 		controller.addOrUpdateOvnLbSvcQueue = newTypedRateLimitingQueue("AddOrUpdateOvnLbSvc", custCrdRateLimiter)
 		controller.delOvnLbSvcQueue = newTypedRateLimitingQueue(
 			"DeleteOvnLbSvc",
@@ -700,9 +701,6 @@ func Run(ctx context.Context, config *Configuration) {
 		cacheSyncs = append(cacheSyncs, controller.routerLBRuleSynced, controller.switchLBRuleSynced, controller.loadBalancerSynced)
 	}
 	cacheSyncs = append(cacheSyncs, controller.dnsZoneSynced)
-	if controller.ovnLbSvcEnabled() {
-		cacheSyncs = append(cacheSyncs, controller.loadBalancerPoolSynced)
-	}
 	if controller.config.EnableNP {
 		cacheSyncs = append(cacheSyncs, controller.npsSynced)
 	}
@@ -888,12 +886,8 @@ func Run(ctx context.Context, config *Configuration) {
 	}
 
 	if controller.ovnLbSvcEnabled() {
-		if _, err = loadBalancerPoolInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueAddLoadBalancerPool,
-			UpdateFunc: controller.enqueueUpdateLoadBalancerPool,
-			DeleteFunc: controller.enqueueDeleteLoadBalancerPool,
-		}); err != nil {
-			util.LogFatalAndExit(err, "failed to add loadbalancer pool event handler")
+		if err = controller.startExternalNetworkSource(ctx); err != nil {
+			util.LogFatalAndExit(err, "failed to watch external networks")
 		}
 	}
 
@@ -1257,7 +1251,6 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	if c.ovnLbSvcEnabled() {
 		go wait.Until(runWorker("add/update ovn lb service", c.addOrUpdateOvnLbSvcQueue, c.handleAddOrUpdateOvnLbSvc), time.Second, ctx.Done())
 		go wait.Until(runWorker("delete ovn lb service", c.delOvnLbSvcQueue, c.handleDelOvnLbSvc), time.Second, ctx.Done())
-		go wait.Until(c.resyncLoadBalancerPoolStatus, 30*time.Second, ctx.Done())
 	}
 
 	for range c.config.WorkerNum {
