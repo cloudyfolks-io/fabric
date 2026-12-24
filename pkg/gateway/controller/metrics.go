@@ -18,4 +18,8 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(configRejected, configBuilt)
+	// An alert on the increase misses the first rejection when its series does not exist before.
+	for _, reason := range []string{"translate", "snapshot", "nack"} {
+		configRejected.WithLabelValues(reason)
+	}
 }

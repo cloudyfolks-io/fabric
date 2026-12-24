@@ -30,7 +30,10 @@ type oneFleet struct{}
 
 func (oneFleet) ID(*corev3.Node) string { return fleet }
 
-// publisher turns configurations into snapshots and keeps the last good one.
+// publisher turns configurations into snapshots. A configuration that cannot be built leaves
+// the one before. One that Envoy refuses replaces it all the same: a running Envoy keeps what it
+// had, but one that starts then has nothing of that type until the objects change. The alert
+// FabricGatewayConfigRejected reports it.
 type publisher struct {
 	snapshot func(ir.Config, string) (*cachev3.Snapshot, error)
 	cache    cachev3.SnapshotCache
