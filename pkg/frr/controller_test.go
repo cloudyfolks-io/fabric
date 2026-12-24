@@ -171,3 +171,19 @@ func TestLrpAddressFollowsTheNamedExternalSubnet(t *testing.T) {
 		t.Error("expected two gateway lrps without a named external subnet to be rejected")
 	}
 }
+
+func TestLrpAddressFromTheStatusOfTheVpc(t *testing.T) {
+	vpc := dynamicRoutingVpc("vpc-a", 1001, "transit")
+	vpc.Status.ExternalPorts = []fabricv1.VpcExternalPort{{Subnet: "transit", IP: "10.0.0.31,fd00::31", MAC: "00:00:00:00:00:31"}}
+
+	got, err := lrpAddress(nil, vpc)
+	if err != nil || got != "10.0.0.31" {
+		t.Errorf("expected the address of the status, got %q, %v", got, err)
+	}
+
+	// the OvnEip of an earlier release counts until the status has the port
+	got, err = lrpAddress([]*fabricv1.OvnEip{lrpEip("vpc-b", "transit", "10.0.0.32")}, dynamicRoutingVpc("vpc-b", 1002, "transit"))
+	if err != nil || got != "10.0.0.32" {
+		t.Errorf("expected the address of the ovn-eip, got %q, %v", got, err)
+	}
+}

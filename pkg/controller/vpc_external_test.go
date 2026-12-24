@@ -228,3 +228,14 @@ func TestVpcSyncKeepsTheExternalPortItAdded(t *testing.T) {
 	require.Len(t, ports, 1)
 	require.Equal(t, "public", ports[0].Subnet)
 }
+
+func TestAnnouncePathUsesTheExternalPortOfTheVpc(t *testing.T) {
+	fc := newExternalPortController(t, &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
+		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
+	})
+	c := fc.fakeController
+
+	require.Empty(t, c.checkLrpAnnouncePath("vpc1", "public"))
+	require.NotEmpty(t, c.checkLrpAnnouncePath("vpc1", "other"))
+}
