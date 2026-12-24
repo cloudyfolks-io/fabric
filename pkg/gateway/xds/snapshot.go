@@ -53,7 +53,7 @@ var cipherSuites = []string{
 	"ECDHE-RSA-CHACHA20-POLY1305",
 }
 
-// What RoutePolicy adds is set by policy.go. A route with a policy answers 500 until then.
+// What RoutePolicy adds, set by policy.go.
 var (
 	// policyHTTPFilters run before the router in every connection manager.
 	policyHTTPFilters []*hcmv3.HttpFilter
