@@ -57,6 +57,7 @@ type converter struct {
 	identity map[string]map[string]string // Vpc -> ExternalNetwork -> address
 
 	subnetObjectsBy map[string]*netv1.Subnet // by Subnet record
+	balanced        map[string]bool          // the VIPs of the converted balancers, "<Vpc>/<address>"
 
 	objects []client.Object
 	report  Report
@@ -72,8 +73,8 @@ func Convert(dump *Dump, opts Options) (*Plan, error) {
 		dump: dump, mapping: opts.Overrides, projects: map[string]string{}, namespace: map[string]bool{},
 		vpcs: map[string]*fabricv1.Vpc{}, subnets: map[string]*fabricv1.Subnet{}, vlans: map[string]*fabricv1.Vlan{}, eips: map[string]*oldEip{},
 		external: map[string]*netv1.ExternalNetwork{}, networks: map[string]*netv1.Network{}, subnetObjectsBy: map[string]*netv1.Subnet{}, elastic: map[string]*netv1.ElasticIP{},
-		identity: map[string]map[string]string{},
-		report:   Report{Converted: map[string]int{}},
+		identity: map[string]map[string]string{}, balanced: map[string]bool{},
+		report: Report{Converted: map[string]int{}},
 	}
 	for _, p := range opts.Mapping.Projects {
 		c.projects[p.ExternalID] = p.Namespace

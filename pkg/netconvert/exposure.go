@@ -183,6 +183,13 @@ func (c *converter) elasticIPs() error {
 		c.elastic[name] = out
 		c.emit("ElasticIP", out)
 	}
+	for _, name := range slices.Sorted(maps.Keys(fips)) {
+		if eip := c.eips[name]; eip == nil || !c.publicEip(eip) {
+			for _, fip := range fips[name] {
+				c.block(ref("OvnFip", fip.Name), "its OvnEip %s is not an address of an external network of the plan", name)
+			}
+		}
+	}
 	return nil
 }
 
@@ -388,6 +395,7 @@ func (c *converter) loadBalancers() error {
 		}
 		out := &netv1.LoadBalancer{ObjectMeta: publicMeta(namespace, balancer.Name, &balancer), Spec: spec}
 		out.Status.Address = address
+		c.balanced[balancer.Spec.Vpc+"/"+address] = true
 		c.emit("LoadBalancer", out)
 	}
 	return nil

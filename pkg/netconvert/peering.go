@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 )
@@ -68,6 +70,22 @@ func (c *converter) leftovers() error {
 		if o.GroupVersionKind().Group == group && o.GetKind() != "IP" {
 			c.skip(ref(o.GetKind(), o.GetName()), "it is being deleted and is not converted")
 		}
+	}
+	for _, vip := range c.dump.list(group, "Vip") {
+		subnet, _, _ := unstructured.NestedString(vip.Object, "spec", "subnet")
+		address, _, _ := unstructured.NestedString(vip.Object, "spec", "v4ip")
+		if address == "" {
+			address, _, _ = unstructured.NestedString(vip.Object, "status", "v4ip")
+		}
+		if record := c.subnets[subnet]; record == nil || !c.balanced[record.Spec.Vpc+"/"+address] {
+			c.block(ref("Vip", vip.GetName()), "no public object keeps its address %s reserved; cleanup removes the Vip and frees it", address)
+		}
+	}
+	for _, rule := range c.dump.list(group, "OvnDnatRule") {
+		c.block(ref("OvnDnatRule", rule.GetName()), "it is not converted and its kind is gone")
+	}
+	for _, zone := range c.dump.list(group, "DNSZone") {
+		c.block(ref("DNSZone", zone.GetName()), "it stays a record; the plan makes no public DNSZone and its Subnets name none")
 	}
 	for _, pool := range c.dump.list(group, "LoadBalancerPool") {
 		c.skip(ref("LoadBalancerPool", pool.GetName()), "it is not converted; its kind is gone, so the Services that name it need an ExternalNetwork or keep their rows by hand")

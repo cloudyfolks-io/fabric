@@ -186,3 +186,19 @@ func TestRunbook(t *testing.T) {
 		require.Contains(t, text, order[i])
 	}
 }
+
+// Cleanup removes these kinds, or a controller would not keep what they state.
+func TestNothingIsLeftOutInSilence(t *testing.T) {
+	p := convert(t, Options{},
+		engine("Vip", "reserved", obj{"subnet": web, "v4ip": "10.1.0.50"}),
+		engine("Vip", "internal", obj{"subnet": tenantA + "-main-lb", "v4ip": "100.69.0.10", "type": "switch_lb_vip"}),
+		engine("OvnDnatRule", "ssh", obj{"ovnEip": "web-ip"}),
+		engine("DNSZone", "internal-zone", obj{"zone": "example.test"}),
+		engine("OvnFip", "lost", obj{"ovnEip": "not-there", "vpc": mainVpc, "v4Ip": "10.1.0.21"}))
+	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Vip reserved"), "10.1.0.50")
+	require.Empty(t, blocked(p, "fabric.cloudyfolks.io/Vip internal"), "a converted balancer holds its address")
+	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/OvnDnatRule ssh"))
+	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/DNSZone internal-zone"))
+	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/OvnFip lost"))
+	require.Empty(t, blocked(p, "fabric.cloudyfolks.io/OvnFip web-fip"))
+}
