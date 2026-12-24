@@ -1,0 +1,249 @@
+{
+  "Listeners": [
+    {
+      "Gateway": {
+        "Namespace": "bedrock-gateway",
+        "Name": "public"
+      },
+      "Port": 80,
+      "Bind": 10000,
+      "TLS": false,
+      "Hosts": [
+        {
+          "Hostname": "",
+          "SecretNames": null,
+          "Routes": [
+            {
+              "Name": "bedrock-gateway/redirect/0/0",
+              "Match": {
+                "PathExact": "",
+                "PathPrefix": "/",
+                "PathRegex": "",
+                "Headers": null,
+                "QueryParams": null,
+                "Method": ""
+              },
+              "Filters": {
+                "RequestHeaders": null,
+                "ResponseHeaders": null,
+                "Redirect": {
+                  "Scheme": "https",
+                  "Hostname": "",
+                  "Path": null,
+                  "Port": 443,
+                  "Status": 301
+                },
+                "Rewrite": null,
+                "CORS": null
+              },
+              "Timeouts": {
+                "Request": 0,
+                "BackendRequest": 0
+              },
+              "Backends": null,
+              "DirectStatus": 0,
+              "Policy": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "Gateway": {
+        "Namespace": "bedrock-gateway",
+        "Name": "public"
+      },
+      "Port": 443,
+      "Bind": 10001,
+      "TLS": true,
+      "Hosts": [
+        {
+          "Hostname": "*.example.com",
+          "SecretNames": [
+            "bedrock-gateway/platform"
+          ],
+          "Routes": null
+        },
+        {
+          "Hostname": "*.s3.example.com",
+          "SecretNames": [
+            "rook-ceph/s3"
+          ],
+          "Routes": [
+            {
+              "Name": "rook-ceph/s3/0/0",
+              "Match": {
+                "PathExact": "",
+                "PathPrefix": "/",
+                "PathRegex": "",
+                "Headers": null,
+                "QueryParams": null,
+                "Method": ""
+              },
+              "Filters": {
+                "RequestHeaders": null,
+                "ResponseHeaders": null,
+                "Redirect": null,
+                "Rewrite": null,
+                "CORS": null
+              },
+              "Timeouts": {
+                "Request": 0,
+                "BackendRequest": 0
+              },
+              "Backends": [
+                {
+                  "Cluster": "rook-ceph/rgw/80",
+                  "Weight": 1
+                }
+              ],
+              "DirectStatus": 0,
+              "Policy": null
+            }
+          ]
+        },
+        {
+          "Hostname": "console.example.com",
+          "SecretNames": [
+            "bedrock-gateway/platform"
+          ],
+          "Routes": [
+            {
+              "Name": "bedrock-gateway/console/0/0",
+              "Match": {
+                "PathExact": "",
+                "PathPrefix": "/api",
+                "PathRegex": "",
+                "Headers": null,
+                "QueryParams": null,
+                "Method": ""
+              },
+              "Filters": {
+                "RequestHeaders": null,
+                "ResponseHeaders": null,
+                "Redirect": null,
+                "Rewrite": null,
+                "CORS": null
+              },
+              "Timeouts": {
+                "Request": 0,
+                "BackendRequest": 0
+              },
+              "Backends": [
+                {
+                  "Cluster": "bedrock-gateway/api/8443",
+                  "Weight": 1
+                }
+              ],
+              "DirectStatus": 0,
+              "Policy": null
+            },
+            {
+              "Name": "bedrock-gateway/console/1/0",
+              "Match": {
+                "PathExact": "",
+                "PathPrefix": "/",
+                "PathRegex": "",
+                "Headers": null,
+                "QueryParams": null,
+                "Method": ""
+              },
+              "Filters": {
+                "RequestHeaders": null,
+                "ResponseHeaders": null,
+                "Redirect": null,
+                "Rewrite": null,
+                "CORS": null
+              },
+              "Timeouts": {
+                "Request": 0,
+                "BackendRequest": 0
+              },
+              "Backends": [
+                {
+                  "Cluster": "bedrock-gateway/console/80",
+                  "Weight": 1
+                }
+              ],
+              "DirectStatus": 0,
+              "Policy": null
+            }
+          ]
+        },
+        {
+          "Hostname": "s3.example.com",
+          "SecretNames": [
+            "rook-ceph/s3"
+          ],
+          "Routes": [
+            {
+              "Name": "rook-ceph/s3/0/0",
+              "Match": {
+                "PathExact": "",
+                "PathPrefix": "/",
+                "PathRegex": "",
+                "Headers": null,
+                "QueryParams": null,
+                "Method": ""
+              },
+              "Filters": {
+                "RequestHeaders": null,
+                "ResponseHeaders": null,
+                "Redirect": null,
+                "Rewrite": null,
+                "CORS": null
+              },
+              "Timeouts": {
+                "Request": 0,
+                "BackendRequest": 0
+              },
+              "Backends": [
+                {
+                  "Cluster": "rook-ceph/rgw/80",
+                  "Weight": 1
+                }
+              ],
+              "DirectStatus": 0,
+              "Policy": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "Clusters": [
+    {
+      "Name": "bedrock-gateway/api/8443",
+      "Endpoints": [
+        "10.0.0.1:8443"
+      ],
+      "TLS": null
+    },
+    {
+      "Name": "bedrock-gateway/console/80",
+      "Endpoints": [
+        "10.0.0.1:80"
+      ],
+      "TLS": null
+    },
+    {
+      "Name": "rook-ceph/rgw/80",
+      "Endpoints": [
+        "10.0.0.1:80"
+      ],
+      "TLS": null
+    }
+  ],
+  "Secrets": [
+    {
+      "Name": "bedrock-gateway/platform",
+      "Cert": null,
+      "Key": null
+    },
+    {
+      "Name": "rook-ceph/s3",
+      "Cert": null,
+      "Key": null
+    }
+  ]
+}
