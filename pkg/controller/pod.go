@@ -692,10 +692,9 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				patch[fmt.Sprintf(util.ProviderNetworkTemplate, podNet.ProviderName)] = vlan.Spec.Provider
 			}
 
-			portSecurity := false
-			if pod.Annotations[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] == "true" {
-				portSecurity = true
-			}
+			// Admission may require it, which the annotations of the pod do not say yet.
+			securityKey := fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)
+			portSecurity := pod.Annotations[securityKey] == "true" || admitted[securityKey] == "true"
 
 			vips := c.getVirtualIPs(pod, []*fabricNet{podNet})[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
 			for ip := range strings.SplitSeq(vips, ",") {

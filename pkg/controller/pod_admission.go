@@ -247,7 +247,12 @@ func (c *Controller) admitPodNet(pod *v1.Pod, podNet *fabricNet) (patch map[stri
 	if refusal != nil {
 		return nil, refusal
 	}
-	return nic.Annotations(podNet.ProviderName, result), nil
+	patch = nic.Annotations(podNet.ProviderName, result)
+	// Outside the default subnet a tenant pod sends from its own addresses only.
+	if !platform && record.Name != c.config.DefaultLogicalSwitch && isOvnSubnet(record) {
+		patch[fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)] = "true"
+	}
+	return patch, nil
 }
 
 // releaseRefusedAddress gives back the address of a refused interface, so that pods that

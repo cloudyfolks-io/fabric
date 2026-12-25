@@ -350,6 +350,7 @@ func TestAdmitPodNetBandwidth(t *testing.T) {
 	require.Equal(t, map[string]any{
 		"fabric.cloudyfolks.io/effective_ingress_rate": "50",
 		"fabric.cloudyfolks.io/effective_egress_rate":  nil,
+		"fabric.cloudyfolks.io/port_security":          "true",
 	}, patch)
 
 	checkNIC = func(nic.Input) (nic.Result, *netapi.Refusal) {
@@ -593,4 +594,25 @@ func TestSharedPoolServesTheNamespacesItLists(t *testing.T) {
 	require.NoError(t, c.checkPodPool(pod, "b.s.hash", "shared", false))
 	pod.Namespace = "c"
 	requireRefusal(t, c.checkPodPool(pod, "b.s.hash", "shared", false), netv1.ReasonNotPermitted)
+}
+
+// A tenant pod on a Subnet that is not the default one gets port security without asking.
+func TestAdmissionRequiresPortSecurity(t *testing.T) {
+	const key = "fabric.cloudyfolks.io/port_security"
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+
+	patch, err := f.admit("a", f.record, nil)
+	require.NoError(t, err)
+	require.Equal(t, "true", patch[key])
+
+	patch, err = f.admit("kube-system", f.record, nil)
+	if err == nil {
+		require.NotContains(t, patch, key)
+	}
+
+	c.config.DefaultLogicalSwitch = f.record.Name
+	patch, err = f.admit("a", f.record, nil)
+	require.NoError(t, err)
+	require.NotContains(t, patch, key)
 }
