@@ -93,7 +93,8 @@ func TestEveryNamespaceWithPodsMayUseTheSubnet(t *testing.T) {
 		object("v1", "Pod", "platform", "guest", nil, obj{switchNote: web}),
 		object("v1", "Pod", "kube-system", "system", nil, obj{switchNote: web}))
 	allowed := find[*netv1.Subnet](t, p, web).Spec.AllowedNamespaces
-	require.Equal(t, []string{"kube-system", "platform"}, allowed.Selector.MatchExpressions[0].Values)
+	require.Equal(t, []string{"kube-system", "platform", tenantA}, allowed.Selector.MatchExpressions[0].Values,
+		"the selector also has to permit the namespace of the Subnet")
 }
 
 func TestAGroupOfAnotherNamespace(t *testing.T) {
@@ -201,4 +202,46 @@ func TestNothingIsLeftOutInSilence(t *testing.T) {
 	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/DNSZone internal-zone"))
 	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/OvnFip lost"))
 	require.Empty(t, blocked(p, "fabric.cloudyfolks.io/OvnFip web-fip"))
+}
+
+// spec.cidrs is never narrowed again, and a wide range overlaps every peer.
+func TestAGatewayDoesNotWidenItsNetwork(t *testing.T) {
+	p := convert(t, Options{})
+	require.Equal(t, []string{"10.1.0.0/24", "100.69.0.0/24"}, find[*netv1.Network](t, p, mainVpc).Spec.CIDRs)
+	require.Empty(t, find[*netv1.InternetGateway](t, p, "out-ip").Spec.SubnetRefs)
+	require.Contains(t, p.Report.Skipped, Finding{
+		Object: "fabric.cloudyfolks.io/Vpc " + mainVpc,
+		Reason: "SNAT translates 10.0.0.0/8, which is not inside a range of a Subnet; the Network does not get it",
+	})
+}
+
+func TestAPeeringStatesTheRoutesThatTheRouterHas(t *testing.T) {
+	more := func(vpc, cidr, gateway string) obj {
+		return engine("Subnet", vpc+"-more", obj{"vpc": vpc, "cidrBlock": cidr, "gateway": gateway, "namespaces": []any{"platform"}})
+	}
+	for name, c := range map[string]struct {
+		more    obj
+		finding string
+	}{
+		"the side of the object": {more("green", "10.41.0.0/24", "10.41.0.1"), "fabric.cloudyfolks.io/Vpc blue peering green"},
+		"the other side":         {more("blue", "10.40.0.0/24", "10.40.0.1"), "fabric.cloudyfolks.io/Vpc green peering blue"},
+	} {
+		p := convert(t, Options{}, c.more)
+		require.Contains(t, blocked(p, c.finding), "would import", name)
+		var routes [][]string
+		for _, o := range p.Objects {
+			if peering, ok := o.(*netv1.NetworkPeering); ok && peering.Spec.NetworkRef.Name == "blue" && peering.Spec.PeerRef.Name == "green" {
+				routes = append(routes, peering.Status.Routes)
+			}
+		}
+		require.Equal(t, [][]string{{"10.31.0.0/24"}}, routes, name)
+	}
+}
+
+// Isolated drops the traffic inside the Subnet, which private allows.
+func TestAPrivateSubnetIsBlocked(t *testing.T) {
+	p := convert(t, Options{}, engine("Subnet", web, obj{"vpc": mainVpc, "cidrBlock": "10.1.0.0/24", "gateway": "10.1.0.1",
+		"namespaces": []any{tenantA}, "private": true, "allowSubnets": []any{"10.2.0.0/24"}}))
+	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Subnet "+web), "private")
+	require.NotContains(t, names(t, p), "Subnet "+tenantA+"/"+web)
 }

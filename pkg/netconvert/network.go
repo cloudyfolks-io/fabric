@@ -76,6 +76,17 @@ func (c *converter) peers(vpc *fabricv1.Vpc) map[string]*fabricv1.VpcPeering {
 	return out
 }
 
+// destination is the range of a static route, which may be a single address.
+func destination(cidr string) (netip.Prefix, bool) {
+	if a, err := netip.ParseAddr(cidr); err == nil {
+		return netip.PrefixFrom(a, a.BitLen()), true
+	}
+	if p := prefixes(cidr); len(p) == 1 {
+		return p[0], true
+	}
+	return netip.Prefix{}, false
+}
+
 // peerRoute says whether a static route is what a NetworkPeering gives: a range of the
 // peer through the link to it.
 func (c *converter) peerRoute(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (link, toPeer bool) {
@@ -87,14 +98,9 @@ func (c *converter) peerRoute(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (l
 		if !slices.ContainsFunc(prefixes(peering.LocalConnectIP), func(p netip.Prefix) bool { return p.Contains(hop) }) {
 			continue
 		}
-		destination := prefixes(route.CIDR)
-		if len(destination) == 0 {
-			if a, err := netip.ParseAddr(route.CIDR); err == nil {
-				destination = []netip.Prefix{netip.PrefixFrom(a, a.BitLen())}
-			}
-		}
-		inPeer := len(destination) == 1 && slices.ContainsFunc(c.subnetsOf(name), func(s *fabricv1.Subnet) bool {
-			return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return contains(p, destination[0]) })
+		to, ok := destination(route.CIDR)
+		inPeer := ok && slices.ContainsFunc(c.subnetsOf(name), func(s *fabricv1.Subnet) bool {
+			return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return contains(p, to) })
 		})
 		return true, inPeer
 	}
@@ -215,9 +221,12 @@ func (c *converter) networkObjects() error {
 			continue
 		}
 
-		sources := c.sources(rules, name)
-		if c.whole(name, sources) {
-			ranges = append(ranges, sources...)
+		// A range of a Network is never removed again, and a wider one than the Subnets would
+		// overlap every peer. So what SNAT translates beyond the Subnets stays out.
+		for _, source := range c.sources(rules, name) {
+			if len(subnets) != 0 && !slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return contains(p, source) }) {
+				c.skip(object, "SNAT translates %s, which is not inside a range of a Subnet; the Network does not get it", source)
+			}
 		}
 		cidrs := cover(ranges)
 		if len(cidrs) > maxCIDRs {
@@ -340,6 +349,10 @@ func (c *converter) subnetObjects() error {
 			c.block(object, "a centralized gateway cannot be expressed")
 			continue
 		}
+		if record.Spec.Private {
+			c.block(object, "private lets the ports of the Subnet reach each other, which an isolated Subnet does not")
+			continue
+		}
 		options, problem := dhcp(record)
 		if options == nil {
 			c.block(object, "%s", problem)
@@ -347,15 +360,12 @@ func (c *converter) subnetObjects() error {
 		}
 		spec := netv1.SubnetSpec{
 			NetworkRef: netv1.ObjectRef{Name: network.Name}, CIDRs: cidrsOf(record), Gateway: record.Spec.Gateway,
-			DHCP: options, Isolated: record.Spec.Private,
+			DHCP: options,
 		}
 		for _, entry := range record.Spec.ExcludeIps {
 			if !slices.Contains(strings.Split(record.Spec.Gateway, ","), entry) {
 				spec.ExcludeIPs = append(spec.ExcludeIPs, entry)
 			}
-		}
-		if record.Spec.Private {
-			spec.IsolationExceptions = &netv1.IsolationExceptions{From: record.Spec.AllowSubnets, To: record.Spec.AllowSubnets}
 		}
 		var others []string
 		for _, users := range []map[string]bool{c.usage.subnets[name], setOf(record.Spec.Namespaces)} {
@@ -366,6 +376,8 @@ func (c *converter) subnetObjects() error {
 			}
 		}
 		if len(others) != 0 {
+			// A selector permits only what it matches, the own namespace of the Subnet too.
+			others = append(others, network.Namespace)
 			slices.Sort(others)
 			spec.AllowedNamespaces = namespaceSelector(others)
 		}

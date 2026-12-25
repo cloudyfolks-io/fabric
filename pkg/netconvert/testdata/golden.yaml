@@ -321,10 +321,8 @@ metadata:
   namespace: t-aaaaaaaaaa
 spec:
   cidrs:
-  - 10.0.0.0/8
+  - 10.1.0.0/24
   - 100.69.0.0/24
-  - 172.16.0.0/12
-  - 192.168.0.0/16
 status:
   externalAddresses:
   - address: 192.168.77.10
@@ -542,6 +540,18 @@ status:
     {
       "object": "fabric.cloudyfolks.io/Vpc red",
       "reason": "it has no identity on the shared services network services today and gets one"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-aaaaaaaaaa-main",
+      "reason": "SNAT translates 10.0.0.0/8, which is not inside a range of a Subnet; the Network does not get it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-aaaaaaaaaa-main",
+      "reason": "SNAT translates 172.16.0.0/12, which is not inside a range of a Subnet; the Network does not get it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-aaaaaaaaaa-main",
+      "reason": "SNAT translates 192.168.0.0/16, which is not inside a range of a Subnet; the Network does not get it"
     },
     {
       "object": "fabric.cloudyfolks.io/Vpc t-bbbbbbbbbb-empty",

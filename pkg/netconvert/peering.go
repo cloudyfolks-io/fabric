@@ -36,6 +36,12 @@ func (c *converter) peerings() error {
 				c.block(object, "the other side does not peer back or is not converted")
 				continue
 			}
+			// Also for the side that gets no object of its own.
+			live := c.routesThrough(vpc, peering)
+			if wanted := ipv4(remote.Spec.CIDRs); !slices.Equal(live, wanted) {
+				c.block(object, "the router reaches [%s] through it and the NetworkPeering would import [%s]",
+					strings.Join(live, ", "), strings.Join(wanted, ", "))
+			}
 			if local.Namespace == remote.Namespace && name > peering.RemoteVpc {
 				continue
 			}
@@ -56,11 +62,42 @@ func (c *converter) peerings() error {
 			}}
 			out.Status.Phase = netv1.PeeringActive
 			out.Status.ConnectCIDR = link.Masked().String()
-			out.Status.Routes = remote.Spec.CIDRs
+			// What is in the status counts as held: it is imported without the overlap check.
+			out.Status.Routes = live
 			c.emit("NetworkPeering", out)
 		}
 	}
 	return nil
+}
+
+// routesThrough are the ranges of the peer that the router reaches through the link today.
+// A route through it to another range is blocked as a static route.
+func (c *converter) routesThrough(vpc *fabricv1.Vpc, peering *fabricv1.VpcPeering) []string {
+	var out []string
+	for _, route := range vpc.Spec.StaticRoutes {
+		hop, err := netip.ParseAddr(route.NextHopIP)
+		if err != nil || !slices.ContainsFunc(prefixes(peering.LocalConnectIP), func(p netip.Prefix) bool { return p.Contains(hop) }) {
+			continue
+		}
+		if _, toPeer := c.peerRoute(vpc, route); toPeer {
+			to, _ := destination(route.CIDR)
+			out = append(out, to.String())
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// ipv4 returns the ranges that a peering can route, in the order of routesThrough.
+func ipv4(ranges []string) []string {
+	var out []string
+	for _, p := range prefixes(ranges...) {
+		if p.Addr().Is4() {
+			out = append(out, p.String())
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // leftovers lists what stays as it is and what a person should know about it.
