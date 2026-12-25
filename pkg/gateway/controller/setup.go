@@ -58,7 +58,7 @@ const (
 // options are the parts that a test replaces.
 type options struct {
 	translate func(translate.Input) (ir.Config, translate.Statuses, error)
-	snapshot  func(ir.Config, string) (*cachev3.Snapshot, error)
+	snapshot  func(ir.Config, string, map[string]netip.Addr) (*cachev3.Snapshot, error)
 	// listen are the addresses of the discovery service.
 	listen func(port int32) []string
 	// podIPs are the addresses that the Service names.

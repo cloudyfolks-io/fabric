@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -35,14 +36,14 @@ func (oneFleet) ID(*corev3.Node) string { return fleet }
 // had, but one that starts then has nothing of that type until the objects change. The alert
 // FabricGatewayConfigRejected reports it.
 type publisher struct {
-	snapshot func(ir.Config, string) (*cachev3.Snapshot, error)
+	snapshot func(ir.Config, string, map[string]netip.Addr) (*cachev3.Snapshot, error)
 	cache    cachev3.SnapshotCache
 
 	mu      sync.Mutex
 	version string
 }
 
-func newPublisher(snapshot func(ir.Config, string) (*cachev3.Snapshot, error)) *publisher {
+func newPublisher(snapshot func(ir.Config, string, map[string]netip.Addr) (*cachev3.Snapshot, error)) *publisher {
 	return &publisher{snapshot: snapshot, cache: cachev3.NewSnapshotCache(true, oneFleet{}, nil)}
 }
 
@@ -58,7 +59,7 @@ func (p *publisher) publish(ctx context.Context, cfg ir.Config) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if version != p.version {
-		snapshot, err := p.snapshot(cfg, version)
+		snapshot, err := p.snapshot(cfg, version, nil)
 		if err == nil {
 			err = snapshot.Consistent()
 		}

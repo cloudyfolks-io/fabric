@@ -22,6 +22,7 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	gatewayv1 "github.com/cloudyfolks-io/fabric/pkg/apis/gateway/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/gateway/infra"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/ir"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/translate"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -103,8 +104,11 @@ func (r *reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		configRejected.WithLabelValues("translate").Inc()
 		return reconcile.Result{}, fmt.Errorf("translate: %w", err)
 	}
+	// It adds the addresses to the statuses, so it runs before they are written.
+	served := infra.Apply(ctx, r.client, in.Gateways, cfg.Listeners, statuses.Gateways)
 	// The objects report also when Envoy keeps its old configuration.
 	return reconcile.Result{RequeueAfter: resync}, errors.Join(
+		served,
 		r.publisher.publish(ctx, cfg),
 		writeStatuses(ctx, r.client, in, statuses),
 	)

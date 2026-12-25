@@ -1,6 +1,15 @@
 {
   "clusters": {
     "a": {
+      "circuitBreakers": {
+        "thresholds": [
+          {
+            "maxConnections": 100000,
+            "maxPendingRequests": 100000,
+            "maxRequests": 100000
+          }
+        ]
+      },
       "connectTimeout": "10s",
       "edsClusterConfig": {
         "edsConfig": {

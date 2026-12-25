@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -47,9 +48,15 @@ func fakeTranslate(in translate.Input) (ir.Config, translate.Statuses, error) {
 	accepted := []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted"}}
 	st := translate.Statuses{
 		GatewayClasses: map[string]gwv1.GatewayClassStatus{},
+		Gateways:       map[k8stypes.NamespacedName]gwv1.GatewayStatus{},
 		HTTPRoutes:     map[k8stypes.NamespacedName]gwv1.HTTPRouteStatus{},
 	}
 	cfg := ir.Config{}
+	for _, gw := range in.Gateways {
+		name := client.ObjectKeyFromObject(&gw)
+		st.Gateways[name] = gwv1.GatewayStatus{Conditions: accepted}
+		cfg.Listeners = append(cfg.Listeners, ir.Listener{Gateway: name, Port: 80, Bind: 10000})
+	}
 	for _, class := range in.GatewayClasses {
 		if class.Spec.ControllerName == gateway.ControllerName {
 			st.GatewayClasses[class.Name] = gwv1.GatewayClassStatus{Conditions: accepted}
@@ -66,8 +73,8 @@ func fakeTranslate(in translate.Input) (ir.Config, translate.Statuses, error) {
 			for _, ref := range rule.BackendRefs {
 				key := translate.BackendKey{Namespace: route.Namespace, Service: string(ref.Name), Port: *ref.Port}
 				st.Backends = append(st.Backends, key)
-				endpoints, _ := in.Endpoints(key)
-				cfg.Clusters = append(cfg.Clusters, ir.Cluster{Name: fmt.Sprintf("%s/%s", route.Namespace, ref.Name), Endpoints: endpoints})
+				backends, _ := in.Endpoints(key)
+				cfg.Clusters = append(cfg.Clusters, ir.Cluster{Name: fmt.Sprintf("%s/%s", route.Namespace, ref.Name), Endpoints: backends.Addresses})
 			}
 		}
 	}
@@ -75,7 +82,7 @@ func fakeTranslate(in translate.Input) (ir.Config, translate.Statuses, error) {
 }
 
 // fakeSnapshot names a cluster after the configuration's cluster and its endpoints.
-func fakeSnapshot(cfg ir.Config, version string) (*cachev3.Snapshot, error) {
+func fakeSnapshot(cfg ir.Config, version string, _ map[string]netip.Addr) (*cachev3.Snapshot, error) {
 	var clusters []types.Resource
 	for _, c := range cfg.Clusters {
 		clusters = append(clusters, &clusterv3.Cluster{Name: fmt.Sprintf("%s=%v", c.Name, c.Endpoints)})
@@ -246,6 +253,25 @@ func TestController(t *testing.T) {
 			return slices.ContainsFunc(class.Status.Conditions, func(c metav1.Condition) bool {
 				return c.Type == "Accepted" && c.Status == metav1.ConditionTrue
 			})
+		})
+	})
+
+	t.Run("a Gateway gets its Service and says so", func(t *testing.T) {
+		gw := &gwv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "public"},
+			Spec: gwv1.GatewaySpec{GatewayClassName: "fabric", Listeners: []gwv1.Listener{
+				{Name: "http", Port: 80, Protocol: gwv1.HTTPProtocolType},
+			}},
+		}
+		api.Create(t, gw)
+		services := &corev1.ServiceList{}
+		require.Eventually(t, func() bool {
+			err := api.Client.List(ctx, services, client.InNamespace(gateway.Namespace),
+				client.MatchingLabels{gateway.ManagedByLabel: gateway.ServiceLabelValue(ns, "public")})
+			return err == nil && len(services.Items) == 1
+		}, 10*time.Second, 100*time.Millisecond)
+		api.Eventually(t, gw, func() bool {
+			return slices.ContainsFunc(gw.Status.Conditions, func(c metav1.Condition) bool { return c.Type == "Programmed" })
 		})
 	})
 

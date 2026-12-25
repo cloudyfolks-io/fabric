@@ -517,11 +517,11 @@ func (t *translation) backend(namespace string, ref gwv1.BackendObjectReference)
 // make it reachable.
 func (t *translation) cluster(c *compiled, key BackendKey) (ir.Cluster, *netapi.Refusal) {
 	c.backends = append(c.backends, key)
-	endpoints, refusal := t.in.Endpoints(key)
+	backends, refusal := t.in.Endpoints(key)
 	if refusal != nil {
 		return ir.Cluster{}, refusal
 	}
-	endpoints = slices.Clone(endpoints)
+	endpoints := slices.Clone(backends.Addresses)
 	slices.SortFunc(endpoints, func(a, b netip.AddrPort) int { return a.Compare(b) })
-	return ir.Cluster{Name: key.Namespace + "/" + key.Service + "/" + strconv.Itoa(int(key.Port)), Endpoints: endpoints}, nil
+	return ir.Cluster{Name: key.Namespace + "/" + key.Service + "/" + strconv.Itoa(int(key.Port)), VPC: backends.VPC, Endpoints: endpoints}, nil
 }

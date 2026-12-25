@@ -92,7 +92,7 @@ func (t *translation) binds(keys []gatewayPort) map[gatewayPort]int32 {
 	out := map[gatewayPort]int32{}
 	used := map[int32]bool{}
 	for _, k := range keys {
-		bind := current[k.gateway.Namespace+"."+k.gateway.Name][k.port]
+		bind := current[gatewayapi.ServiceLabelValue(k.gateway.Namespace, k.gateway.Name)][k.port]
 		if bind >= firstBind && !used[bind] {
 			out[k], used[bind] = bind, true
 		}

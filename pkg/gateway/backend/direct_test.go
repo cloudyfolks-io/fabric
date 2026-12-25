@@ -58,10 +58,11 @@ func resolve(t *testing.T, ns, svc string, port int32, objs ...client.Object) ([
 	key := translate.BackendKey{Namespace: ns, Service: svc, Port: port}
 	require.NoError(t, d.Sync(context.Background(), []translate.BackendKey{key}))
 	got, refusal := d.Endpoints(key)
+	require.Empty(t, got.VPC, "Envoy reaches the default VPC from its own address")
 	if refusal != nil {
-		return got, refusal.Reason
+		return got.Addresses, refusal.Reason
 	}
-	return got, ""
+	return got.Addresses, ""
 }
 
 func TestDirect(t *testing.T) {

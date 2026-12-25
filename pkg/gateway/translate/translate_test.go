@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	gatewayapi "github.com/cloudyfolks-io/fabric/pkg/gateway"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/ir"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
@@ -44,8 +45,8 @@ spec: {controllerName: gateway.network.cloudyfolks.io/controller}
 // load reads YAML objects into an Input. Every Service port has one endpoint, 10.0.0.1.
 func load(t *testing.T, docs ...string) Input {
 	t.Helper()
-	in := Input{Endpoints: func(k BackendKey) ([]netip.AddrPort, *netapi.Refusal) {
-		return []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("10.0.0.1"), uint16(k.Port))}, nil
+	in := Input{Endpoints: func(k BackendKey) (Backends, *netapi.Refusal) {
+		return Backends{Addresses: []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("10.0.0.1"), uint16(k.Port))}}, nil
 	}}
 	dec := yaml.NewYAMLOrJSONDecoder(strings.NewReader(strings.Join(append([]string{class}, docs...), "\n---\n")), 4096)
 	for {
@@ -671,9 +672,9 @@ func TestBackends(t *testing.T) {
 			in := load(t, httpGateway, route("r", "  rules: [{backendRefs: "+test.refs+"}]"),
 				service("infra", "svc", 80), service("infra", "two", 80, 81), service("other", "svc", 80), test.grant)
 			endpoints := in.Endpoints
-			in.Endpoints = func(k BackendKey) ([]netip.AddrPort, *netapi.Refusal) {
+			in.Endpoints = func(k BackendKey) (Backends, *netapi.Refusal) {
 				if k.Port == 81 {
-					return nil, &netapi.Refusal{Reason: "UnsupportedValue", Message: "no"}
+					return Backends{}, &netapi.Refusal{Reason: "UnsupportedValue", Message: "no"}
 				}
 				return endpoints(k)
 			}
@@ -700,11 +701,11 @@ func TestBackendsOfTheResolver(t *testing.T) {
 		route("b", "  rules: [{backendRefs: [{name: svc, port: 80}, {name: svc, port: 81}]}]"),
 		`{apiVersion: gateway.networking.k8s.io/v1, kind: HTTPRoute, metadata: {namespace: app, name: refused}, spec: {parentRefs: [{namespace: infra, name: gw}], rules: [{backendRefs: [{name: svc, port: 80}]}]}}`,
 		service("infra", "svc", 80, 81), service("app", "svc", 80))
-	in.Endpoints = func(k BackendKey) ([]netip.AddrPort, *netapi.Refusal) {
+	in.Endpoints = func(k BackendKey) (Backends, *netapi.Refusal) {
 		if k.Port == 81 {
-			return nil, &netapi.Refusal{Reason: "BackendNotFound", Message: "not yet"}
+			return Backends{}, &netapi.Refusal{Reason: "BackendNotFound", Message: "not yet"}
 		}
-		return nil, nil
+		return Backends{}, nil
 	}
 	cfg, status := translateOK(t, in)
 	require.Equal(t, []BackendKey{{"infra", "svc", 80}, {"infra", "svc", 81}}, status.Backends,
@@ -888,4 +889,25 @@ func TestGolden(t *testing.T) {
 	want, err := os.ReadFile("testdata/platform.golden.json")
 	require.NoError(t, err)
 	require.Equal(t, string(want), string(got))
+}
+
+// The VPC of the backends goes with the cluster: Envoy binds its address for that VPC.
+func TestClustersKeepTheVPCOfTheirBackends(t *testing.T) {
+	in := load(t, httpGateway, route("r", "  rules: [{backendRefs: [{name: svc, port: 80}]}]"), service("infra", "svc", 80))
+	in.Endpoints = func(BackendKey) (Backends, *netapi.Refusal) {
+		return Backends{VPC: "vpc-a"}, nil
+	}
+	cfg, _ := translateOK(t, in)
+	require.Equal(t, []ir.Cluster{{Name: "infra/svc/80", VPC: "vpc-a"}}, cfg.Clusters)
+}
+
+// The label of the Service of a Gateway with a long name is cut, and its ports stay.
+func TestBindsOfALongGatewayNameStay(t *testing.T) {
+	name := strings.Repeat("g", 80)
+	long := strings.Replace(httpGateway, "name: gw", "name: "+name, 1)
+	kept := `{apiVersion: v1, kind: Service, metadata: {namespace: fabric-gateway, name: kept, labels: {"gateway.network.cloudyfolks.io/gateway": "` +
+		gatewayapi.ServiceLabelValue("infra", name) + `"}}, spec: {ports: [{port: 80, targetPort: 10007}]}}`
+	cfg, _ := translateOK(t, load(t, long, kept))
+	require.Len(t, cfg.Listeners, 1)
+	require.Equal(t, int32(10007), cfg.Listeners[0].Bind)
 }

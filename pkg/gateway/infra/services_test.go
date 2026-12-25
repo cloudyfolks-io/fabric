@@ -222,7 +222,7 @@ func TestApplyTakesOverAServiceThatNamesTheGateway(t *testing.T) {
 			{Name: "p80", Port: 80, TargetPort: intstr.FromInt32(10007)},
 			{Name: "p443", Port: 443, TargetPort: intstr.FromInt32(443)},
 		},
-		"with one port without a name": {{Port: 8080}},
+		"with one port without a name":                {{Port: 8080}},
 		"with the name of the port on another number": {{Name: "p80", Port: 8080}},
 		"with the number of the port for UDP": {
 			{Name: "p80", Port: 80, TargetPort: intstr.FromInt32(10007)},

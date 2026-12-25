@@ -42,12 +42,7 @@ func TestAPIServerTakesTheGatewayOfTheChart(t *testing.T) {
 			continue
 		}
 		count++
-		validation := metav1.FieldValidationStrict
-		if object.GetKind() == "Subnet" {
-			// spec.transit is of the Subnet controller, not of these CRDs yet.
-			validation = metav1.FieldValidationWarn
-		}
-		err := api.Client.Create(context.Background(), object, client.DryRunAll, client.FieldValidation(validation))
+		err := api.Client.Create(context.Background(), object, client.DryRunAll, client.FieldValidation(metav1.FieldValidationStrict))
 		assert.NoError(t, err, "%s %s", object.GetKind(), object.GetName())
 	}
 	assert.Equal(t, 9, count)

@@ -214,6 +214,7 @@
   "Clusters": [
     {
       "Name": "bedrock-gateway/api/8443",
+      "VPC": "",
       "Endpoints": [
         "10.0.0.1:8443"
       ],
@@ -221,6 +222,7 @@
     },
     {
       "Name": "bedrock-gateway/console/80",
+      "VPC": "",
       "Endpoints": [
         "10.0.0.1:80"
       ],
@@ -228,6 +230,7 @@
     },
     {
       "Name": "rook-ceph/rgw/80",
+      "VPC": "",
       "Endpoints": [
         "10.0.0.1:80"
       ],

@@ -55,14 +55,19 @@ func (d *Direct) Sync(ctx context.Context, want []translate.BackendKey) error {
 }
 
 // Endpoints returns what Sync found.
-func (d *Direct) Endpoints(key translate.BackendKey) ([]netip.AddrPort, *netapi.Refusal) {
+func (d *Direct) Endpoints(key translate.BackendKey) (translate.Backends, *netapi.Refusal) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	r, ok := d.resolved[key]
 	if !ok {
-		return nil, refuse(gwv1.RouteReasonBackendNotFound, "the backend is not resolved").refusal
+		return translate.Backends{}, refuse(gwv1.RouteReasonBackendNotFound, "the backend is not resolved").refusal
 	}
-	return r.endpoints, r.refusal
+	return translate.Backends{Addresses: r.endpoints}, r.refusal
+}
+
+// Sources is empty: Envoy reaches the default VPC from the address of its pod.
+func (d *Direct) Sources(string) map[string]netip.Addr {
+	return nil
 }
 
 func refuse(reason gwv1.RouteConditionReason, message string) result {
