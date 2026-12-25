@@ -49,7 +49,6 @@ func (c *Controller) gc() error {
 		c.gcStaticRoute,
 		c.gcLogicalRouterPort,
 		c.gcIP,
-		c.gcVip,
 		c.gcLbSvcPods,
 		c.gcRouterLBRules,
 	}
@@ -243,42 +242,6 @@ func (c *Controller) gcStaleNode(node string, cleanup func() error) error {
 	return cleanup()
 }
 
-func (c *Controller) gcVip() error {
-	klog.Infof("start to gc vips")
-	selector, err := util.LabelSelectorNotEmpty(util.IPReservedLabel)
-	if err != nil {
-		klog.Errorf("failed to generate selector for label %s: %v", util.IPReservedLabel, err)
-		return err
-	}
-	vips, err := c.virtualIpsLister.List(selector)
-	if err != nil {
-		klog.Errorf("failed to list vips: %v", err)
-		return err
-	}
-	for _, vip := range vips {
-		portName := vip.Labels[util.IPReservedLabel]
-		portNameSplits := strings.Split(portName, ".")
-		if len(portNameSplits) >= 2 {
-			podName := portNameSplits[0]
-			namespace := portNameSplits[1]
-			_, err := c.podsLister.Pods(namespace).Get(podName)
-			if err != nil {
-				if k8serrors.IsNotFound(err) {
-					if err = c.releaseVip(vip.Name); err != nil {
-						klog.Errorf("failed to clean label from vip %s, %v", vip.Name, err)
-						return err
-					}
-					continue
-				}
-				klog.Error(err)
-				return err
-			}
-		}
-	}
-	klog.Infof("finish to gc vips")
-	return nil
-}
-
 func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
 	if _, ok := c.ipam.GetSubnet(ip.Spec.Subnet); !ok {
 		return false, nil
@@ -448,29 +411,22 @@ func (c *Controller) markAndCleanLSP() error {
 	}
 	ipMap.Add(vmLsps...)
 
-	vips, err := c.virtualIpsLister.List(labels.Everything())
+	vips, err := c.existingVips()
 	if err != nil {
-		klog.Errorf("failed to list virtual ip, %v", err)
+		klog.Error(err)
 		return err
 	}
 	vipsMap := strset.NewWithSize(len(vips))
 	for _, vip := range vips {
-		if vip.Spec.Type != "" {
-			subnetName := vip.Spec.Subnet
-			if subnetName == "" {
-				klog.Errorf("failed to gc vip '%s', subnet should be set", vip.Name)
-				continue
-			}
-
-			subnet, err := c.subnetsLister.Get(subnetName)
-			if err != nil {
-				klog.Errorf("failed to get subnet %s: %v", subnetName, err)
-				continue
-			}
-
-			portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, subnet.Spec.Provider)
-			vipsMap.Add(portName)
+		if vip.kind == "" {
+			continue
 		}
+		subnet, err := c.subnetsLister.Get(vip.subnet)
+		if err != nil {
+			klog.Errorf("failed to get subnet %s: %v", vip.subnet, err)
+			continue
+		}
+		vipsMap.Add(ovs.PodNameToPortName(vip.name, vip.namespace, subnet.Spec.Provider))
 	}
 	lsps, err := c.OVNNbClient.ListNormalLogicalSwitchPorts(false, nil)
 	if err != nil {

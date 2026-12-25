@@ -118,7 +118,7 @@ func (c *Controller) releaseDeletingSubnetAddresses(subnet *fabricv1.Subnet) err
 		return err
 	}
 	if users.EqualInt64(1) {
-		if err = c.releaseUnmarkedProbeVIP(subnet.Name); err != nil {
+		if err = c.releaseHealthCheckSource(subnet.Name); err != nil {
 			return err
 		}
 	}

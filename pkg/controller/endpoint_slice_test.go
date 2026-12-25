@@ -24,7 +24,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -60,12 +59,10 @@ func TestHealthCheckedServiceWithoutBackendsDoesNotReserveVIP(t *testing.T) {
 	t.Run("unchanged Service", func(t *testing.T) {
 		fc, err := newFakeControllerWithOptions(t, fixture)
 		require.NoError(t, err)
-		fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 		fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", "192.0.2.15:80", "default/app", "service-uid").Return(false, nil).MaxTimes(1)
 
 		reconcileErr := fc.fakeController.handleUpdateEndpointSlice("default/app")
-		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Get(context.Background(), subnet, metav1.GetOptions{})
-		require.True(t, apierrors.IsNotFound(err), "empty listener reserved a health-check VIP")
+		require.Empty(t, heldAddresses(fc.fakeController, "Subnet//"+subnet), "empty listener claimed a health check source")
 		require.NoError(t, reconcileErr)
 	})
 
@@ -101,6 +98,15 @@ func healthCheckBackendPod(namespace, name, ip string) *corev1.Pod {
 	}}
 }
 
+// useHealthCheckSource gives the subnet of the backends a source. A subnet without one is
+// not in IPAM here, so no source can be claimed.
+func useHealthCheckSource(t *testing.T, c *Controller, address string) {
+	t.Helper()
+	require.NoError(t, c.ipam.AddOrUpdateSubnet("tenant-subnet", "10.0.0.0/24", "10.0.0.1", nil))
+	patch := util.KVPatch{util.HealthCheckSourceAnnotation: address}
+	require.NoError(t, util.PatchAnnotations(c.config.FabricClient.FabricV1().Subnets(), "tenant-subnet", patch))
+}
+
 func healthCheckBackendSubnet() *fabricv1.Subnet {
 	return &fabricv1.Subnet{
 		ObjectMeta: metav1.ObjectMeta{Name: "tenant-subnet"},
@@ -117,7 +123,7 @@ func TestHealthCheckNeverHoldsBackForwarding(t *testing.T) {
 		wantErr    string
 	}{
 		{name: "a backend without a logical port leaves the frontend unchecked", addresses: []string{"10.0.0.2", "192.0.2.100"}, probeReady: true, lspChecked: true},
-		{name: "an unready probe VIP is retried after the frontend is written", addresses: []string{"10.0.0.2"}, lspChecked: true, wantErr: "is not ready"},
+		{name: "an unready probe VIP is retried after the frontend is written", addresses: []string{"10.0.0.2"}, lspChecked: true, wantErr: "claim the health check source"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := &corev1.Service{
@@ -155,16 +161,9 @@ func TestHealthCheckNeverHoldsBackForwarding(t *testing.T) {
 				slice.Endpoints = append(slice.Endpoints, endpoint)
 			}
 			useSharedParentSlices(t, controller, slice)
-			status := fabricv1.VipStatus{}
 			if tc.probeReady {
-				status = fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"}
+				useHealthCheckSource(t, controller, "10.0.0.10")
 			}
-			_, err = controller.config.FabricClient.FabricV1().Vips().Create(context.Background(), &fabricv1.Vip{
-				ObjectMeta: metav1.ObjectMeta{Name: "tenant-subnet"},
-				Spec:       fabricv1.VipSpec{Subnet: "tenant-subnet"},
-				Status:     status,
-			}, metav1.CreateOptions{})
-			require.NoError(t, err)
 
 			if tc.lspChecked {
 				fixture.mockOvnClient.EXPECT().GetLogicalSwitchPort("app-0.tenant", true).
@@ -1415,16 +1414,9 @@ func checkedFrontend(t *testing.T, static, probeReady bool, pods []*corev1.Pod, 
 		slice.Endpoints = append(slice.Endpoints, discoveryv1.Endpoint{Addresses: []string{address}, TargetRef: target})
 	}
 	useSharedParentSlices(t, controller, slice)
-	status := fabricv1.VipStatus{}
 	if probeReady {
-		status = fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"}
+		useHealthCheckSource(t, controller, "10.0.0.10")
 	}
-	_, err = controller.config.FabricClient.FabricV1().Vips().Create(context.Background(), &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{Name: "tenant-subnet"},
-		Spec:       fabricv1.VipSpec{Subnet: "tenant-subnet"},
-		Status:     status,
-	}, metav1.CreateOptions{})
-	require.NoError(t, err)
 
 	mock := fixture.mockOvnClient.EXPECT()
 	mock.GetLogicalSwitchPort(gomock.Any(), true).Return(&ovnnb.LogicalSwitchPort{}, nil).AnyTimes()
@@ -1455,7 +1447,7 @@ func TestAnUnreadyProbeVIPKeepsAnExistingHealthCheck(t *testing.T) {
 
 	claim, err := checkedFrontend(t, false, false, pods, map[string]string{"app-0": "10.0.0.2", "app-1": "10.0.0.3"}, lb)
 
-	require.ErrorContains(t, err, "is not ready")
+	require.ErrorContains(t, err, "claim the health check source")
 	require.True(t, claim.HealthCheck)
 	require.Len(t, claim.Backends, 2)
 	// new backends are probed from the address which the frontend already uses

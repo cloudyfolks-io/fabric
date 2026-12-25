@@ -402,18 +402,6 @@ func (c *Controller) checkPodVip(pod *v1.Pod, subnet, name string, restricted bo
 	return nil
 }
 
-// vipHeldByOtherPod says whether the VIP is reserved by a port that is not one of the
-// pod, which then must not give it back.
-func (c *Controller) vipHeldByOtherPod(name, namespace, podName string) bool {
-	vip, err := c.virtualIpsLister.Get(name)
-	if err != nil {
-		return false
-	}
-	holder := vip.Labels[util.IPReservedLabel]
-	own := ovs.PodNameToPortName(podName, namespace, util.OvnProvider)
-	return holder != "" && holder != own && !strings.HasPrefix(holder, own+".")
-}
-
 // keepPortSecurity says whether port security stays on for a pod that no longer asks for
 // it. A restricted pod cannot switch it off once its port has it.
 func (c *Controller) keepPortSecurity(pod *v1.Pod, podNet *fabricNet, portName string) (bool, error) {

@@ -488,19 +488,16 @@ func TestForeignVipStaysWithItsOwner(t *testing.T) {
 	require.Empty(t, vip.Labels[util.IPReservedLabel])
 }
 
+// The engine writes no Vip, so the pod that goes cannot free the reservation of another one.
 func TestDeletedPodKeepsTheVipOfAnother(t *testing.T) {
-	for _, tc := range []struct{ holder, want string }{
-		{holder: "other.b", want: "other.b"},
-		{holder: "p.a", want: ""},
-		{holder: "p.a.net1.a.fabric", want: ""},
-	} {
-		t.Run(tc.holder, func(t *testing.T) {
+	for _, holder := range []string{"other.b", "p.a", "p.a.net1.a.fabric"} {
+		t.Run(holder, func(t *testing.T) {
 			f := newAdmissionFixture(t)
 			c := f.fakeController.fakeController
 			f.theirAddresses(t)
 			pod := f.tenantPod(t, map[string]string{util.VipAnnotation: "their-vip"})
 			held := podVip("their-vip", "b", "b.s.hash")
-			held.Labels = map[string]string{util.IPReservedLabel: tc.holder}
+			held.Labels = map[string]string{util.IPReservedLabel: holder}
 			vips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			require.NoError(t, vips.Add(held))
 			c.virtualIpsLister = fabriclister.NewVipLister(vips)
@@ -513,7 +510,7 @@ func TestDeletedPodKeepsTheVipOfAnother(t *testing.T) {
 			require.NoError(t, c.handleDeletePod("a/p"))
 			vip, err := c.config.FabricClient.FabricV1().Vips().Get(t.Context(), "their-vip", metav1.GetOptions{})
 			require.NoError(t, err)
-			require.Equal(t, tc.want, vip.Labels[util.IPReservedLabel])
+			require.Equal(t, holder, vip.Labels[util.IPReservedLabel])
 		})
 	}
 }

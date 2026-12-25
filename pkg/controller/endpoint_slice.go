@@ -273,7 +273,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					}
 				}
 				if healthCheck {
-					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
+					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip); err != nil {
 						probeVipErr = err
 						// Dropping a check would send traffic to dead backends: keep an existing one,
 						// probing from the address it already uses.
