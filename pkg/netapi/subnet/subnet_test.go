@@ -479,14 +479,15 @@ func TestDryRun(t *testing.T) {
 func TestDeleteWaitsForClaimers(t *testing.T) {
 	h := start(t)
 	ctx := context.Background()
+	balancer := netapitest.LoadBalancer(h.ns, "internal", "")
+	balancer.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "balancer"}}}
+	cidrs := map[string]string{"private": "10.0.1.0/24", "allocation": "10.0.2.0/24", "balancer": "10.0.3.0/24"}
 	for name, claimer := range map[string]client.Object{
 		"private":    netapitest.PrivateIP(h.ns, "held", "private"),
 		"allocation": netapitest.IPAllocation(h.ns, "shown", "allocation", "10.0.2.5"),
+		"balancer":   balancer,
 	} {
-		cidr := "10.0.1.0/24"
-		if name == "allocation" {
-			cidr = "10.0.2.0/24"
-		}
+		cidr := cidrs[name]
 		s := netapitest.Subnet(h.ns, name, "n", cidr)
 		h.Create(t, s, claimer)
 		record := netv1.RecordName(h.ns, name)

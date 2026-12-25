@@ -486,7 +486,17 @@ func (r *reconciler) claimers(ctx context.Context, subnet *netv1.Subnet) (string
 	if err := r.client.List(ctx, allocations); err != nil {
 		return "", err
 	}
+	// An internal LoadBalancer has no IP record for the address of its frontend.
+	balancers := &netv1.LoadBalancerList{}
+	if err := r.client.List(ctx, balancers); err != nil {
+		return "", err
+	}
 	var out []string
+	for _, b := range balancers.Items {
+		if f := b.Spec.Frontend.Internal; f != nil && cmp.Or(f.SubnetRef.Namespace, b.Namespace) == subnet.Namespace && f.SubnetRef.Name == subnet.Name {
+			out = append(out, "LoadBalancer "+b.Namespace+"/"+b.Name)
+		}
+	}
 	for _, p := range private.Items {
 		if p.Spec.SubnetRef.Name == subnet.Name {
 			out = append(out, "PrivateIP "+p.Namespace+"/"+p.Name)
