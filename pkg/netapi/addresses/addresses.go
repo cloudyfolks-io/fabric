@@ -55,6 +55,101 @@ func (a *addresses) claim(c netapi.Claim, recorded func(string) (bool, error)) (
 		mac = &c.MAC
 	}
 
+	var v4, v6, gotMAC string
+	var err error
+	if len(c.Addresses) == 0 {
+		v4, v6, gotMAC, err = a.ipam.GetRandomAddress(c.Key, c.Key, mac, c.Pool, "", nil, true)
+	} else {
+		var shared bool
+		if shared, err = a.sharesWithReplaced(c, recorded); err != nil {
+			return netapi.Claim{}, err
+		}
+		v4, v6, gotMAC, err = a.ipam.GetStaticAddress(c.Key, c.Key, strings.Join(c.Addresses, ","), mac, c.Pool, !shared)
+	}
+	if err != nil {
+		return netapi.Claim{}, claimError(c, err)
+	}
+
+	c.Addresses = slices.DeleteFunc([]string{v4, v6}, func(address string) bool { return address == "" })
+	c.MAC = gotMAC
+	return c, nil
+}
+
+// sharesWithReplaced says whether an address of the claim is held only by objects that the
+// claim replaces. IPAM then must not check for a conflict.
+func (a *addresses) sharesWithReplaced(c netapi.Claim, recorded func(string) (bool, error)) (bool, error) {
+	shared := false
+	for _, address := range c.Addresses {
+		holders, ok := a.ipam.IsIPAssignedToOtherPod(address, c.Pool, c.Key)
+		if !ok {
+			continue
+		}
+		for holder := range strings.SplitSeq(holders, ",") {
+			if !a.replaced(holder) {
+				return false, heldBy(address, holder)
+			}
+		}
+		own, err := recorded(address)
+		if err != nil {
+			return false, err
+		}
+		if !own {
+			return false, heldBy(address, holders)
+		}
+		shared = true
+	}
+	return shared, nil
+}
+
+func heldBy(address, holder string) error {
+	return &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: address + " is held by " + holder}
+}
+
+// recorded says whether the status of the object of the claim holds the address.
+func (a *addresses) recorded(ctx context.Context, c netapi.Claim, address string) (bool, error) {
+	for _, restore := range a.restorers {
+		claims, err := restore(ctx, a.reader)
+		if err != nil {
+			return false, fmt.Errorf("read address claims: %w", err)
+		}
+		for _, held := range claims {
+			if held.Key == c.Key && held.Pool == c.Pool && slices.ContainsFunc(held.Addresses, func(h string) bool { return sameAddress(h, address) }) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func sameAddress(a, b string) bool {
+	x, errX := netip.ParseAddr(a)
+	y, errY := netip.ParseAddr(b)
+	return errX == nil && errY == nil && x == y
+}
+
+func claimError(c netapi.Claim, err error) error {
+	reason := ""
+	switch {
+	case errors.Is(err, ipam.ErrConflict):
+		reason = netv1.ReasonAddressInUse
+	case errors.Is(err, ipam.ErrNoAvailable):
+		reason = netv1.ReasonAddressExhausted
+	case errors.Is(err, ipam.ErrOutOfRange), errors.Is(err, ipam.ErrInvalidCIDR):
+		reason = netv1.ReasonInvalid
+	default:
+		return fmt.Errorf("claim of %s in pool %s: %w", c.Key, c.Pool, err)
+	}
+	wanted := strings.Join(c.Addresses, ",")
+	if wanted == "" {
+		wanted = "an address"
+	}
+	return &netapi.Refusal{Reason: reason, Message: fmt.Sprintf("%s in pool %s: %v", wanted, c.Pool, err)}
+}
+
+func (a *addresses) Release(pool, key string) {
+	a.ipam.ReleaseAddressByPod(key, pool)
+}
+
 // Restore takes every claim that the restorers return. A claim that IPAM refuses is logged
 // and left to the controller of its object, which reports it: one object must not stop the
 // start of the CNI.
