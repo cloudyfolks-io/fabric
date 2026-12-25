@@ -72,6 +72,42 @@ subjects:
     name: fabric-frr
     namespace: {{ .Values.namespace }}
 ---
+# The session passwords of passwordSecretRef live in the namespace of Fabric.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fabric-frr
+  namespace: {{ .Values.namespace }}
+  {{- with .Values.frr.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fabric-frr
+  namespace: {{ .Values.namespace }}
+  {{- with .Values.frr.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fabric-frr
+subjects:
+  - kind: ServiceAccount
+    name: fabric-frr
+    namespace: {{ .Values.namespace }}
+---
 kind: Service
 apiVersion: v1
 metadata:

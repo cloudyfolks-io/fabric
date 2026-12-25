@@ -126,6 +126,30 @@ cluster scoped: limit who may read `bgp-confs`. The agent writes it to
 `frr.conf` with mode 0600, and the reload script redacts it from the
 errors it reports.
 
+`spec.passwordSecretRef` names a Secret with the password instead, so
+that the BgpConf does not hold it. It wins over `spec.password`. The key
+is `password` unless `key` names another one. The chart lets the agent
+get the Secrets of the namespace of Fabric, so the Secret lives there.
+The agent reads it on every reconcile. While it cannot read it, the node
+keeps the configuration it has and its status says why.
+
+## BGPConfiguration
+
+The `BGPConfiguration` of `network.cloudyfolks.io` is the public form of
+a BgpConf. Fabric writes the BgpConf of the same name, or the one that
+the annotation `network.cloudyfolks.io/record-name` names, and copies
+its node status back. `spec.passwordRef` is the only way to set a
+password, and there is no router id: set the annotation on the Node. An
+existing BgpConf that Fabric takes over keeps its `routerId`. One that
+holds a password is not taken over until `spec.passwordRef` names a
+Secret. One that has a `nodeSelector` is not taken over until the
+configuration sets `spec.nodeSelector`.
+
+`spec.passwordRef` must name a Secret in the namespace of Fabric. A
+configuration without `spec.nodeSelector` selects no node. The status
+lists only the nodes that `spec.nodeSelector` matches, and the
+configuration is not Ready while none of them reports.
+
 ## Host tables
 
 `spec.redistributeTables` on the BgpConf lists kernel routing tables

@@ -1,6 +1,7 @@
 package frr
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -354,11 +355,34 @@ func (c *Controller) desiredInput() (RenderInput, string, error) {
 		return RenderInput{}, "", err
 	}
 	input := BuildRenderInput(conf, c.config.NodeName, routerID, vpcs)
+	if ref := conf.Spec.PasswordSecretRef; ref != nil {
+		password, err := c.sessionPassword(ref)
+		if err != nil {
+			return RenderInput{}, "", fmt.Errorf("bgp-conf %s: %w", conf.Name, err)
+		}
+		for i := range input.Neighbors {
+			input.Neighbors[i].Password = password
+		}
+	}
 	input.AdvertiseFilter = mergeAdvertiseEntries(input.AdvertiseFilter, hostRoutes)
 	if err = ValidateRenderInput(input); err != nil {
 		return RenderInput{}, "", fmt.Errorf("invalid configuration from bgp-conf %s: %w", conf.Name, err)
 	}
 	return input, notice, nil
+}
+
+// sessionPassword reads the Secret on every reconciliation: the agent may get
+// the Secrets of one namespace, but not watch them.
+func (c *Controller) sessionPassword(ref *fabricv1.BgpSecretKeyRef) (string, error) {
+	secret, err := c.config.KubeClient.CoreV1().Secrets(ref.Namespace).Get(context.Background(), ref.Name, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("failed to get the password secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	key := cmp.Or(ref.Key, "password")
+	if len(secret.Data[key]) == 0 {
+		return "", fmt.Errorf("the password secret %s/%s has no key %s", ref.Namespace, ref.Name, key)
+	}
+	return string(secret.Data[key]), nil
 }
 
 // nodeRouterID returns the BGP router id of the node and a notice for the
