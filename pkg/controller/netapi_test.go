@@ -18,6 +18,11 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
+func TestRestoreNetworkClaimsWithoutAPIServer(t *testing.T) {
+	c := newFakeController(t).fakeController
+	require.NoError(t, c.restoreNetworkClaims(t.Context()))
+}
+
 func TestNetworkConfig(t *testing.T) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: netapi.ConfigMapNamespace, Name: netapi.ConfigMapName},
