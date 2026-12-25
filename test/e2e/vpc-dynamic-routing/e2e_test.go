@@ -55,6 +55,8 @@ const (
 	lbVrfName        = "ovnvrf1004"
 	lbVrfID          = 1004
 	lbPoolCIDR       = "203.0.113.0/24"
+	lbTransitCIDR    = "198.51.100.0/24"
+	lbTransitGateway = "198.51.100.1"
 	remoteLoopbackIP = "198.51.100.1"
 	chassisContainer = "container"
 )
@@ -370,12 +372,26 @@ ip protocol bgp route-map OVN-NO-FIB
 		ginkgo.By("Creating external network " + networkName + " with announce bgp")
 		networks, err := serviceLBNetworkClient()
 		framework.ExpectNoError(err, "creating the client of the network API")
+		// announce BGP names the network that carries the router ports
+		transit := &netv1.ExternalNetwork{
+			ObjectMeta: metav1.ObjectMeta{Name: networkName + "-transit"},
+			Spec: netv1.ExternalNetworkSpec{
+				ProviderNetworkRef: &netv1.LocalRef{Name: "external"},
+				CIDRs:              []string{lbTransitCIDR},
+				Gateways:           []string{lbTransitGateway},
+				Purpose:            netv1.PurposeTransit,
+			},
+		}
+		framework.ExpectNoError(networks.Create(context.TODO(), transit), "creating the transit network")
+		ginkgo.DeferCleanup(func() {
+			framework.ExpectNoError(ctrlclient.IgnoreNotFound(networks.Delete(context.TODO(), transit)))
+		})
 		network := &netv1.ExternalNetwork{
 			ObjectMeta: metav1.ObjectMeta{Name: networkName},
 			Spec: netv1.ExternalNetworkSpec{
 				CIDRs:         []string{lbPoolCIDR},
 				Announce:      netv1.AnnounceBGP,
-				BGPTransitRef: &netv1.LocalRef{Name: networkName + "-transit"},
+				BGPTransitRef: &netv1.LocalRef{Name: transit.Name},
 				Default:       true,
 			},
 		}
