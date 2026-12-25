@@ -7803,6 +7803,23 @@ spec:
                 type: boolean
               enableExternal:
                 type: boolean
+              externalPorts:
+                description: ExternalPorts are the router ports on external subnets.
+                  Each keeps the address of its port.
+                items:
+                  description: VpcExternalPort is the router port of a Vpc on an external
+                    subnet.
+                  properties:
+                    ip:
+                      description: IP is one address, or one of each family separated
+                        by a comma.
+                      type: string
+                    mac:
+                      type: string
+                    subnet:
+                      type: string
+                  type: object
+                type: array
               extraExternalSubnets:
                 description: Extra external subnets for provider-network VLAN. Immutable
                   after creation.

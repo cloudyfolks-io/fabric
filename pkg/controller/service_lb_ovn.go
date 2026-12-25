@@ -422,6 +422,11 @@ func (c *Controller) checkBgpAnnouncePath(pool *fabricv1.LoadBalancerPool, vpcNa
 }
 
 func (c *Controller) checkLrpAnnouncePath(vpcName, subnet string) string {
+	if vpc, err := c.vpcsLister.Get(vpcName); err == nil {
+		if _, ok := vpcExternalPort(vpc, subnet); ok {
+			return ""
+		}
+	}
 	lrpEip, err := c.ovnEipsLister.Get(fmt.Sprintf("%s-%s", vpcName, subnet))
 	if err != nil || !lrpEip.Status.Ready || lrpEip.Spec.Type != util.OvnEipTypeLRP {
 		return fmt.Sprintf("vpc %s has no ready LRP on external subnet %s: ensure the subnet is in the vpc external subnets", vpcName, subnet)

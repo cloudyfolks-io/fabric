@@ -519,6 +519,12 @@ func (c *Controller) InitIPAM() error {
 		}
 	}
 
+	klog.Infof("Init IPAM from router ports")
+	if err := c.restoreRouterPorts(context.Background()); err != nil {
+		klog.Errorf("failed to init ipam from router ports: %v", err)
+		return err
+	}
+
 	klog.Infof("Init IPAM from node annotation")
 	nodes, err := c.nodesLister.List(labels.Everything())
 	if err != nil {

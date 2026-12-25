@@ -616,33 +616,45 @@ func mergeAdvertiseEntries(base, extra []string) []string {
 }
 
 func lrpAddress(eips []*fabricv1.OvnEip, vpc *fabricv1.Vpc) (string, error) {
+	addresses := externalLrpAddresses(eips, vpc)
 	if subnet := vpc.Spec.DynamicRouting.ExternalSubnet; subnet != "" {
-		for _, eip := range eips {
-			if eip.Spec.Type == util.OvnEipTypeLRP && eip.Spec.ExternalSubnet == subnet && eip.Name == vpc.Name+"-"+subnet && eip.Status.V4Ip != "" {
-				return eip.Status.V4Ip, nil
-			}
+		if address := addresses[subnet]; address != "" {
+			return address, nil
 		}
-		return "", fmt.Errorf("no ready lrp ovn-eip on external subnet %s named by dynamicRouting.externalSubnet", subnet)
+		return "", fmt.Errorf("no ready lrp on external subnet %s named by dynamicRouting.externalSubnet", subnet)
 	}
 	var candidates []string
-	for _, eip := range eips {
-		if eip.Spec.Type != util.OvnEipTypeLRP || eip.Spec.ExternalSubnet == "" || eip.Status.V4Ip == "" {
+	for subnet, address := range addresses {
+		if len(vpc.Spec.ExtraExternalSubnets) == 1 && subnet != vpc.Spec.ExtraExternalSubnets[0] {
 			continue
 		}
-		if eip.Name != vpc.Name+"-"+eip.Spec.ExternalSubnet {
-			continue
-		}
-		if len(vpc.Spec.ExtraExternalSubnets) == 1 && eip.Spec.ExternalSubnet != vpc.Spec.ExtraExternalSubnets[0] {
-			continue
-		}
-		candidates = append(candidates, eip.Status.V4Ip)
+		candidates = append(candidates, address)
 	}
 	switch len(candidates) {
 	case 0:
-		return "", errors.New("no ready lrp ovn-eip on the external subnet")
+		return "", errors.New("no ready lrp on the external subnet")
 	case 1:
 		return candidates[0], nil
 	default:
 		return "", fmt.Errorf("%d gateway lrps, dynamicRouting.externalSubnet must name the one whose lrp is the bgp next hop", len(candidates))
 	}
+}
+
+// externalLrpAddresses returns the IPv4 address of the router ports of the VPC by
+// external subnet. A port that the status of the VPC does not have yet has the OvnEip of
+// an earlier release: the agent must not withdraw its routes during an upgrade.
+func externalLrpAddresses(eips []*fabricv1.OvnEip, vpc *fabricv1.Vpc) map[string]string {
+	addresses := map[string]string{}
+	for _, eip := range eips {
+		subnet := eip.Spec.ExternalSubnet
+		if eip.Spec.Type == util.OvnEipTypeLRP && subnet != "" && eip.Name == vpc.Name+"-"+subnet && eip.Status.V4Ip != "" {
+			addresses[subnet] = eip.Status.V4Ip
+		}
+	}
+	for _, port := range vpc.Status.ExternalPorts {
+		if address, _ := util.SplitStringIP(port.IP); address != "" {
+			addresses[port.Subnet] = address
+		}
+	}
+	return addresses
 }

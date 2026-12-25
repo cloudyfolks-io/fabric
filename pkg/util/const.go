@@ -176,10 +176,6 @@ const (
 	NetworkTypeGeneve = "geneve"
 	NetworkTypeVxlan  = "vxlan"
 
-	LoNic         = "lo"
-	NodeGwNic     = "ovnext0"
-	NodeGwNs      = "ovnext"
-	NodeGwNsPath  = "/var/run/netns/ovnext"
 	BindMountPath = "/run/netns"
 
 	NodeNic           = "ovn0"

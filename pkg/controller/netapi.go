@@ -111,7 +111,7 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 		NB:        c.OVNNbClient,
 		Program:   c.networkProgrammer(config),
 		Addresses: c.networkAddresses(reader),
-		Router:    routerports.New(c.OVNNbClient, c.ipam),
+		Router:    routerports.New(c.OVNNbClient, routerPortEngine{c}),
 		Config:    config,
 		Recorder:  c.recorder,
 	})

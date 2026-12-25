@@ -888,13 +888,15 @@ func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf str
 	w.workloadIP = workloadPod.Status.PodIP
 	framework.Logf("workload pod IP: %s", w.workloadIP)
 
-	lrpEipName := fmt.Sprintf("%s-%s", w.vpcName, topo.externalSubnetName)
-	ginkgo.By("Waiting for VPC external LRP EIP " + lrpEipName)
+	ginkgo.By("Waiting for the external router port of VPC " + w.vpcName)
 	framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
-		eip := ovnEipClient.Get(lrpEipName)
-		w.lrpIP = eip.Status.V4Ip
+		for _, port := range vpcClient.Get(w.vpcName).Status.ExternalPorts {
+			if port.Subnet == topo.externalSubnetName {
+				w.lrpIP, _, _ = strings.Cut(port.IP, ",")
+			}
+		}
 		return w.lrpIP != "", nil
-	}, "VPC external LRP EIP has an address")
+	}, "VPC external router port has an address")
 	framework.Logf("VPC external LRP IP: %s", w.lrpIP)
 
 	w.eipName = "eip-" + framework.RandomSuffix()
