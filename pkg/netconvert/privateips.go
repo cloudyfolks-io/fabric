@@ -2,6 +2,7 @@ package netconvert
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -89,8 +90,10 @@ func (c *converter) podWithAddressOf(vip string) string {
 	return ""
 }
 
-// holders are the workloads whose living pods name the Vip, each once: a virtual machine
-// has a pod for each node that it ran on until they are removed.
+// holders are the workloads whose living pods were virtual parents of the Vip in 1.2.x,
+// each once: a virtual machine has a pod for each node that it ran on until they are
+// removed. The other pods that name it are reported, because port security of one of them
+// may hold the address.
 func (c *converter) holders(object string, vip *fabricv1.Vip, namespace string) ([]netv1.WorkloadRef, bool) {
 	selector := map[string]string{}
 	for _, entry := range vip.Spec.Selector {
@@ -99,26 +102,48 @@ func (c *converter) holders(object string, vip *fabricv1.Vip, namespace string) 
 		}
 	}
 	found := map[string]netv1.WorkloadRef{}
+	left := map[string]Finding{}
 	for _, pod := range c.dump.list("", "Pod") {
 		if pod.GetNamespace() != namespace || !pairs(pod.GetAnnotations(), vip.Name) || !attached(pod.GetAnnotations(), vip.Spec.Subnet) ||
-			!selected(pod.GetLabels(), selector) || finished(pod) {
+			finished(pod) {
 			continue
 		}
 		holder := netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: pod.GetName()}
 		for _, owner := range pod.GetOwnerReferences() {
-			switch {
-			case owner.Kind == util.KindVirtualMachineInstance && strings.HasPrefix(owner.APIVersion, "kubevirt.io/"):
+			if owner.Kind == util.KindVirtualMachineInstance && strings.HasPrefix(owner.APIVersion, "kubevirt.io/") {
 				holder = netv1.WorkloadRef{Kind: netv1.WorkloadVirtualMachine, Name: owner.Name}
-			case owner.Controller != nil && *owner.Controller && owner.Kind != util.KindStatefulSet:
+			}
+		}
+		key := holder.Kind + "/" + holder.Name
+		var why string
+		switch {
+		case vip.Spec.Namespace == "":
+			why = "the Vip has no spec.namespace, which gave no pod the address"
+		case !selected(pod.GetLabels(), selector):
+			why = "it does not match the selector of the Vip, though port security let it send from the address"
+		}
+		if why != "" {
+			left[key] = Finding{Object: object, Reason: fmt.Sprintf("the pod %s names it and is no holder: %s; add it to the PrivateIP if it needs the address", describe(pod), why)}
+			continue
+		}
+		for _, owner := range pod.GetOwnerReferences() {
+			if holder.Kind == netv1.WorkloadPod && owner.Controller != nil && *owner.Controller && owner.Kind != util.KindStatefulSet {
 				c.block(object, "the pod %s is replaced by its %s under another name, and a PrivateIP names its holders", pod.GetName(), owner.Kind)
 				return nil, false
 			}
 		}
-		found[holder.Kind+"/"+holder.Name] = holder
+		found[key] = holder
+	}
+	for _, key := range slices.Sorted(maps.Keys(left)) {
+		if _, holds := found[key]; !holds {
+			c.report.Skipped = append(c.report.Skipped, left[key])
+		}
 	}
 
 	for _, vm := range c.dump.list("kubevirt.io", "VirtualMachine") {
-		if _, holds := found[netv1.WorkloadVirtualMachine+"/"+vm.GetName()]; vm.GetNamespace() == namespace && !holds && pairs(templateAnnotations(vm), vip.Name) {
+		key := netv1.WorkloadVirtualMachine + "/" + vm.GetName()
+		_, holds := found[key]
+		if _, reported := left[key]; vm.GetNamespace() == namespace && !holds && !reported && pairs(templateAnnotations(vm), vip.Name) {
 			c.skip(object, "the VirtualMachine %s names it and runs no pod, so it is no holder; add it to the PrivateIP", describe(vm))
 		}
 	}

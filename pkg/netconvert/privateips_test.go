@@ -82,17 +82,41 @@ func TestAVipWithAllowedAddressPairsBecomesAPrivateIP(t *testing.T) {
 func TestAVipWithoutHolders(t *testing.T) {
 	p := convert(t, Options{},
 		vip("reserved", nil),
-		// A pod that the selector of the Vip does not match was no parent.
-		vip("selected", obj{"v4ip": "10.1.0.51", "selector": []any{"app:web"}}),
-		bare("plain", "selected"),
 		vip("stopped", obj{"v4ip": "10.1.0.52"}),
 		object("kubevirt.io/v1", "VirtualMachine", tenantA, "off", obj{"template": obj{"metadata": obj{"annotations": obj{"fabric.cloudyfolks.io/aaps": "stopped"}}}}, nil),
 	)
 	require.Empty(t, blockedVips(p))
 	require.Empty(t, find[*netv1.PrivateIP](t, p, "reserved").Spec.Holders)
-	require.Empty(t, find[*netv1.PrivateIP](t, p, "selected").Spec.Holders)
 	require.Empty(t, find[*netv1.PrivateIP](t, p, "stopped").Spec.Holders)
 	require.Contains(t, skipped(p, "fabric.cloudyfolks.io/Vip stopped"), tenantA+"/off")
+}
+
+// Pods that name such a Vip were no virtual parents in 1.2.x, so they are no holders, and
+// the operator learns which they are: port security of one of them may hold the address.
+func TestPodsThatNameAVipAndAreNoHolder(t *testing.T) {
+	left := launcher("virt-launcher-a-1", "a", "selected", "Running")
+	web := bare("web", "selected")
+	web["metadata"].(obj)["labels"] = obj{"app": "web"}
+	p := convert(t, Options{},
+		vip("selected", obj{"selector": []any{"app:web"}}), left, web,
+		object("kubevirt.io/v1", "VirtualMachine", tenantA, "a", obj{"template": obj{"metadata": obj{"annotations": obj{"fabric.cloudyfolks.io/aaps": "selected"}}}}, nil),
+		vip("loose", obj{"v4ip": "10.1.0.51", "namespace": ""}), bare("plain", "loose"),
+	)
+	require.Empty(t, blockedVips(p))
+
+	require.Equal(t, []string{"Pod/web"}, holderNames(find[*netv1.PrivateIP](t, p, "selected")))
+	require.Empty(t, find[*netv1.PrivateIP](t, p, "loose").Spec.Holders)
+	var reasons []string
+	for _, f := range p.Report.Skipped {
+		if strings.Contains(f.Object, "/Vip ") {
+			reasons = append(reasons, f.Object+": "+f.Reason)
+		}
+	}
+	require.Len(t, reasons, 2)
+	require.Contains(t, reasons[0], "Vip loose: the pod "+tenantA+"/plain")
+	require.Contains(t, reasons[0], "no spec.namespace")
+	require.Contains(t, reasons[1], "Vip selected: the pod "+tenantA+"/virt-launcher-a-1")
+	require.Contains(t, reasons[1], "selector")
 }
 
 func TestTheHealthCheckSourceIsLeftToTheController(t *testing.T) {
