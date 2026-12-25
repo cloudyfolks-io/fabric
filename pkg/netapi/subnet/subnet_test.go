@@ -529,3 +529,30 @@ func TestAdoptKeepsTheDHCPOptions(t *testing.T) {
 	h.Eventually(t, r, func() bool { return r.Labels[netv1.LabelOwnerName] == "s" })
 	require.Equal(t, options, r.Spec.DHCPv4Options)
 }
+
+func TestRangesOfThePlatform(t *testing.T) {
+	h := start(t)
+	platform := h.API.Namespace(t)
+	cfg := netapi.DefaultConfig()
+	cfg.PlatformNamespaces = []string{platform}
+	cfg.ReservedCIDRs = []string{"10.0.9.0/24", cfg.TransitCIDR}
+	cfg.PlatformCIDRs = []string{"10.0.10.0/24"}
+	h.f.SetConfig(cfg)
+	external := netapitest.ExternalNetwork(h.ns+"-out", "pn", "10.0.11.0/24", "10.0.11.1")
+	h.Create(t, external)
+	t.Cleanup(func() { require.NoError(t, client.IgnoreNotFound(h.Client.Delete(context.Background(), external))) })
+
+	for name, cidr := range map[string]string{"reserved": "10.0.9.0/24", "platform": "10.0.10.0/24", "external": "10.0.11.0/25"} {
+		s := netapitest.Subnet(h.ns, name, "n", cidr)
+		h.Create(t, s)
+		h.refused(t, s, netv1.ReasonCIDRReserved)
+		require.NoError(t, h.Client.Delete(context.Background(), s))
+	}
+
+	h.network(t, platform, "n", "10.0.0.0/16")
+	for name, cidr := range map[string]string{"reserved": "10.0.9.0/24", "external": "10.0.11.0/25"} {
+		s := netapitest.Subnet(platform, name, "n", cidr)
+		h.Create(t, s)
+		h.Eventually(t, s, func() bool { return s.Status.OVNName != "" })
+	}
+}

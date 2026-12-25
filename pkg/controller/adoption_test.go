@@ -18,9 +18,11 @@ import (
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/keymutex"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -28,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
@@ -129,6 +132,8 @@ func adoptionRegion() []obj {
 		case tenantTwo:
 			spec["vpcPeerings"] = []any{obj{"remoteVpc": tenantOne + "-main", "localConnectIP": "169.254.0.2/30"}}
 			routes = append(routes, route("10.1.0.0/24", "169.254.0.1"))
+			// A workload of a Subnet of this tenant alone forwards.
+			routes = append(routes, route("192.168.5.0/24", "10.2.0.30"))
 		}
 		spec["staticRoutes"] = routes
 		out = append(out,
@@ -838,6 +843,7 @@ func TestAdoptionOfARegion(t *testing.T) {
 	a.quiet()
 	require.Empty(t, kept(t, before, a.rowsOfOVN(true)), "a dry run writes no row")
 	require.Equal(t, records, a.versions(true), "a dry run writes no record")
+	require.True(t, k8serrors.IsNotFound(a.api.Client.Get(context.Background(), netapi.ClusterNetwork, &netv1.Network{})), "a dry run makes no cluster Network")
 	stop()
 
 	a.dry = false
@@ -867,6 +873,16 @@ func TestAdoptionOfARegion(t *testing.T) {
 		}
 	}
 	after := a.rowsOfOVN(true)
+	cluster := &netv1.Network{}
+	require.NoError(t, a.api.Client.Get(context.Background(), netapi.ClusterNetwork, cluster))
+	assert.Equal(t, util.DefaultVpc, cluster.Status.OVNName)
+	record := &fabricv1.Vpc{}
+	require.NoError(t, a.api.Client.Get(context.Background(), types.NamespacedName{Name: tenantTwo + "-main"}, record))
+	assert.True(t, slices.ContainsFunc(record.Spec.StaticRoutes, func(r *fabricv1.StaticRoute) bool { return r.NextHopIP == "10.2.0.30" }), "the route to a forwarding workload stays")
+	var networks netv1.NetworkList
+	require.NoError(t, a.api.Client.List(context.Background(), &networks, client.InNamespace(tenantTwo)))
+	require.Len(t, networks.Items, 1)
+	assert.True(t, meta.IsStatusConditionTrue(networks.Items[0].Status.Conditions, netv1.ConditionAccepted), "%v", networks.Items[0].Status.Conditions)
 	assert.Equal(t, earlier, a.ofEarlierRelease(), "what a way back needs stays in the records")
 	stop()
 

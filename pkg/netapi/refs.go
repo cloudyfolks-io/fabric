@@ -35,6 +35,14 @@ func Permitted(ctx context.Context, c client.Reader, ownerNS string, a netv1.All
 	}
 }
 
+// MayForward says whether a workload of the Subnet may be the next hop of a static route
+// of a Network of the namespace. Its port then sends from any address, so both belong to
+// that namespace and no other may use the Subnet.
+func MayForward(namespace string, subnet *netv1.Subnet) bool {
+	from := subnet.Spec.AllowedNamespaces.From
+	return subnet.Namespace == namespace && (from == "" || from == netv1.NamespacesFromSame)
+}
+
 // MayAttach says whether pods of podNS may attach to the Subnet.
 func MayAttach(ctx context.Context, c client.Reader, cfg Config, podNS string, s *netv1.Subnet) (bool, error) {
 	if slices.Contains(cfg.PlatformNamespaces, podNS) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,7 +56,13 @@ type problem = netapi.Refusal
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	network := &netv1.Network{}
 	if err := r.client.Get(ctx, req.NamespacedName, network); err != nil {
+		if k8serrors.IsNotFound(err) && req.NamespacedName == netapi.ClusterNetwork {
+			return r.createClusterNetwork(ctx)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if req.NamespacedName == netapi.ClusterNetwork {
+		return r.clusterNetwork(ctx, network)
 	}
 	cfg := r.deps.Config()
 	if !network.DeletionTimestamp.IsZero() {
@@ -101,6 +108,11 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// A live router keeps working when a range becomes reserved.
 	breach := r.rangeBreach(network, cfg)
+	if breach == nil {
+		if breach, err = r.foreignBreach(ctx, network, name, exists, cfg); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if breach != nil && !exists {
 		return refuse(breach.Reason, breach.Message)
 	}
@@ -120,8 +132,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	spec, forwardRefusal, err := r.staticRoutes(ctx, network, record.Spec.StaticRoutes)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	in := routerInput{
-		spec: network.Spec, current: record.Spec, wanted: external.wanted,
+		spec: spec, current: record.Spec, wanted: external.wanted,
 		detach: external.detach, switches: switches, parts: parts,
 	}
 	usesBGP := slices.ContainsFunc(external.wanted, func(c carrier) bool { return c.bgp })
@@ -149,6 +165,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		netapi.Refuse(status, generation, breach.Reason, breach.Message)
 	case external.invalid != nil:
 		netapi.Refuse(status, generation, external.invalid.Reason, external.invalid.Message)
+	case forwardRefusal != nil:
+		netapi.Refuse(status, generation, forwardRefusal.Reason, forwardRefusal.Message)
 	default:
 		netapi.Accept(status, generation)
 	}
@@ -235,7 +253,7 @@ func (r *reconciler) holder(ctx context.Context, network *netv1.Network, name st
 
 func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *problem {
 	policy := rangepolicy.Policy{}
-	for _, cidr := range cfg.ReservedCIDRs {
+	for _, cidr := range netapi.ReservedRanges(cfg, network.Namespace) {
 		if prefix, err := netip.ParsePrefix(cidr); err == nil {
 			policy.Reserved = append(policy.Reserved, prefix)
 		}
@@ -258,6 +276,51 @@ func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *pro
 		}
 	}
 	return nil
+}
+
+// foreignBreach refuses a range outside of the overlay. A range that the router already
+// has Subnets in stays, as after the migration.
+func (r *reconciler) foreignBreach(ctx context.Context, network *netv1.Network, router string, exists bool, cfg netapi.Config) (*problem, error) {
+	foreign, err := netapi.ForeignRanges(ctx, r.client, cfg, network.Namespace)
+	if err != nil || len(foreign) == 0 {
+		return nil, err
+	}
+	var live []netip.Prefix
+	if exists {
+		if live, err = r.switchRanges(ctx, router); err != nil {
+			return nil, err
+		}
+	}
+	for _, cidr := range network.Spec.CIDRs {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil || slices.ContainsFunc(live, prefix.Overlaps) {
+			continue
+		}
+		if refusal := r.checkRange(prefix, rangepolicy.Policy{Reserved: foreign}, nil); refusal != nil {
+			return refusal, nil
+		}
+	}
+	return nil, nil
+}
+
+// switchRanges are the ranges of the Subnet records on the router.
+func (r *reconciler) switchRanges(ctx context.Context, router string) ([]netip.Prefix, error) {
+	var list fabricv1.SubnetList
+	if err := r.client.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	var out []netip.Prefix
+	for _, s := range list.Items {
+		if s.Spec.Vpc != router {
+			continue
+		}
+		for cidr := range strings.SplitSeq(s.Spec.CIDRBlock, ",") {
+			if prefix, err := netip.ParsePrefix(cidr); err == nil {
+				out = append(out, prefix)
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *reconciler) contributions(ctx context.Context, network *netv1.Network) ([]netapi.RouterParts, error) {
@@ -524,6 +587,37 @@ func networkOf(s *netv1.Subnet) types.NamespacedName {
 	return types.NamespacedName{Namespace: namespace, Name: s.Spec.NetworkRef.Name}
 }
 
+// staticRoutes is the spec without the routes to a next hop whose Subnet is shared. A
+// route that the record already has stays: a live router keeps working.
+func (r *reconciler) staticRoutes(ctx context.Context, network *netv1.Network, current []*fabricv1.StaticRoute) (netv1.NetworkSpec, *problem, error) {
+	spec := network.Spec
+	if len(spec.StaticRoutes) == 0 {
+		return spec, nil, nil
+	}
+	subnets, err := r.permittedSubnets(ctx, network)
+	if err != nil {
+		return spec, nil, err
+	}
+	var refusal *problem
+	var routes []netv1.StaticRoute
+	for _, route := range spec.StaticRoutes {
+		i := slices.IndexFunc(subnets, func(s netv1.Subnet) bool { return inside(route.NextHop, strings.Join(s.Spec.CIDRs, ",")) })
+		if i >= 0 && !netapi.MayForward(network.Namespace, &subnets[i]) {
+			if refusal == nil {
+				refusal = &problem{Reason: netv1.ReasonNotPermitted, Message: fmt.Sprintf(
+					"static route %s: its next hop is in the Subnet %s/%s, which is not of this namespace alone",
+					route.CIDR, subnets[i].Namespace, subnets[i].Name)}
+			}
+			if !slices.ContainsFunc(current, func(c *fabricv1.StaticRoute) bool { return c.CIDR == route.CIDR && c.NextHopIP == route.NextHop }) {
+				continue
+			}
+		}
+		routes = append(routes, route)
+	}
+	spec.StaticRoutes = routes
+	return spec, refusal, nil
+}
+
 // permittedSubnets are the Subnets that name the Network and may be in it.
 func (r *reconciler) permittedSubnets(ctx context.Context, network *netv1.Network) ([]netv1.Subnet, error) {
 	var list netv1.SubnetList
@@ -535,7 +629,7 @@ func (r *reconciler) permittedSubnets(ctx context.Context, network *netv1.Networ
 		if networkOf(&s) != client.ObjectKeyFromObject(network) {
 			continue
 		}
-		permitted, err := netapi.Permitted(ctx, r.client, network.Namespace, network.Spec.AllowedNamespaces, s.Namespace)
+		permitted, err := netapi.MayJoinNetwork(ctx, r.client, r.deps.Config(), network, s.Namespace)
 		if err != nil {
 			return nil, err
 		}

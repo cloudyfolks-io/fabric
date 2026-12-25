@@ -247,7 +247,7 @@ func (r *reconciler) network(ctx context.Context, subnet *netv1.Subnet) (*netv1.
 		}
 		return nil, err
 	}
-	permitted, err := netapi.Permitted(ctx, r.client, network.Namespace, network.Spec.AllowedNamespaces, subnet.Namespace)
+	permitted, err := netapi.MayJoinNetwork(ctx, r.client, r.deps.Config(), network, subnet.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +280,11 @@ func (r *reconciler) checkRanges(ctx context.Context, cfg netapi.Config, subnet 
 	}
 	policy := rangepolicy.Policy{}
 	if !programmed {
-		policy.Reserved = parsePrefixes(cfg.ReservedCIDRs)
+		foreign, err := netapi.ForeignRanges(ctx, r.client, cfg, subnet.Namespace)
+		if err != nil {
+			return err
+		}
+		policy.Reserved = append(parsePrefixes(netapi.ReservedRanges(cfg, subnet.Namespace)), foreign...)
 		if !slices.Contains(cfg.PlatformNamespaces, subnet.Namespace) {
 			policy.Allowed = parsePrefixes(cfg.SubnetAllowedRanges)
 		}

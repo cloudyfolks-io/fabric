@@ -126,6 +126,9 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 	if err := mgr.Add(configCache); err != nil {
 		return err
 	}
+	if err := c.watchPodPolicies(ctx, mgr.GetCache()); err != nil {
+		return err
+	}
 	go func() {
 		if err := mgr.Start(ctx); err != nil {
 			klog.Fatalf("run the controllers of the network API: %v", err)

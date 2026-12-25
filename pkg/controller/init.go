@@ -453,6 +453,11 @@ func (c *Controller) InitIPAM() error {
 			continue
 		}
 
+		// The records of restricted pods win over what somebody patched into the
+		// annotations: their addresses stay taken, and createOrUpdateIPCR writes nothing else back.
+		if pod, err = c.recordedAttachments(pod); err != nil {
+			return err
+		}
 		if !hasAllocatedAnnotation(pod) {
 			continue
 		}
@@ -463,6 +468,9 @@ func (c *Controller) InitIPAM() error {
 			continue
 		}
 
+		if pod, err = c.recordedPod(pod, podNets); err != nil {
+			return err
+		}
 		podType := getPodType(pod)
 		podName := c.getNameByPod(pod)
 		key := cache.NewObjectName(pod.Namespace, podName).String()

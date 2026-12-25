@@ -307,6 +307,11 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		return
 	}
 
+	// Before the subnets are read from the annotations, which may name none any more.
+	if isPodAlive(newPod) && attachmentAnnotationsChanged(oldPod, newPod) {
+		c.updatePodSecurityQueue.Add(cache.MetaObjectToName(newPod).String())
+	}
+
 	podNets, err := c.getPodFabricNets(newPod)
 	if err != nil {
 		klog.Errorf("failed to get newPod nets %v", err)
@@ -407,8 +412,7 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		newSg := newPod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
 		oldVips := oldPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
 		newVips := newPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
-		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips ||
-			rateAnnotationsChanged(oldPod, newPod, podNet.Subnet, podNet.ProviderName) {
+		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips {
 			c.updatePodSecurityQueue.Add(key)
 			break
 		}
@@ -513,6 +517,13 @@ func (c *Controller) handleAddOrUpdatePod(key string) (err error) {
 		if pod == nil {
 			return nil
 		}
+	}
+
+	// What was just allocated is in the annotations, and the lister may not have it yet.
+	earlier := slices.DeleteFunc(slices.Clone(podNets), func(n *fabricNet) bool { return slices.Contains(needAllocatePodNets, n) })
+	if pod, err = c.recordedPod(pod, earlier); err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=recordedPod error=%v", err)
+		return err
 	}
 
 	if err = c.reconcilePodDHCPOptions(pod, podNets); err != nil {
@@ -759,6 +770,16 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "CreateOVNPortFailed", "stage=createLogicalSwitchPort error=%v", err)
 				klog.Errorf("%v", err)
 				return nil, err
+			}
+			if portSecurity {
+				forwarding, err := c.forwards(namespace, subnet, ipStr)
+				if err == nil && forwarding {
+					err = c.OVNNbClient.SetLogicalSwitchPortSecurity(true, portName, mac, "", vips)
+				}
+				if err != nil {
+					recordFailure("forwardingPortSecurity", err)
+					return nil, err
+				}
 			}
 
 			if securityGroups != "" || oldSgList != nil {
@@ -1399,6 +1420,9 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 	}
 	podName := c.getNameByPod(pod)
 
+	if pod, err = c.recordedAttachments(pod); err != nil {
+		return err
+	}
 	podNets, err := c.getPodFabricNets(pod)
 	if err != nil {
 		klog.Errorf("failed to pod nets %v", err)
@@ -1406,6 +1430,9 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		return err
 	}
 
+	if pod, err = c.recordedPod(pod, podNets); err != nil {
+		return err
+	}
 	if err = c.reconcilePodRates(pod, podNets); err != nil {
 		return err
 	}
@@ -1433,7 +1460,7 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 				return err
 			}
 		}
-		if err = c.OVNNbClient.SetLogicalSwitchPortSecurity(portSecurity, portName, mac, ipStr, vips); err != nil {
+		if err = c.setPortSecurity(namespace, podNet.Subnet, portSecurity, portName, mac, ipStr, vips); err != nil {
 			klog.Errorf("failed to set security for logical switch port %s: %v", portName, err)
 			c.recorder.Eventf(pod, v1.EventTypeWarning, "PodSecurityUpdateFailed", "stage=setLogicalSwitchPortSecurity error=%v", err)
 			return err

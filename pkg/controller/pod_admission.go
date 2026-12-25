@@ -576,18 +576,3 @@ func (c *Controller) capRate(pod *v1.Pod, direction string, requested, maximum i
 	c.recorder.Eventf(pod, v1.EventTypeWarning, "PodBandwidthClamped", "%s rate %d is above the maximum %d of the Subnet", direction, requested, maximum)
 	return maximum
 }
-
-// rateAnnotationsChanged says whether a limit of an interface on a public Subnet may have to
-// be written again.
-func rateAnnotationsChanged(oldPod, newPod *v1.Pod, record *fabricv1.Subnet, provider string) bool {
-	if record.Labels[netv1.LabelOwnerKind] != ownerKindSubnet {
-		return false
-	}
-	return slices.ContainsFunc([]string{
-		util.IngressRateAnnotationTemplate, util.EgressRateAnnotationTemplate,
-		util.EffectiveIngressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate,
-	}, func(template string) bool {
-		key := fmt.Sprintf(template, provider)
-		return oldPod.Annotations[key] != newPod.Annotations[key]
-	})
-}
