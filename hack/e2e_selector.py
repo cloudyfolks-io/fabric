@@ -22,7 +22,7 @@ infrastructureJobs = {
     "e2e-control-tests",
     "e2e-executor-result",
 }
-expectedX86RunnerJobs = 73
+expectedX86RunnerJobs = 71
 mandatorySmoke = [
     {"job": "fabric-conformance-e2e", "ip-family": "ipv4", "mode": "overlay"},
     {"job": "fabric-conformance-e2e", "ip-family": "ipv4", "mode": "underlay"},

@@ -3,9 +3,11 @@ package vpc_dynamic_routing
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,6 +112,8 @@ type drTopology struct {
 	externalSubnetName string
 	externalCIDR       string
 	externalGateway    string
+	// floatingIPs are addresses of the external subnet that IPAM does not give.
+	floatingIPs []string
 }
 
 type drWorkload struct {
@@ -120,11 +124,8 @@ type drWorkload struct {
 	workloadPodName    string
 	workloadIP         string
 	lrpIP              string
-	eipName            string
 	eipV4              string
-	fipName            string
-	eipCreated         bool
-	fipCreated         bool
+	natCreated         bool
 }
 
 var _ = framework.SerialDescribe("[group:vpc-dynamic-routing]", func() {
@@ -244,7 +245,7 @@ ip protocol bgp route-map OVN-NO-FIB
 			return strings.Contains(string(stdout), " 0% packet loss"), nil
 		}, "fabric reaches EIP via advertised route")
 
-		deleteNatAndVerifyWithdrawal(f, topo, w, func() (string, error) {
+		deleteNatAndVerifyWithdrawal(topo, w, func() (string, error) {
 			stdout, _, err := gwNode.Exec("ip", "route", "show", "vrf", vrfName)
 			return string(stdout), err
 		})
@@ -335,7 +336,7 @@ ip protocol bgp route-map OVN-NO-FIB
 		ginkgo.By("Verifying the ToR keeps the EIP through the failover")
 		waitTorLearnsEip(topo, w)
 
-		deleteNatAndVerifyWithdrawal(f, topo, w, nil)
+		deleteNatAndVerifyWithdrawal(topo, w, nil)
 	})
 
 	framework.ConformanceIt("should announce a loadbalancer service vip over BGP", func() {
@@ -584,10 +585,7 @@ ip protocol bgp route-map OVN-NO-FIB
 
 		ginkgo.By("Withdrawing " + wc.vpcName + ", the VPC native to " + toNode)
 		setVpcStaticRoutes(f, wc.vpcName, nil)
-		f.OvnFipClient().DeleteSync(wc.fipName)
-		wc.fipCreated = false
-		f.OvnEipClient().DeleteSync(wc.eipName)
-		wc.eipCreated = false
+		deleteFloatingIP(wc)
 		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
 			stdout, _, err := docker.Exec(topo.torID, nil, "vtysh", "-c", "show ip route bgp")
 			if err != nil {
@@ -676,7 +674,7 @@ ip protocol bgp route-map OVN-NO-FIB
 		framework.ExpectTrue(bgpPathFromPeer(string(stdout), topo.nodeIPMap[peerNode]),
 			"ToR path for EIP of "+wb.vpcName+" must come from "+peerNode)
 
-		deleteNatAndVerifyWithdrawal(f, topo, wa, nil)
+		deleteNatAndVerifyWithdrawal(topo, wa, nil)
 	})
 })
 
@@ -782,6 +780,8 @@ func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
 	ginkgo.By("Creating external subnet " + externalSubnetName)
 	externalSubnet := generateSubnetFromDockerNetwork(externalSubnetName, network)
 	externalSubnet.Spec.Vlan = vlanName
+	floatingIPs, floatingRange := lastAddresses(externalSubnet.Spec.CIDRBlock, 10)
+	externalSubnet.Spec.ExcludeIps = append(externalSubnet.Spec.ExcludeIps, floatingRange)
 	_ = subnetClient.CreateSync(externalSubnet)
 	ginkgo.DeferCleanup(func() {
 		ginkgo.By("Deleting external subnet " + externalSubnetName)
@@ -829,7 +829,26 @@ router bgp %d
 		externalSubnetName: externalSubnetName,
 		externalCIDR:       externalSubnet.Spec.CIDRBlock,
 		externalGateway:    externalSubnet.Spec.Gateway,
+		floatingIPs:        floatingIPs,
 	}
+}
+
+// lastAddresses returns the last count host addresses of an IPv4 range, and the same as
+// an entry of excludeIps.
+func lastAddresses(cidr string, count int) ([]string, string) {
+	ginkgo.GinkgoHelper()
+
+	prefix, err := netip.ParsePrefix(cidr)
+	framework.ExpectNoError(err)
+	bytes := prefix.Masked().Addr().As4()
+	broadcast := binary.BigEndian.Uint32(bytes[:]) | (1<<(32-prefix.Bits()) - 1)
+	binary.BigEndian.PutUint32(bytes[:], broadcast)
+	address := netip.AddrFrom4(bytes).Prev()
+	addresses := make([]string, count)
+	for i := range addresses {
+		addresses[i], address = address.String(), address.Prev()
+	}
+	return addresses, addresses[count-1] + ".." + addresses[0]
 }
 
 func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf string, tableID uint32, maintainVrf bool, cidr, podIP string, redistribute []apiv1.RedistributeType) *drWorkload {
@@ -838,8 +857,6 @@ func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf str
 	namespaceName := f.Namespace.Name
 	vpcClient := f.VpcClient()
 	subnetClient := f.SubnetClient()
-	ovnEipClient := f.OvnEipClient()
-	ovnFipClient := f.OvnFipClient()
 	podClient := f.PodClient()
 
 	w := &drWorkload{vpcName: vpcName, vrfName: vrf, tableID: tableID}
@@ -901,47 +918,41 @@ func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf str
 	}, "VPC external router port has an address")
 	framework.Logf("VPC external LRP IP: %s", w.lrpIP)
 
-	w.eipName = "eip-" + framework.RandomSuffix()
-	ginkgo.By("Creating OvnEip " + w.eipName)
-	eip := framework.MakeOvnEip(w.eipName, topo.externalSubnetName, "", "", "", util.OvnEipTypeNAT)
-	_ = ovnEipClient.CreateSync(eip)
-	w.eipCreated = true
+	framework.ExpectNotEmpty(topo.floatingIPs, "floating addresses left")
+	w.eipV4, topo.floatingIPs = topo.floatingIPs[0], topo.floatingIPs[1:]
+	// The engine has no kind for a floating IP of its own routers: the row is what the
+	// dynamic routing reads.
+	ginkgo.By("Adding a floating IP " + w.eipV4 + " to " + w.workloadIP)
+	nbctl("--gateway-port="+w.vpcName+"-"+topo.externalSubnetName, "lr-nat-add", w.vpcName, "dnat_and_snat", w.eipV4, w.workloadIP)
+	w.natCreated = true
 	ginkgo.DeferCleanup(func() {
-		if w.eipCreated {
-			ginkgo.By("Deleting OvnEip " + w.eipName)
-			ovnEipClient.DeleteSync(w.eipName)
-		}
-	})
-	w.eipV4 = ovnEipClient.Get(w.eipName).Status.V4Ip
-	framework.ExpectNotEmpty(w.eipV4)
-	framework.Logf("EIP address: %s", w.eipV4)
-
-	w.fipName = "fip-" + framework.RandomSuffix()
-	ginkgo.By("Creating OvnFip " + w.fipName + " mapping " + w.eipV4 + " to " + w.workloadIP)
-	fip := framework.MakeOvnFip(w.fipName, w.eipName, "", "", w.vpcName, w.workloadIP)
-	_ = ovnFipClient.CreateSync(fip)
-	w.fipCreated = true
-	ginkgo.DeferCleanup(func() {
-		if w.fipCreated {
-			ginkgo.By("Deleting OvnFip " + w.fipName)
-			ovnFipClient.DeleteSync(w.fipName)
+		if w.natCreated {
+			deleteFloatingIP(w)
 		}
 	})
 
 	return w
 }
 
-func deleteNatAndVerifyWithdrawal(f *framework.Framework, topo *drTopology, w *drWorkload, vrfRoutes func() (string, error)) {
+func nbctl(args ...string) {
 	ginkgo.GinkgoHelper()
 
-	ovnEipClient := f.OvnEipClient()
-	ovnFipClient := f.OvnFipClient()
+	_, _, err := framework.NBExec(append([]string{"ovn-nbctl"}, args...)...)
+	framework.ExpectNoError(err)
+}
 
-	ginkgo.By("Deleting OvnFip " + w.fipName + " to verify route withdrawal")
-	ovnFipClient.DeleteSync(w.fipName)
-	w.fipCreated = false
-	ovnEipClient.DeleteSync(w.eipName)
-	w.eipCreated = false
+func deleteFloatingIP(w *drWorkload) {
+	ginkgo.GinkgoHelper()
+
+	nbctl("--if-exists", "lr-nat-del", w.vpcName, "dnat_and_snat", w.eipV4)
+	w.natCreated = false
+}
+
+func deleteNatAndVerifyWithdrawal(topo *drTopology, w *drWorkload, vrfRoutes func() (string, error)) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Deleting the floating IP " + w.eipV4 + " to verify route withdrawal")
+	deleteFloatingIP(w)
 
 	if vrfRoutes != nil {
 		ginkgo.By("Verifying the advertised route is withdrawn from the VRF kernel table")
@@ -1091,8 +1102,12 @@ func deployAgent(f *framework.Framework, topo *drTopology) {
 		ObjectMeta: metav1.ObjectMeta{Name: agentName},
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups: []string{"fabric.cloudyfolks.io"},
-			Resources: []string{"bgp-confs", "vpcs", "ovn-eips", "subnets"},
+			Resources: []string{"bgp-confs", "vpcs"},
 			Verbs:     []string{"get", "list", "watch"},
+		}, {
+			APIGroups: []string{"fabric.cloudyfolks.io"},
+			Resources: []string{"ovn-eips"},
+			Verbs:     []string{"list"},
 		}, {
 			APIGroups: []string{"network.cloudyfolks.io"},
 			Resources: []string{"externalnetworks"},
