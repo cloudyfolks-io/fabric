@@ -1445,7 +1445,7 @@ false
 "{}"
 </pre>
 </td>
-			<td>The platform gateway: the Gateway API served by Envoy. The controller of the gateway runs in fabric-controller, and Envoy runs as a DaemonSet in the namespace fabric-gateway. It serves nothing until a GatewayClass of the controller `gateway.network.cloudyfolks.io/controller` exists.</td>
+			<td>The platform gateway: the Gateway API served by Envoy. Envoy runs as a DaemonSet in the namespace fabric-gateway. No process runs the gateway controller yet, so it serves nothing.</td>
 		</tr>
 		<tr>
 			<td>gateway.enabled</td>
@@ -1454,7 +1454,7 @@ false
 false
 </pre>
 </td>
-			<td>Run Envoy. Kubernetes 1.30 or newer is needed.</td>
+			<td>Run Envoy. No process serves its configuration yet. Kubernetes 1.30 or newer is needed.</td>
 		</tr>
 		<tr>
 			<td>gateway.nodeSelector</td>

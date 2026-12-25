@@ -447,9 +447,8 @@ apiNad:
     # @section -- API Network Attachment Definition configuration
     cidrBlock: 100.100.0.0/16,fd00:100:100::/112
 
-# -- The platform gateway: the Gateway API served by Envoy. The controller of the gateway runs in
-# fabric-controller, and Envoy runs as a DaemonSet in the namespace fabric-gateway. It serves
-# nothing until a GatewayClass of the controller `gateway.network.cloudyfolks.io/controller` exists.
+# -- The platform gateway: the Gateway API served by Envoy. Envoy runs as a DaemonSet in the
+# namespace fabric-gateway. No process runs the gateway controller yet, so it serves nothing.
 # @section -- Gateway configuration
 # @default -- "{}"
 gateway:
