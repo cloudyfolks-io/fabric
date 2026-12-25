@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -33,7 +34,7 @@ func (c *Controller) portVIPsFor(pod *v1.Pod, podNets []*fabricNet) map[string][
 		if !read {
 			port := ovs.PodNameToPortName(c.getNameByPod(pod), pod.Namespace, podNet.ProviderName)
 			var err error
-			if ips, err = privateip.Programmed(c.OVNNbClient, podNet.Subnet.Name, port); err != nil {
+			if ips, err = privateip.Programmed(c.OVNNbClient, podNet.Subnet.Name, port, c.isVipPort); err != nil {
 				klog.Errorf("list the virtual ports of switch %s: %v", podNet.Subnet.Name, err)
 			}
 		}
@@ -42,4 +43,10 @@ func (c *Controller) portVIPsFor(pod *v1.Pod, podNets []*fabricNet) map[string][
 		}
 	}
 	return out
+}
+
+// isVipPort says whether a switch port is the virtual port of a Vip.
+func (c *Controller) isVipPort(port string) bool {
+	_, err := c.virtualIpsLister.Get(strings.TrimSuffix(strings.TrimPrefix(port, "vip:"), ":ipv6"))
+	return err == nil
 }

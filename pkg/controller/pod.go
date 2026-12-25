@@ -1397,6 +1397,11 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		klog.Error(err)
 		return err
 	}
+	// The pods of a virtual machine share one port. What a finished one says, such as
+	// the virt-launcher pod that a migration left, must not reach it.
+	if !isPodAlive(pod) {
+		return nil
+	}
 	podName := c.getNameByPod(pod)
 
 	podNets, err := c.getPodFabricNets(pod)

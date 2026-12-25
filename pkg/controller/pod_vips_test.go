@@ -8,12 +8,14 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 )
@@ -48,15 +50,24 @@ func TestPortVIPsFor(t *testing.T) {
 	owner := netapi.Owner{Kind: "PrivateIP", Namespace: "ns", Name: "v", UID: "u"}
 	require.NoError(t, nb.SetLogicalSwitchPortExternalIDs("pip:ns:v", owner.ExternalIDs(netapi.WriterPrivateIP)))
 
+	// The port of a Vip has no owner until its PrivateIP takes it, and a port of
+	// spec.vips of the Subnet is not one.
+	require.NoError(t, nb.CreateVirtualLogicalSwitchPort("lb", "sw", "10.0.1.20"))
+	require.NoError(t, nb.SetVirtualLogicalSwitchPortVirtualParents("lb", "a.ns.net1.ns.ovn,b.ns.net1.ns.ovn"))
+	require.NoError(t, nb.CreateVirtualLogicalSwitchPort("sw-vip-10.0.1.21", "sw", "10.0.1.21"))
+	require.NoError(t, nb.SetVirtualLogicalSwitchPortVirtualParents("sw-vip-10.0.1.21", "a.ns.net1.ns.ovn"))
+	vips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, vips.Add(&fabricv1.Vip{ObjectMeta: metav1.ObjectMeta{Name: "lb"}}))
+
 	config := netapi.DefaultConfig()
-	c := &Controller{config: &Configuration{}, OVNNbClient: nb, publicAPI: publicAPI{reader: reader, config: func() netapi.Config { return config }}}
+	c := &Controller{config: &Configuration{}, OVNNbClient: nb, virtualIpsLister: fabriclister.NewVipLister(vips), publicAPI: publicAPI{reader: reader, config: func() netapi.Config { return config }}}
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "a"}}
 	nets := []*fabricNet{
 		{ProviderName: "ovn", Subnet: &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "ovn-default"}}},
 		{ProviderName: "net1.ns.ovn", Subnet: &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "sw"}}},
 	}
 	read := map[string][]string{"sw.net1.ns.ovn": {"10.0.1.10"}}
-	programmed := map[string][]string{"sw.net1.ns.ovn": {"10.0.1.11"}}
+	programmed := map[string][]string{"sw.net1.ns.ovn": {"10.0.1.11", "10.0.1.20"}}
 
 	require.Equal(t, read, c.portVIPsFor(pod, nets))
 
