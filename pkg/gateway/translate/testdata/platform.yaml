@@ -1,0 +1,63 @@
+# The shape of the platform: one shared Gateway, components that add their names with a ListenerSet.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {namespace: bedrock-gateway, name: public}
+spec:
+  gatewayClassName: fabric
+  allowedListeners: {namespaces: {from: All}}
+  listeners:
+  - name: http
+    port: 80
+    protocol: HTTP
+    allowedRoutes: {namespaces: {from: Selector, selector: {matchLabels: {platform.cloudyfolks.io/platform-routes: "true"}}}}
+  - name: https
+    port: 443
+    protocol: HTTPS
+    hostname: "*.example.com"
+    tls: {certificateRefs: [{name: platform}]}
+    allowedRoutes: {namespaces: {from: All}}
+---
+{apiVersion: v1, kind: Namespace, metadata: {name: bedrock-gateway, labels: {platform.cloudyfolks.io/platform-routes: "true"}}}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {namespace: bedrock-gateway, name: redirect}
+spec:
+  parentRefs: [{name: public, sectionName: http}]
+  rules:
+  - filters: [{type: RequestRedirect, requestRedirect: {scheme: https, statusCode: 301}}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata: {namespace: rook-ceph, name: s3}
+spec:
+  parentRef: {namespace: bedrock-gateway, name: public}
+  listeners:
+  - {name: s3, port: 443, protocol: HTTPS, hostname: s3.example.com, tls: {certificateRefs: [{name: s3}]}}
+  - {name: buckets, port: 443, protocol: HTTPS, hostname: "*.s3.example.com", tls: {certificateRefs: [{name: s3}]}}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {namespace: rook-ceph, name: s3}
+spec:
+  parentRefs: [{kind: ListenerSet, name: s3}]
+  rules:
+  - backendRefs: [{name: rgw, port: 80}]
+    timeouts: {request: 0s}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {namespace: bedrock-gateway, name: console}
+spec:
+  parentRefs: [{name: public, sectionName: https}]
+  hostnames: [console.example.com]
+  rules:
+  - matches: [{path: {value: /api}}]
+    backendRefs: [{name: api, port: 8443}]
+  - backendRefs: [{name: console, port: 80}]
+---
+{apiVersion: v1, kind: Service, metadata: {namespace: rook-ceph, name: rgw}, spec: {ports: [{port: 80}]}}
+---
+{apiVersion: v1, kind: Service, metadata: {namespace: bedrock-gateway, name: api}, spec: {ports: [{port: 8443}]}}
+---
+{apiVersion: v1, kind: Service, metadata: {namespace: bedrock-gateway, name: console}, spec: {ports: [{port: 80}]}}
