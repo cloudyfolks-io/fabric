@@ -26,6 +26,7 @@ import (
 // Values of netv1.LabelOwnerKind on the records that pods name.
 const (
 	ownerKindSubnet        = "Subnet"
+	ownerKindNetwork       = "Network"
 	ownerKindSecurityGroup = "SecurityGroup"
 	ownerKindIPPool        = "IPPool"
 )
@@ -282,6 +283,13 @@ func (c *Controller) checkTenantAnnotations(pod *v1.Pod, podNet *fabricNet) erro
 	}
 	if annotation(util.RoutesAnnotationTemplate) != "" {
 		return forbidden(util.RoutesAnnotationTemplate)
+	}
+	// Both let the port use what is not its own: another address, or unknown unicast.
+	if annotation(util.PortVipAnnotationTemplate) != "" {
+		return forbidden(util.PortVipAnnotationTemplate)
+	}
+	if annotation(util.Layer2ForwardAnnotationTemplate) == "true" {
+		return forbidden(util.Layer2ForwardAnnotationTemplate)
 	}
 
 	// The controller writes these itself, so a pod that is allocated again has them.

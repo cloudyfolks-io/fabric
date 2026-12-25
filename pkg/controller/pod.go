@@ -771,7 +771,12 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				}
 			}
 
-			if pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
+			restricted, err := c.isRestricted(pod.Namespace, podNet.Subnet)
+			if err != nil {
+				recordFailure("isRestricted", err)
+				return nil, err
+			}
+			if !restricted && pod.Annotations[fmt.Sprintf(util.Layer2ForwardAnnotationTemplate, podNet.ProviderName)] == "true" {
 				if err := c.OVNNbClient.EnablePortLayer2forward(portName); err != nil {
 					c.recorder.Eventf(pod, v1.EventTypeWarning, "SetOVNPortL2ForwardFailed", "stage=setLogicalSwitchPortLayer2Forward error=%v", err)
 					klog.Errorf("%v", err)
@@ -874,6 +879,22 @@ func (c *Controller) reconcileRouteSubnets(pod *v1.Pod, needRoutePodNets []*fabr
 		podIP = pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, podNet.ProviderName)]
 		subnet = podNet.Subnet
 
+		// The address names routes of the router, and whoever may patch the pod writes the
+		// annotation. A restricted pod gets no route of its own to another next hop either.
+		restricted, err := c.isRestricted(namespace, subnet)
+		if err != nil {
+			return err
+		}
+		northGateway := pod.Annotations[util.NorthGatewayAnnotation]
+		if restricted {
+			northGateway = ""
+			record, err := c.ipsLister.Get(ovs.PodNameToPortName(podName, namespace, podNet.ProviderName))
+			if err != nil {
+				return fmt.Errorf("IP record of pod %s/%s: %w", namespace, name, err)
+			}
+			podIP = record.Spec.IPAddress
+		}
+
 		if subnet.Name == c.config.NodeSwitch {
 			return fmt.Errorf("NodeSwitch subnet %s is unavailable for pod", subnet.Name)
 		}
@@ -919,7 +940,7 @@ func (c *Controller) reconcileRouteSubnets(pod *v1.Pod, needRoutePodNets []*fabr
 				return err
 			}
 
-			if subnet.Spec.GatewayType == fabricv1.GWDistributedType && pod.Annotations[util.NorthGatewayAnnotation] == "" {
+			if subnet.Spec.GatewayType == fabricv1.GWDistributedType && northGateway == "" {
 				nodeTunlIPAddr, err := getNodeTunlIP(node)
 				if err != nil {
 					klog.Error(err)
@@ -951,9 +972,9 @@ func (c *Controller) reconcileRouteSubnets(pod *v1.Pod, needRoutePodNets []*fabr
 				}
 			}
 
-			if pod.Annotations[util.NorthGatewayAnnotation] != "" && pod.Annotations[util.IPAddressAnnotation] != "" {
+			if northGateway != "" && pod.Annotations[util.IPAddressAnnotation] != "" {
 				for podAddr := range strings.SplitSeq(pod.Annotations[util.IPAddressAnnotation], ",") {
-					if util.CheckProtocol(podAddr) != util.CheckProtocol(pod.Annotations[util.NorthGatewayAnnotation]) {
+					if util.CheckProtocol(podAddr) != util.CheckProtocol(northGateway) {
 						continue
 					}
 					ipSuffix := "ip4"
@@ -967,7 +988,7 @@ func (c *Controller) reconcileRouteSubnets(pod *v1.Pod, needRoutePodNets []*fabr
 							Priority:  util.NorthGatewayRoutePolicyPriority,
 							Match:     fmt.Sprintf("%s.src == %s", ipSuffix, podAddr),
 							Action:    fabricv1.PolicyRouteActionReroute,
-							NextHopIP: pod.Annotations[util.NorthGatewayAnnotation],
+							NextHopIP: northGateway,
 						},
 						map[string]string{
 							"vendor": util.VendorTag,
@@ -3019,6 +3040,10 @@ func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) map[string
 	for _, podNet := range podNets {
 		vipStr := pod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
 		if vipStr == "" {
+			continue
+		}
+		// A restricted pod adds no address by itself. Unknown counts as restricted.
+		if restricted, err := c.isRestricted(pod.Namespace, podNet.Subnet); err != nil || restricted {
 			continue
 		}
 		key := fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)

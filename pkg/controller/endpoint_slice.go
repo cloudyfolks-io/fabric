@@ -22,6 +22,7 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -753,6 +754,12 @@ func (c *Controller) getDefaultVpcAndSubnet(service *v1.Service, vpcName, subnet
 }
 
 func (c *Controller) getVpcAndSubnetForEndpoints(endpointSlices []*discoveryv1.EndpointSlice, service *v1.Service) (vpcName, subnetName string, err error) {
+	if err := c.checkServiceScope(service); err != nil {
+		if refusal := new(netapi.Refusal); stderrors.As(err, &refusal) {
+			c.recorder.Event(service, v1.EventTypeWarning, "ServiceNotPermitted", refusal.Message)
+		}
+		return "", "", err
+	}
 	declaredVPC, declaredSubnet := getCustomServiceVpcAndSubnet(service)
 	if declaredVPC != "" && declaredSubnet != "" {
 		return declaredVPC, declaredSubnet, nil
