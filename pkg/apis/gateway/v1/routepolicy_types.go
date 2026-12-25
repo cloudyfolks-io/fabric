@@ -5,8 +5,11 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// RoutePolicy adds what the Gateway API has no field for to HTTPRoutes. The older policy
-// wins. A rule of a route whose policy is not accepted answers 500.
+// RoutePolicy adds what the Gateway API has no field for to HTTPRoutes. Of two policies with
+// the same target the older one counts. A policy that names a rule replaces the policy of
+// the route for that rule as a whole: the rule keeps no limit, source list or denied path of
+// it. A rule answers 500 when the policy that counts for it is invalid. All rules of a route
+// answer 500 when a policy names a rule that the route does not have.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:shortName=rpol
@@ -45,7 +48,8 @@ type RoutePolicySpec struct {
 	// +optional
 	AllowedSourceCIDRs []string `json:"allowedSourceCIDRs,omitempty"`
 
-	// RE2 expressions on the raw request path. A match gets 403.
+	// RE2 expressions on the raw request path. A match gets 403. Envoy matches bytes: \p, \P
+	// and escapes above \xFF make the policy invalid.
 	// +kubebuilder:validation:MaxItems=8
 	// +kubebuilder:validation:items:MaxLength=256
 	// +listType=atomic
