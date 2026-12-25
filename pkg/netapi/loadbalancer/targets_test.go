@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -410,4 +411,33 @@ func TestWatchTargets(t *testing.T) {
 	e.ipRecord(t, e.ns, "late", util.OvnProvider, e.record, "10.0.1.70")
 	require.Eventually(t, func() bool { return len(seen) > 0 }, waitFor, tick)
 	require.Equal(t, "selecting", <-seen)
+}
+
+// staleRecords is a cache that has not seen the annotation of a Subnet record yet.
+type staleRecords struct {
+	client.Client
+	old *fabricv1.Subnet
+}
+
+func (c staleRecords) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if s, ok := obj.(*fabricv1.Subnet); ok {
+		c.old.DeepCopyInto(s)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// The engine and the balancers share the annotation: neither writes over the other.
+func TestHealthSourceNeverWritesOverAnotherValue(t *testing.T) {
+	e := newTargetsEnv(t)
+	ctx := context.Background()
+	old := &fabricv1.Subnet{}
+	require.NoError(t, e.api.Client.Get(ctx, types.NamespacedName{Name: e.record}, old))
+	current := old.DeepCopy()
+	current.Annotations = map[string]string{util.HealthCheckSourceAnnotation: "10.0.1.9"}
+	require.NoError(t, e.api.Client.Update(ctx, current))
+
+	_, err := healthSource(ctx, staleRecords{e.api.Client, old}, e.f.Deps, e.record)
+	require.True(t, k8serrors.IsConflict(err), "%v", err)
+	require.Equal(t, "10.0.1.9", e.recordAnnotation(t, e.record))
 }

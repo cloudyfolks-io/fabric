@@ -10,16 +10,13 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-// healthCheckSourceKey is the IPAM key of the address of a Subnet that health checks come
-// from. The annotation of the Subnet is the durable claim.
-func healthCheckSourceKey(subnet string) string { return "Subnet//" + subnet }
-
 func (c *Controller) claimHealthCheckSource(subnet, addresses string) (string, string, error) {
-	key := healthCheckSourceKey(subnet)
+	key := netapi.HealthCheckSourceKey(subnet)
 	var v4ip, v6ip string
 	var err error
 	if addresses == "" {
@@ -127,7 +124,7 @@ func (c *Controller) releaseHealthCheckSource(name string) error {
 		if err = util.PatchAnnotations(subnets, name, util.KVPatch{util.HealthCheckSourceAnnotation: nil}); err != nil {
 			return err
 		}
-		c.ipam.ReleaseAddressByPod(healthCheckSourceKey(name), name)
+		c.ipam.ReleaseAddressByPod(netapi.HealthCheckSourceKey(name), name)
 	}
 	if vipHolds {
 		c.ipam.ReleaseAddressByPod(name, name)

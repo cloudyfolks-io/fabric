@@ -309,7 +309,7 @@ func switchOf(ctx context.Context, c client.Reader, namespace, name string) (str
 // healthSourceClaim is the one claim of a Subnet record for the source of health checks.
 // The engine uses the same key and annotation for the checks of Services.
 func healthSourceClaim(record string, addresses []string) netapi.Claim {
-	return netapi.Claim{Pool: record, Key: "Subnet//" + record, Addresses: addresses}
+	return netapi.Claim{Pool: record, Key: netapi.HealthCheckSourceKey(record), Addresses: addresses}
 }
 
 // healthSource returns the addresses that health checks of the ports of a switch come
@@ -332,7 +332,8 @@ func healthSource(ctx context.Context, c client.Client, d *netapi.Deps, record s
 		s.Annotations = map[string]string{}
 	}
 	s.Annotations[util.HealthCheckSourceAnnotation] = strings.Join(addresses, ",")
-	if err := c.Patch(ctx, s, client.MergeFrom(before)); err != nil {
+	// A value that the engine wrote meanwhile is never written over.
+	if err := c.Patch(ctx, s, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return nil, fmt.Errorf("keep the health check source of Subnet %s: %w", record, err)
 	}
 	return addresses, nil
