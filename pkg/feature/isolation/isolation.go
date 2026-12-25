@@ -164,6 +164,11 @@ func desired(uplinks, gw4, gw6, from4, from6, to4, to6 []string) []rule {
 			add(exception.direction, netapi.ACLPriorityIsolationAllow, ovnnb.ACLActionAllowRelated, exception.field+" == "+set(exception.ranges))
 		}
 	}
+	// The rules above see a connection to a service before its load balancer, and its
+	// later packets after it, with the address of a backend. The first one has passed.
+	if len(to4)+len(to6) > 0 {
+		add(out, netapi.ACLPriorityIsolationAllow, ovnnb.ACLActionAllowRelated, "ct.est && ct.dnat && !ct.rpl")
+	}
 	add(out, netapi.ACLPriorityIsolationDrop, ovnnb.ACLActionDrop, "ip || arp")
 	add(in, netapi.ACLPriorityIsolationDrop, ovnnb.ACLActionDrop, "ip || arp")
 	return rules
