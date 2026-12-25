@@ -277,10 +277,12 @@ func TestResolveSeveralNetworks(t *testing.T) {
 	e.pod(t, "b", web, nil, targetsNIC{util.OvnProvider, record, other, "10.0.3.12"})
 
 	lb, listener := e.balancer(targetsSelector("web"))
-	_, _, _, err := resolveTargets(context.Background(), e.api.Client, e.f.Deps, lb, listener)
+	first, kept, _, err := resolveTargets(context.Background(), e.api.Client, e.f.Deps, lb, listener)
 	var refusal *netapi.Refusal
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, netv1.ReasonInvalid, refusal.Reason)
+	require.Equal(t, e.router, first)
+	require.Len(t, kept, 1, "the targets of the first Network keep their traffic")
 
 	// An internal frontend takes the targets of its Network only.
 	lb.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "sub"}}}

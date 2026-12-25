@@ -491,3 +491,24 @@ func TestSubnetReplacedByOneThatIsNotReady(t *testing.T) {
 	w.update(g, func() { g.Spec.SubnetRefs = []netv1.LocalRef{{Name: "b"}} })
 	w.withdrawn(g)
 }
+
+func TestElasticIPWithForwardsOfAnotherNetwork(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/16")
+	eip := w.elasticIP("nat", "192.0.2.10")
+	require.NoError(t, w.f.OVN.CreateLogicalRouter("elsewhere-"+w.ns))
+	require.NoError(t, w.f.OVN.CreateLoadBalancer("forward-"+w.ns, "tcp"))
+	lb, err := w.f.OVN.GetLoadBalancer("forward-"+w.ns, false)
+	require.NoError(t, err)
+	lb.ExternalIDs = netapi.Owner{Kind: "ElasticIP", Namespace: eip.Namespace, Name: eip.Name, UID: eip.UID}.ExternalIDs(netapi.WriterPortForward)
+	ops, err := w.f.OVN.Where(lb).Update(lb, &lb.ExternalIDs)
+	require.NoError(t, err)
+	require.NoError(t, w.f.OVN.Transact("lb-owner", ops))
+	require.NoError(t, w.f.OVN.LogicalRouterUpdateLoadBalancers("elsewhere-"+w.ns, "insert", "forward-"+w.ns))
+
+	g := w.gateway("main", "nat")
+	w.condition(g, netv1.ConditionAccepted, netv1.ReasonConflict)
+	_, ok := w.f.Program.Of(owner(g))
+	require.False(t, ok)
+}

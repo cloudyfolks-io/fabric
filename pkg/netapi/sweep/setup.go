@@ -125,6 +125,16 @@ func (s *sweeper) sweepRecord(ctx context.Context, record *metav1.PartialObjectM
 	if err != nil || !gone {
 		return err
 	}
+	// ExternalNetworks share a Vlan record, and only one of them owns it.
+	if record.Kind == "Vlan" {
+		var subnets fabricv1.SubnetList
+		if err := s.client.List(ctx, &subnets); err != nil {
+			return err
+		}
+		if slices.ContainsFunc(subnets.Items, func(n fabricv1.Subnet) bool { return n.Spec.Vlan == record.Name }) {
+			return nil
+		}
+	}
 	if s.deps.Config().DryRun {
 		klog.Infof("dry run: would delete the %s record %s of %s %s/%s", record.Kind, record.Name, owner.Kind, owner.Namespace, owner.Name)
 		return nil

@@ -244,6 +244,7 @@ func resolveTargets(ctx context.Context, c client.Client, d *netapi.Deps, lb *ne
 	checked := (listener.HealthCheck.Enabled == nil || *listener.HealthCheck.Enabled) && listener.Protocol != netv1.ProtocolSCTP
 	var router string
 	var backends []netapi.Backend
+	var severalNetworks error
 	sources := map[string]string{}
 	bySwitch := map[string][]string{}
 	seen := map[string]bool{}
@@ -271,8 +272,10 @@ func resolveTargets(ctx context.Context, c client.Client, d *netapi.Deps, lb *ne
 			if err != nil || seen[value] {
 				continue
 			}
+			// Those of the first Network keep their traffic.
 			if router != "" && i.router != router {
-				return "", nil, nil, &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "the targets are on several Networks"}
+				severalNetworks = &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "the targets are on several Networks"}
+				continue
 			}
 			router, seen[value] = i.router, true
 			backends = append(backends, netapi.Backend{Address: value, Port: listener.TargetPort, LogicalPort: portName(t.pod, i.provider)})
@@ -294,7 +297,7 @@ func resolveTargets(ctx context.Context, c client.Client, d *netapi.Deps, lb *ne
 		}
 	}
 	slices.SortFunc(backends, func(a, b netapi.Backend) int { return strings.Compare(a.Address, b.Address) })
-	return router, backends, sources, nil
+	return router, backends, sources, severalNetworks
 }
 
 // switchOf is the switch of a Subnet of the namespace, or empty while it has none.

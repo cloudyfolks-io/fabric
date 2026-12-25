@@ -84,6 +84,8 @@ type user struct {
 	ready bool
 	// network is set for a gateway.
 	network string
+	// listeners are those that a balancer serves.
+	listeners []netv1.ListenerStatus
 }
 
 func (r *reconciler) users(ctx context.Context, eip *netv1.ElasticIP) ([]user, error) {
@@ -97,7 +99,8 @@ func (r *reconciler) users(ctx context.Context, eip *netv1.ElasticIP) ([]user, e
 	}
 	var out []user
 	for _, g := range gateways.Items {
-		if g.Spec.ElasticIPRef.Name == eip.Name {
+		// The rows of a gateway stay on its old address until it has written new ones.
+		if g.Spec.ElasticIPRef.Name == eip.Name || slices.Contains(eip.Status.Addresses, g.Status.Address) {
 			out = append(out, user{
 				KindName: netv1.KindName{Kind: kindGateway, Name: g.Name},
 				ready:    meta.IsStatusConditionTrue(g.Status.Conditions, netv1.ConditionReady),
@@ -109,7 +112,9 @@ func (r *reconciler) users(ctx context.Context, eip *netv1.ElasticIP) ([]user, e
 		if ref := b.Spec.Frontend.ElasticIPRef; ref != nil && ref.Name == eip.Name {
 			out = append(out, user{
 				KindName: netv1.KindName{Kind: kindBalancer, Name: b.Name},
-				ready:    meta.IsStatusConditionTrue(b.Status.Conditions, netv1.ConditionReady),
+				// One with a refused listener is not Ready and still serves the others.
+				ready:     meta.IsStatusConditionTrue(b.Status.Conditions, netv1.ConditionReady) || len(b.Status.Listeners) != 0,
+				listeners: b.Status.Listeners,
 			})
 		}
 	}
@@ -255,6 +260,20 @@ func (r *reconciler) plan(ctx context.Context, eip *netv1.ElasticIP, network *ne
 	forwards, problem, err := r.forwards(ctx, eip, external)
 	if err != nil || forwards.router == "" {
 		return nil, forwards, problem, err
+	}
+	// A port that a balancer serves stays with it.
+	for _, u := range users {
+		for _, l := range u.listeners {
+			for address, rules := range forwards.rules {
+				kept := slices.DeleteFunc(rules, func(rule portforward.Rule) bool {
+					return rule.Port == l.Port && cmp.Or(rule.Protocol, netv1.ProtocolTCP) == l.Protocol
+				})
+				if len(kept) != len(rules) {
+					problem = refusal(netv1.ReasonConflict, "the LoadBalancer %s serves %s %d", u.Name, l.Protocol, l.Port)
+				}
+				forwards.rules[address] = kept
+			}
+		}
 	}
 	for _, u := range users {
 		// As for a target, what works stays.

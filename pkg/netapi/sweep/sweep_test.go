@@ -135,3 +135,16 @@ func TestSweepInDryRunRemovesNothing(t *testing.T) {
 	require.True(t, exists(t, x.api.Client, vpc))
 	require.NoError(t, x.api.Client.Delete(ctx, vpc))
 }
+
+func TestSweepSparesAVlanInUse(t *testing.T) {
+	x := newFixture(t)
+	gone := netapi.Owner{Kind: "ExternalNetwork", Name: "sweep-gone", UID: "uid"}
+	used := record(&fabricv1.Vlan{Spec: fabricv1.VlanSpec{ID: 7, Provider: "p"}}, "sweep-vlan-used", gone)
+	unused := record(&fabricv1.Vlan{Spec: fabricv1.VlanSpec{ID: 8, Provider: "p"}}, "sweep-vlan-unused", gone)
+	subnet := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "sweep-on-vlan"}, Spec: fabricv1.SubnetSpec{CIDRBlock: "192.0.2.0/24", Vlan: "sweep-vlan-used"}}
+	x.api.Create(t, used, unused, subnet)
+
+	require.NoError(t, x.sweeper.sweep(ctx))
+	require.True(t, exists(t, x.api.Client, used))
+	require.False(t, exists(t, x.api.Client, unused))
+}

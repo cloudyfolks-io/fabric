@@ -218,6 +218,14 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 		return pending("the router %s is not on the ExternalNetwork %s yet", router, external.Name), nil
 	}
 
+	served, err := r.forwardsElsewhere(eip, router)
+	if err != nil {
+		return plan{}, err
+	}
+	if served {
+		return refused(netv1.ReasonConflict, "port forwards of the ElasticIP %s serve another Network", eipName), nil
+	}
+
 	p := plan{address: address, left: left}
 	for _, cidr := range cidrs {
 		p.nats = append(p.nats, netapi.NAT{
@@ -229,6 +237,24 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 		p.address = ""
 	}
 	return p, nil
+}
+
+// forwardsElsewhere says whether port forwards of the ElasticIP are served on another
+// router: two routers would answer for one address.
+func (r *reconciler) forwardsElsewhere(eip *netv1.ElasticIP, router string) (bool, error) {
+	lbs, err := r.deps.NB.ListLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
+		writer, owner, err := netapi.ParseOwner(lb.ExternalIDs[netapi.OwnerKey])
+		return err == nil && writer == netapi.WriterPortForward && owner.Kind == "ElasticIP" &&
+			owner.Namespace == eip.Namespace && owner.Name == eip.Name
+	})
+	if err != nil || len(lbs) == 0 {
+		return false, err
+	}
+	lr, err := r.deps.NB.GetLogicalRouter(router, true)
+	if err != nil || lr == nil {
+		return false, err
+	}
+	return slices.ContainsFunc(lbs, func(lb ovnnb.LoadBalancer) bool { return !slices.Contains(lr.LoadBalancer, lb.UUID) }), nil
 }
 
 // ranges are the IPv4 ranges that leave by the gateway. The refusal is about the Subnets of

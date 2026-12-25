@@ -670,3 +670,36 @@ func TestWatches(t *testing.T) {
 	w.api.Create(t, netapitest.LoadBalancer(w.ns, "lb", "e"))
 	w.api.Eventually(t, eip, func() bool { return len(eip.Status.UsedBy) == 1 })
 }
+
+// A balancer with a refused listener is not Ready, and its ports stay its own.
+func TestPortForwardsLeaveThePortsOfABalancer(t *testing.T) {
+	w := newWorld(t)
+	w.pod("web", "10.0.1.5")
+	balancer := netapitest.LoadBalancer(w.ns, "lb", "e")
+	w.api.Create(t, balancer)
+	balancer.Status.Listeners = []netv1.ListenerStatus{{Port: 80, Protocol: netv1.ProtocolTCP}}
+	require.NoError(t, w.api.Client.Status().Update(context.Background(), balancer))
+	forward := func(port int32) netv1.PortForward {
+		return netv1.PortForward{Protocol: netv1.ProtocolTCP, Port: port, Target: netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"}}
+	}
+	eip := w.eip("e", func(s *netv1.ElasticIPSpec) { s.PortForwards = []netv1.PortForward{forward(80), forward(22)} })
+	w.reconcile(eip)
+
+	requireCondition(t, eip, netv1.ConditionAccepted, netv1.ReasonConflict)
+	got := w.forwards[w.owner(eip)][netip.MustParseAddr("192.0.2.10")]
+	require.Equal(t, []portforward.Rule{{Protocol: netv1.ProtocolTCP, Port: 22, Backend: netip.MustParseAddr("10.0.1.5")}}, got.rules)
+}
+
+// The rows of a gateway stay on an address until it has written those of its new one.
+func TestAGatewayOnTheAddressIsAUser(t *testing.T) {
+	w := newWorld(t)
+	eip := w.eip("e", func(*netv1.ElasticIPSpec) {})
+	w.reconcile(eip)
+	gateway := netapitest.InternetGateway(w.ns, "gw", "n", "another")
+	w.api.Create(t, gateway)
+	gateway.Status.Address = eip.Status.Addresses[0]
+	require.NoError(t, w.api.Client.Status().Update(context.Background(), gateway))
+
+	w.reconcile(eip)
+	require.Equal(t, []netv1.KindName{{Kind: "InternetGateway", Name: "gw"}}, eip.Status.UsedBy)
+}
