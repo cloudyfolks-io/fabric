@@ -26,13 +26,21 @@ import (
 )
 
 // From init, so that the Network controller sees it however the controllers are ordered.
+// Setup replaces it with one that reads the configuration.
 func init() {
-	netapi.RegisterContributor("networkpeering", Parts, &netv1.NetworkPeering{}, &netv1.Network{})
+	register(Parts)
+}
+
+func register(parts netapi.Contributor) {
+	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{})
 }
 
 // Setup adds the controller to the manager.
 func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	r := &reconciler{client: mgr.GetClient(), live: mgr.GetAPIReader(), deps: d}
+	register(func(ctx context.Context, c client.Reader, n *netv1.Network) (netapi.RouterParts, error) {
+		return partsWith(ctx, c, n, d.Config())
+	})
 	// One object can change the verdict of any other: a second side, an older holder of a
 	// range, a route that is in the way. Only changes that can do that count.
 	all := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
@@ -107,6 +115,7 @@ func (r *reconciler) reconcile(ctx context.Context, req ctrl.Request, peerings c
 	if err != nil {
 		return err
 	}
+	s.cfg = r.deps.Config()
 	i := slices.IndexFunc(s.peerings, func(p *netv1.NetworkPeering) bool { return client.ObjectKeyFromObject(p) == req.NamespacedName })
 	if i < 0 {
 		return nil

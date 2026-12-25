@@ -240,6 +240,14 @@ func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *pro
 			policy.Reserved = append(policy.Reserved, prefix)
 		}
 	}
+	// A peer routes to these ranges, so a tenant is held to the ranges of its Subnets.
+	if !slices.Contains(cfg.PlatformNamespaces, network.Namespace) {
+		for _, cidr := range cfg.SubnetAllowedRanges {
+			if prefix, err := netip.ParsePrefix(cidr); err == nil {
+				policy.Allowed = append(policy.Allowed, prefix)
+			}
+		}
+	}
 	for _, cidr := range network.Spec.CIDRs {
 		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil {
@@ -324,7 +332,8 @@ func (r *reconciler) external(ctx context.Context, network *netv1.Network, recor
 		out.detach = map[string]bool{}
 		for i := range list.Items {
 			n := &list.Items[i]
-			if n.Spec.Purpose != netv1.PurposeSharedServices && n.Status.OVNName != "" &&
+			// externalNetworkRefs names networks for addresses, never a transit network.
+			if addressPurpose(n) && n.Status.OVNName != "" &&
 				!slices.ContainsFunc(out.wanted, func(c carrier) bool { return c.record == n.Status.OVNName }) {
 				out.detach[n.Status.OVNName] = true
 			}

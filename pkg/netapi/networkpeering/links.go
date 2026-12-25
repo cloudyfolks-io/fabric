@@ -21,6 +21,8 @@ import (
 
 const connectBits = 30
 
+var privateRanges = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"}
+
 // snapshot is everything that decides which Networks are connected and how.
 type snapshot struct {
 	peerings []*netv1.NetworkPeering // without the deleted ones, oldest first
@@ -30,6 +32,8 @@ type snapshot struct {
 	sides   map[[2]types.NamespacedName]*netv1.NetworkPeering // oldest of local and remote
 	pairs   map[pair][]*netv1.NetworkPeering                  // oldest first
 	holders map[string]pair                                   // who keeps a connect range of a status
+
+	cfg netapi.Config
 
 	connects map[[2]string]netip.Prefix // address of a record towards a remote record
 	routes   map[[2]string][]string     // ranges of a record by next hop
@@ -235,7 +239,7 @@ func (s *snapshot) wanted(local, remote types.NamespacedName, connect netip.Pref
 	out := map[string]bool{}
 	for _, v := range n.Spec.CIDRs {
 		cidr, err := netip.ParsePrefix(v)
-		if err != nil || cidr.Addr().Is4() != connect.Addr().Is4() {
+		if err != nil || cidr.Addr().Is4() != connect.Addr().Is4() || !s.mayImport(remote.Namespace, cidr) {
 			continue
 		}
 		if len(filter) == 0 {
@@ -255,6 +259,24 @@ func (s *snapshot) wanted(local, remote types.NamespacedName, connect netip.Pref
 		}
 	}
 	return slices.Sorted(maps.Keys(out))
+}
+
+// mayImport says whether a router may route a range to a Network of the namespace. A
+// peer adds ranges after the other side agreed, and a route wins over the way to the
+// internet, so a tenant gives only the ranges it may have: the allowed ones, or without a
+// limit those that are not public.
+func (s *snapshot) mayImport(namespace string, cidr netip.Prefix) bool {
+	if slices.Contains(s.cfg.PlatformNamespaces, namespace) {
+		return true
+	}
+	allowed := s.cfg.SubnetAllowedRanges
+	if len(allowed) == 0 {
+		allowed = privateRanges
+	}
+	return slices.ContainsFunc(allowed, func(v string) bool {
+		p, err := netip.ParsePrefix(v)
+		return err == nil && p.Bits() <= cidr.Bits() && p.Contains(cidr.Addr())
+	})
 }
 
 // connect gives each router its address. A router keeps the address its record has.
@@ -556,12 +578,18 @@ func (s *snapshot) allocate(rangeCIDR string) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
-// Parts is what the peerings add to the router of a Network.
+// Parts is what the peerings add to the router of a Network, with the default
+// configuration.
 func Parts(ctx context.Context, c client.Reader, n *netv1.Network) (netapi.RouterParts, error) {
+	return partsWith(ctx, c, n, netapi.DefaultConfig())
+}
+
+func partsWith(ctx context.Context, c client.Reader, n *netv1.Network, cfg netapi.Config) (netapi.RouterParts, error) {
 	s, err := load(ctx, c, c)
 	if err != nil {
 		return netapi.RouterParts{}, err
 	}
+	s.cfg = cfg
 	key := client.ObjectKeyFromObject(n)
 	s.networks[key] = n
 

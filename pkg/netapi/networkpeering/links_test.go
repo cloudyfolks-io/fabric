@@ -179,3 +179,30 @@ func copies(objs []client.Object) []client.Object {
 	}
 	return out
 }
+
+// A route wins over the way to the internet, so a tenant cannot take public ranges from a
+// peer by adding them to its Network. A platform Network can give them.
+func TestPartsPublicRanges(t *testing.T) {
+	a := network("x", "a", "10.1.0.0/16")
+	for namespace, want := range map[string][]string{
+		"y":           {"10.2.0.0/16"},
+		"kube-system": {"1.0.0.0/8", "10.2.0.0/16", "128.0.0.0/1"},
+	} {
+		t.Run(namespace, func(t *testing.T) {
+			b := network(namespace, "b", "10.2.0.0/16", "128.0.0.0/1", "1.0.0.0/8")
+			scheme, err := netapi.NewScheme()
+			require.NoError(t, err)
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(copies([]client.Object{
+				b, peering("x", "a", namespace, "b", "100.96.0.4/30", 1), peering(namespace, "b", "x", "a", "", 2),
+			})...).Build()
+
+			parts, err := networkpeering.Parts(context.Background(), c, a)
+			require.NoError(t, err)
+			var got []string
+			for _, r := range parts.StaticRoutes {
+				got = append(got, r.CIDR)
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}

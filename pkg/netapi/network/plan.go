@@ -53,7 +53,9 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	}
 	if cur.EnableExternal {
 		for _, name := range cur.ExtraExternalSubnets {
-			if _, exists := in.switches[name]; exists && !in.detach[name] {
+			// The switch of dynamic routing carries the BGP sessions, so it is never detached.
+			routed := cur.DynamicRouting.IsEnabled() && name == cur.DynamicRouting.ExternalSubnet
+			if _, exists := in.switches[name]; exists && (!in.detach[name] || routed) {
 				add(name)
 			}
 		}
@@ -85,13 +87,17 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	switch dr := cur.DynamicRouting; {
 	case bgp >= 0:
 		out.EnableBfd = true
-		out.DynamicRouting = &fabricv1.VpcDynamicRouting{
-			Enabled:        true,
-			VrfID:          in.vrf,
-			ExternalSubnet: in.wanted[bgp].record,
-			Redistribute:   []fabricv1.RedistributeType{fabricv1.RedistributeNAT, fabricv1.RedistributeLB},
-			LocalOnly:      true,
+		// What the Network does not decide, such as the VRF name, stays as the record has it.
+		routing := &fabricv1.VpcDynamicRouting{}
+		if dr != nil {
+			routing = dr.DeepCopy()
 		}
+		routing.Enabled = true
+		routing.VrfID = in.vrf
+		routing.ExternalSubnet = in.wanted[bgp].record
+		routing.Redistribute = []fabricv1.RedistributeType{fabricv1.RedistributeNAT, fabricv1.RedistributeLB}
+		routing.LocalOnly = true
+		out.DynamicRouting = routing
 	case dr.IsEnabled() && slices.Contains(subnets, dr.ExternalSubnet):
 		out.EnableBfd = cur.EnableBfd
 		out.DynamicRouting = dr.DeepCopy()

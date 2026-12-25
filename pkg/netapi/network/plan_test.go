@@ -96,6 +96,28 @@ func TestPlanRouterBGP(t *testing.T) {
 	require.Equal(t, got, planRouter(routerInput{current: got, switches: switches, vrf: 1000}))
 }
 
+// An adopted record has settings that no Network states. The engine drops them from the
+// live router when the record loses them.
+func TestPlanRouterBGPKeepsTheRoutingOfTheRecord(t *testing.T) {
+	current := planRouter(routerInput{wanted: []carrier{transit}, switches: switches, vrf: 1000})
+	current.DynamicRouting.VrfName, current.DynamicRouting.MaintainVrf = "vrf1000", true
+	got := planRouter(routerInput{current: current, wanted: []carrier{transit}, switches: switches, vrf: 1000})
+	require.Equal(t, current.DynamicRouting, got.DynamicRouting)
+}
+
+// externalNetworkRefs of an L2 pool does not name the transit network, which the router
+// still needs for BGP.
+func TestPlanRouterNeverDetachesTheSwitchOfDynamicRouting(t *testing.T) {
+	current := planRouter(routerInput{wanted: []carrier{transit}, switches: switches, vrf: 1000})
+	got := planRouter(routerInput{
+		current: current, wanted: []carrier{public}, switches: switches, vrf: 1000,
+		detach: map[string]bool{"provider-transit": true},
+	})
+	require.Equal(t, []string{"provider-transit", "provider-public"}, got.ExtraExternalSubnets)
+	require.Equal(t, current.DynamicRouting, got.DynamicRouting)
+	require.Equal(t, current.StaticRoutes, got.StaticRoutes)
+}
+
 func TestPlanRouterDefaultRouteOfIPv6(t *testing.T) {
 	dual := carrier{record: "provider-public", gateways: []string{"203.0.113.1", "2001:db8::1"}}
 	got := planRouter(routerInput{spec: netv1.NetworkSpec{CIDRs: []string{"10.0.0.0/16", "fd00::/64"}}, wanted: []carrier{dual}, switches: switches})
