@@ -1929,6 +1929,9 @@ spec:
                 - Transit
                 - SharedServices
                 type: string
+                x-kubernetes-validations:
+                - message: purpose is immutable
+                  rule: self == oldSelf
               serviceSelector:
                 description: The Services of type LoadBalancer that take addresses
                   here.

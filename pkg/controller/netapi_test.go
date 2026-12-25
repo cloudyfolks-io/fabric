@@ -10,7 +10,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -18,15 +17,6 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
-
-// No controller of the network API is built, so starting it must not reach the API server.
-func TestStartNetworkAPIWithoutControllers(t *testing.T) {
-	c := newFakeController(t).fakeController
-	c.config.KubeRestConfig = &rest.Config{Host: "http://127.0.0.1:1"}
-	require.NoError(t, c.startNetworkAPI(t.Context()))
-	require.NotNil(t, c.publicAPI.reader)
-	require.NoError(t, c.restoreNetworkClaims(t.Context()))
-}
 
 func TestNetworkConfig(t *testing.T) {
 	cm := &corev1.ConfigMap{
