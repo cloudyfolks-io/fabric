@@ -132,8 +132,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	spec, forwardRefusal, err := r.staticRoutes(ctx, network, record.Spec.StaticRoutes)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	in := routerInput{
-		spec: network.Spec, current: record.Spec, wanted: external.wanted,
+		spec: spec, current: record.Spec, wanted: external.wanted,
 		detach: external.detach, switches: switches, parts: parts,
 	}
 	usesBGP := slices.ContainsFunc(external.wanted, func(c carrier) bool { return c.bgp })
@@ -161,6 +165,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		netapi.Refuse(status, generation, breach.Reason, breach.Message)
 	case external.invalid != nil:
 		netapi.Refuse(status, generation, external.invalid.Reason, external.invalid.Message)
+	case forwardRefusal != nil:
+		netapi.Refuse(status, generation, forwardRefusal.Reason, forwardRefusal.Message)
 	default:
 		netapi.Accept(status, generation)
 	}
@@ -579,6 +585,37 @@ func networkOf(s *netv1.Subnet) types.NamespacedName {
 		namespace = s.Namespace
 	}
 	return types.NamespacedName{Namespace: namespace, Name: s.Spec.NetworkRef.Name}
+}
+
+// staticRoutes is the spec without the routes to a next hop whose Subnet is shared. A
+// route that the record already has stays: a live router keeps working.
+func (r *reconciler) staticRoutes(ctx context.Context, network *netv1.Network, current []*fabricv1.StaticRoute) (netv1.NetworkSpec, *problem, error) {
+	spec := network.Spec
+	if len(spec.StaticRoutes) == 0 {
+		return spec, nil, nil
+	}
+	subnets, err := r.permittedSubnets(ctx, network)
+	if err != nil {
+		return spec, nil, err
+	}
+	var refusal *problem
+	var routes []netv1.StaticRoute
+	for _, route := range spec.StaticRoutes {
+		i := slices.IndexFunc(subnets, func(s netv1.Subnet) bool { return inside(route.NextHop, strings.Join(s.Spec.CIDRs, ",")) })
+		if i >= 0 && !netapi.MayForward(network.Namespace, &subnets[i]) {
+			if refusal == nil {
+				refusal = &problem{Reason: netv1.ReasonNotPermitted, Message: fmt.Sprintf(
+					"static route %s: its next hop is in the Subnet %s/%s, which is not of this namespace alone",
+					route.CIDR, subnets[i].Namespace, subnets[i].Name)}
+			}
+			if !slices.ContainsFunc(current, func(c *fabricv1.StaticRoute) bool { return c.CIDR == route.CIDR && c.NextHopIP == route.NextHop }) {
+				continue
+			}
+		}
+		routes = append(routes, route)
+	}
+	spec.StaticRoutes = routes
+	return spec, refusal, nil
 }
 
 // permittedSubnets are the Subnets that name the Network and may be in it.

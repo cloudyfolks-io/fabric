@@ -664,3 +664,44 @@ func TestPortTakesTheRecordedAddress(t *testing.T) {
 	require.Equal(t, f.record.Name, podNet.Subnet.Name)
 	require.Equal(t, "10.1.0.9", pod.Annotations[util.IPAddressAnnotation], "the object of the cache stays")
 }
+
+// A VPN or firewall VM that a static route of its own Network names sends from addresses
+// that are not its own.
+func TestForwardingPortIsHeldToItsMACOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, nextHop string
+		shared        bool
+		addresses     string
+	}{
+		{name: "next hop", nextHop: "10.1.0.2"},
+		{name: "another next hop", nextHop: "10.1.0.3", addresses: "10.1.0.2"},
+		{name: "shared Subnet", nextHop: "10.1.0.2", shared: true, addresses: "10.1.0.2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmissionFixture(t)
+			c := f.fakeController.fakeController
+			c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("test-sync-sg-ports", nil)
+			network := &netv1.Network{}
+			require.NoError(t, c.publicAPI.reader.(client.Client).Get(t.Context(), types.NamespacedName{Namespace: "a", Name: "n"}, network))
+			network.Spec.StaticRoutes = []netv1.StaticRoute{{CIDR: "192.168.0.0/24", NextHop: tc.nextHop}}
+			require.NoError(t, c.publicAPI.reader.(client.Client).Update(t.Context(), network))
+			f.subnet(t, func(s *netv1.Subnet) {
+				s.Spec.NetworkRef.Name = "n"
+				if tc.shared {
+					s.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll
+				}
+			})
+			f.tenantPod(t, map[string]string{
+				util.AllocatedAnnotation:              "true",
+				util.IPAddressAnnotation:              "10.1.0.2",
+				util.MacAddressAnnotation:             "00:00:00:00:00:01",
+				"fabric.cloudyfolks.io/port_security": "true",
+			})
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortSecurity(true, "p.a", "00:00:00:00:00:01", tc.addresses, "").Return(nil)
+			f.mockOvnClient.EXPECT().GetLogicalSwitchPort("p.a", false).Return(&ovnnb.LogicalSwitchPort{Name: "p.a", ExternalIDs: map[string]string{}}, nil)
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("p.a", map[string]string{"security_groups": ""}).Return(nil)
+
+			require.NoError(t, c.handleUpdatePodSecurity("a/p"))
+		})
+	}
+}

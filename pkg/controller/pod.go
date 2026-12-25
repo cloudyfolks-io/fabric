@@ -767,6 +767,16 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				klog.Errorf("%v", err)
 				return nil, err
 			}
+			if portSecurity {
+				forwarding, err := c.forwards(namespace, subnet, ipStr)
+				if err == nil && forwarding {
+					err = c.OVNNbClient.SetLogicalSwitchPortSecurity(true, portName, mac, "", vips)
+				}
+				if err != nil {
+					recordFailure("forwardingPortSecurity", err)
+					return nil, err
+				}
+			}
 
 			if securityGroups != "" || oldSgList != nil {
 				newSgList := strings.Split(securityGroups, ",")
@@ -1443,7 +1453,7 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 				return err
 			}
 		}
-		if err = c.OVNNbClient.SetLogicalSwitchPortSecurity(portSecurity, portName, mac, ipStr, vips); err != nil {
+		if err = c.setPortSecurity(namespace, podNet.Subnet, portSecurity, portName, mac, ipStr, vips); err != nil {
 			klog.Errorf("failed to set security for logical switch port %s: %v", portName, err)
 			c.recorder.Eventf(pod, v1.EventTypeWarning, "PodSecurityUpdateFailed", "stage=setLogicalSwitchPortSecurity error=%v", err)
 			return err

@@ -543,3 +543,34 @@ func TestNetworkRangesOfThePlatform(t *testing.T) {
 	h.api.Create(t, live)
 	h.waitReason(t, live, netv1.ConditionAccepted, netv1.ReasonAccepted)
 }
+
+// A next hop sends from any address, so its Subnet belongs to the namespace of the
+// Network alone.
+func TestNetworkRefusesANextHopInASharedSubnet(t *testing.T) {
+	h := start(t)
+	network := netapitest.Network(h.ns, "n", "10.0.0.0/16")
+	network.Spec.StaticRoutes = []netv1.StaticRoute{
+		{CIDR: "192.168.0.0/24", NextHop: "10.0.1.5"},
+		{CIDR: "192.168.1.0/24", NextHop: "10.0.2.5"},
+	}
+	own := netapitest.Subnet(h.ns, "own", "n", "10.0.1.0/24")
+	shared := netapitest.Subnet(h.ns, "shared", "n", "10.0.2.0/24")
+	shared.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll
+	h.api.Create(t, own, shared, network)
+
+	h.waitReason(t, network, netv1.ConditionAccepted, netv1.ReasonNotPermitted)
+	require.Contains(t, condition(network.Status.Status, netv1.ConditionAccepted).Message, "192.168.1.0/24")
+	vpc := h.record(t, network)
+	h.api.Eventually(t, vpc, func() bool { return len(vpc.Spec.StaticRoutes) == 1 })
+	require.Equal(t, "10.0.1.5", vpc.Spec.StaticRoutes[0].NextHopIP)
+
+	// A live route stays when its Subnet is shared later: the port is closed, not the route.
+	require.NoError(t, h.api.Client.Get(context.Background(), client.ObjectKeyFromObject(own), own))
+	own.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll
+	require.NoError(t, h.api.Client.Update(context.Background(), own))
+	h.api.Eventually(t, network, func() bool {
+		return strings.Contains(condition(network.Status.Status, netv1.ConditionAccepted).Message, "192.168.0.0/24")
+	})
+	require.NoError(t, h.api.Client.Get(context.Background(), client.ObjectKeyFromObject(vpc), vpc))
+	require.Len(t, vpc.Spec.StaticRoutes, 1)
+}

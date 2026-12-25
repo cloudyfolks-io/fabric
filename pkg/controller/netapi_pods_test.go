@@ -50,6 +50,10 @@ func TestPublicObjectChangesReachTheAttachedPods(t *testing.T) {
 	require.ElementsMatch(t, []string{"a/on", "b/shared"}, queued(), "the limits may have changed while the controller was down")
 	c.publicSubnetChanged(nil, subnet)
 	require.Empty(t, queued())
+	shared := subnet.DeepCopy()
+	shared.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll
+	c.publicSubnetChanged(subnet, shared)
+	require.ElementsMatch(t, []string{"a/on", "b/shared"}, queued(), "a shared Subnet has no forwarding interface")
 
 	network := &netv1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "n"}}
 	routed := network.DeepCopy()

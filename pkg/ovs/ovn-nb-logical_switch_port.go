@@ -606,7 +606,8 @@ func (c *OVNNbClient) SetLogicalSwitchPortSecurity(portSecurity bool, lspName, m
 		addresses = append(addresses, mac)
 		addresses = append(addresses, ipList...)
 
-		if vips != "" {
+		// Without addresses the port is held to its MAC alone, which a vip would undo.
+		if vips != "" && ips != "" {
 			addresses = append(addresses, vipList...)
 		}
 

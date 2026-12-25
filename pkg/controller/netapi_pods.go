@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 
@@ -77,8 +78,47 @@ func (c *Controller) recordedPod(pod *v1.Pod, podNets []*fabricNet) (*v1.Pod, er
 	return out, nil
 }
 
+// forwards says whether a static route of the Network of the Subnet sends to one of the
+// addresses of the interface: its port then forwards what is not its own.
+func (c *Controller) forwards(namespace string, record *fabricv1.Subnet, addresses string) (bool, error) {
+	if c.publicAPI.reader == nil || record.Labels[netv1.LabelOwnerKind] != ownerKindSubnet || record.Labels[netv1.LabelOwnerNamespace] != namespace {
+		return false, nil
+	}
+	subnet := &netv1.Subnet{}
+	if err := c.publicObject(ownerKindSubnet, namespace, record.Labels[netv1.LabelOwnerName], subnet); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	ref := subnet.Spec.NetworkRef
+	if !netapi.MayForward(namespace, subnet) || (ref.Namespace != "" && ref.Namespace != namespace) {
+		return false, nil
+	}
+	network := &netv1.Network{}
+	if err := c.publicObject(ownerKindNetwork, namespace, ref.Name, network); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	own := strings.Split(addresses, ",")
+	return slices.ContainsFunc(network.Spec.StaticRoutes, func(route netv1.StaticRoute) bool {
+		hop := net.ParseIP(route.NextHop)
+		return slices.ContainsFunc(own, func(address string) bool { return hop.Equal(net.ParseIP(address)) })
+	}), nil
+}
+
+// setPortSecurity holds a port to its MAC and addresses, a forwarding one to its MAC.
+func (c *Controller) setPortSecurity(namespace string, record *fabricv1.Subnet, enabled bool, portName, mac, addresses, vips string) error {
+	if enabled {
+		forwarding, err := c.forwards(namespace, record, addresses)
+		if err != nil {
+			return err
+		}
+		if forwarding {
+			addresses = ""
+		}
+	}
+	return c.OVNNbClient.SetLogicalSwitchPortSecurity(enabled, portName, mac, addresses, vips)
+}
+
 // watchPodPolicies writes the pods again when a public object changes what their
-// ports take: the bandwidth of a Subnet, or the static routes of a Network.
+// ports take: the bandwidth or the sharing of a Subnet, or the static routes of a Network.
 func (c *Controller) watchPodPolicies(ctx context.Context, informers cache.Informers) error {
 	watch := func(obj client.Object, changed func(before, after any)) error {
 		informer, err := informers.GetInformer(ctx, obj)
@@ -115,7 +155,8 @@ func (c *Controller) publicSubnetChanged(before, after any) {
 	} else {
 		subnet = old
 	}
-	if subnet == nil || equality.Semantic.DeepEqual(from.Bandwidth, to.Bandwidth) {
+	if subnet == nil || (equality.Semantic.DeepEqual(from.Bandwidth, to.Bandwidth) &&
+		equality.Semantic.DeepEqual(from.AllowedNamespaces, to.AllowedNamespaces)) {
 		return
 	}
 	record := netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName)
