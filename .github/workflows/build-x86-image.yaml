@@ -4328,7 +4328,9 @@ jobs:
             --set api.lockRecords=true
             --set features.enableOvnLbSvc=true
             --set frr.enabled=true
-        run: make kind-install-chart
+        run: |
+          make kind-install-chart
+          make kind-install-multus
 
       - name: Load the vrf kernel module
         run: |
