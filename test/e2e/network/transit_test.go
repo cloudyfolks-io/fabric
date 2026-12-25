@@ -13,7 +13,9 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/rest"
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
@@ -24,6 +26,7 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/client/clientset/versioned"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netconvert"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -40,7 +43,12 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		config, err := k8sframework.LoadConfig()
 		framework.ExpectNoError(err)
 		config.ContentType, config.AcceptContentTypes = "", ""
+		// The records of the engine are locked, and only an administrator of the cluster
+		// converts them.
+		config.Impersonate = rest.ImpersonationConfig{UserName: "transit-admin", Groups: []string{"system:masters"}}
 		c, err := client.New(config, client.Options{Scheme: scheme})
+		framework.ExpectNoError(err)
+		f.FabricClientSet, err = versioned.NewForConfig(config)
 		framework.ExpectNoError(err)
 
 		externalSubnet := routerPortsSubnet()
@@ -84,8 +92,12 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 			},
 		}
 		for _, name := range names {
-			vpc := framework.MakeVpc(name, "", true, false, []string{ns})
-			vpc.Spec.ExtraExternalSubnets = []string{externalSubnet}
+			// The third spoke has no port on the network of the outside: it would be a
+			// connected network of its router, past the hub.
+			vpc := framework.MakeVpc(name, "", name != spoke, false, []string{ns})
+			if name != spoke {
+				vpc.Spec.ExtraExternalSubnets = []string{externalSubnet}
+			}
 			vpc.Spec.StaticRoutes, vpc.Spec.VpcPeerings = spec[name].StaticRoutes, spec[name].VpcPeerings
 			ginkgo.DeferCleanup(func() { f.VpcClient().DeleteSync(name) })
 			f.VpcClient().CreateSync(vpc)
@@ -153,13 +165,25 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		nats := nbRows("NAT", "_uuid,type,logical_ip,external_ip")
 
 		ginkgo.By("Stopping fabric-controller")
-		deployments := f.DeploymentClientNS("kube-system")
-		running := deployments.Get("fabric-controller")
-		stopped := running.DeepCopy()
-		stopped.Spec.Replicas = new(int32(0))
-		start := func() { deployments.PatchSync(deployments.Get("fabric-controller"), running) }
+		deployments := f.ClientSet.AppsV1().Deployments("kube-system")
+		scale, err := deployments.GetScale(ctx, "fabric-controller", metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		replicas := scale.Spec.Replicas
+		scaleTo := func(ctx context.Context, n int32) {
+			ginkgo.GinkgoHelper()
+			scale, err := deployments.GetScale(ctx, "fabric-controller", metav1.GetOptions{})
+			framework.ExpectNoError(err)
+			scale.Spec.Replicas = n
+			_, err = deployments.UpdateScale(ctx, "fabric-controller", scale, metav1.UpdateOptions{})
+			framework.ExpectNoError(err)
+			gomega.Eventually(func() (bool, error) {
+				d, err := deployments.Get(ctx, "fabric-controller", metav1.GetOptions{})
+				return err == nil && d.Status.Replicas == n && d.Status.AvailableReplicas == n, err
+			}).WithTimeout(3 * time.Minute).Should(gomega.BeTrue())
+		}
+		start := func(ctx context.Context) { scaleTo(ctx, replicas) }
 		ginkgo.DeferCleanup(start)
-		deployments.PatchSync(running, stopped)
+		scaleTo(ctx, 0)
 
 		ginkgo.By("Converting and applying")
 		namespace := &corev1.Namespace{}
@@ -203,7 +227,7 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		files.Objects = slices.DeleteFunc(files.Objects, func(o *unstructured.Unstructured) bool { return !slices.Contains(kinds, o.GetKind()) })
 		// The public objects go before the records, which they own by then.
 		ginkgo.DeferCleanup(func(ctx context.Context) {
-			start()
+			start(ctx)
 			for _, kind := range kinds {
 				for _, o := range files.Objects {
 					if o.GetKind() == kind {
@@ -227,7 +251,7 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		for i := range flows {
 			before = append(before, count(i, "passed"))
 		}
-		start()
+		start(ctx)
 		for _, o := range files.Objects {
 			obj := o.DeepCopy()
 			gomega.Eventually(func() string {
@@ -255,14 +279,14 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 			framework.ExpectEqual(count(i, "lost"), 0, "requests of %s to %s were lost during the move", one.from, one.to)
 		}
 
+		ginkgo.By("Keeping two spokes that do not ask for each other apart")
+		noRoute(fromPod(pods[a]), pods[b].Status.PodIP, podPort)
+
 		ginkgo.By("Reaching the outside from a new pod of the third spoke")
 		later := framework.MakePod(ns, "later", nil, map[string]string{util.LogicalSwitchAnnotation: spoke + "-s"}, framework.AgnhostImage, nil, []string{"pause"})
 		later = f.PodClient().CreateSync(later)
 		ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync(later.Name) })
 		internetGatewayLeavesAs(later, env.OutsideIP, address[hub])
-
-		ginkgo.By("Keeping two spokes that do not ask for each other apart")
-		noRoute(fromPod(pods[a]), pods[b].Status.PodIP, podPort)
 	})
 })
 
