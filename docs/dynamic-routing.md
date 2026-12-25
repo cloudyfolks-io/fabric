@@ -27,10 +27,10 @@ the VPC to the address of the external gateway LRP of that VPC. The
 peer then forwards traffic for an EIP to the LRP of the owning VPC.
 
 The outbound route-map `KUBE-OVN-OUT` permits the entries of
-`spec.advertiseFilter` on the BgpConf, the CIDR of every subnet behind
-a load balancer pool with `announce: bgp`, and the CIDR of every subnet
-that a `nat` type OvnEip draws from. The pool and EIP subnets enter the
-prefix-list as `ge 32 le 32`, so only host routes leave the chassis.
+`spec.advertiseFilter` on the BgpConf and the CIDRs of every
+`ExternalNetwork` with `announce: BGP`, which the addresses of
+ElasticIPs and Services come from. The CIDRs enter the prefix-list as
+`ge 32 le 32`, so only host routes leave the chassis.
 
 A VPC with dynamic routing and one external subnet, the default
 external subnet or one entry in `spec.extraExternalSubnets`, advertises
@@ -55,22 +55,19 @@ behind the peer declares it in `spec.staticRoutes`.
 
 A VPC with `spec.dynamicRouting.externalSubnet` carries one distributed
 gateway LRP per external subnet. northd resolves the gateway port of a
-NAT rule that names none by the LRP whose network holds the external
+NAT row that names none by the LRP whose network holds the external
 IP of the rule. An EIP of a routed VPC is drawn from a pool subnet that
 is not attached to the router, so no LRP network holds it, and northd
 marks the rule invalid: it renders no NAT flows and no `Advertised_Route`
 row for it, and logs `Unable to determine gateway_port for NAT with
 external_ip`.
 
-The controller therefore writes `gateway_port` on every `dnat_and_snat`
-row of an OvnFip and every `snat` row of an OvnSnatRule of such a VPC.
-The value is the LRP `<vpc>-<externalSubnet>`, the same LRP that
-carries the BGP next hop. The controller requeues the rule until that
-LRP exists, and sets the column on an existing row at the next
-reconcile of the rule. An OvnDnatRule is a load balancer, not a NAT
-row, and needs no gateway port. A VPC without dynamic routing, or
-without `externalSubnet`, keeps `gateway_port` empty and leaves the
-choice to northd.
+The controller therefore writes `gateway_port` on every NAT row that an
+`ElasticIP` or an `InternetGateway` causes on such a VPC. The value is the LRP
+`<vpc>-<externalSubnet>`, the same LRP that carries the BGP next hop. A port
+forward is a load balancer, not a NAT row, and needs no gateway port. A VPC
+without dynamic routing, or without `externalSubnet`, keeps `gateway_port`
+empty and leaves the choice to northd.
 
 ## Where each redistribute mode lands
 

@@ -30,7 +30,7 @@ identity-based security groups.
 Added:
 
 - **VPC dynamic routing**: the `BgpConf` CRD and the `fabric-frr`
-  per-node agent. VPC subnets, OVN EIPs, and BFD state advertise to the
+  per-node agent. VPC subnets, NAT addresses, and BFD state advertise to the
   top-of-rack switches through FRR.
 - **LoadBalancer Services**: VIPs come from an `ExternalNetwork`
   (`network.cloudyfolks.io`), OVN balances on the VPC router, and the VIP is announced by
@@ -43,13 +43,16 @@ Removed, with the replacement in parentheses:
 
 - BGP speaker (the FRR agent)
 - VpcNatGateway, IptablesEIP/FIP/DnatRule/SnatRule, and QoSPolicy
-  (OVN-native `OvnEip`/`OvnFip`/`OvnSnatRule`/`OvnDnatRule`)
-- VpcEgressGateway and its BGP/EVPN announcer (OVN-native
-  `OvnSnatRule` on the VPC router; the FRR agent announces the routes)
+  (`ElasticIP` and `InternetGateway` of `network.cloudyfolks.io`)
+- VpcEgressGateway and its BGP/EVPN announcer (`EgressGateway` of
+  `network.cloudyfolks.io`; the FRR agent announces the routes)
+- `OvnEip`/`OvnFip`/`OvnSnatRule`/`OvnDnatRule`, `SwitchLBRule`,
+  `RouterLBRule` and `LoadBalancerPool` (the public network API,
+  `network.cloudyfolks.io`)
 - Kernel fastpath module (the OVN datapath does not need it)
 
 Everything else from Kube-OVN remains: subnets, underlay/VLAN, security
-groups, switch and router load balancers, KubeVirt live migration,
+groups, Service load balancers, KubeVirt live migration,
 multi-cluster interconnect, and the rest.
 
 ## Documentation
@@ -78,6 +81,8 @@ The fabric-specific documentation lives in this repository:
 - [docs/release.md](docs/release.md): the release process
 
 ## Install
+
+Fabric needs Kubernetes 1.31 or newer.
 
 Each release publishes a Helm chart to
 `oci://ghcr.io/cloudyfolks-io/charts/fabric` and a multi-arch image

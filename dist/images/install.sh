@@ -36,6 +36,12 @@ ENABLE_METRICS=${ENABLE_METRICS:-true}
 NODE_LOCAL_DNS_IP=${NODE_LOCAL_DNS_IP:-}
 # comma-separated list of destination IP CIDRs that should skip conntrack processing
 SKIP_CONNTRACK_DST_CIDRS=${SKIP_CONNTRACK_DST_CIDRS:-}
+# The CRDs check addresses with CEL functions that Kubernetes has from 1.31 on.
+SERVER_VERSION=$(kubectl version -o yaml | awk '/^serverVersion:/ { server = 1 } server && $1 == "gitVersion:" { print $2; exit }')
+if ! [[ $SERVER_VERSION =~ ^v([0-9]+)\.([0-9]+) ]] || ((BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 31)); then
+  echo "Fabric needs Kubernetes 1.31 or newer, the cluster has ${SERVER_VERSION:-an unknown version}" >&2
+  exit 1
+fi
 ENABLE_IC=${ENABLE_IC:-$(kubectl get node --show-labels | grep -qw "fabric.cloudyfolks.io/ic-gw" && echo true || echo false)}
 # exchange link names of OVS bridge and the provider nic
 # in the default provider-network

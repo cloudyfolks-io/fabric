@@ -86,8 +86,7 @@ when it is not and does not patch the Vpc itself.
 1. Claim an address in the Subnet record of the ExternalNetwork under
    the key `Service/<namespace>/<name>`. Services that share an address
    have one claim.
-2. Attach the VPC's shared LBs to the VPC router (the RouterLBRule
-   attach path).
+2. Attach the VPC's shared LBs to the VPC router.
 3. Write `vip:port -> endpoints` rows, `ip_port_mappings`, and OVN
    health checks through the endpoint-slice path. Reject port
    conflicts with other claimed Services.
