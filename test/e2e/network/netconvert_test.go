@@ -76,7 +76,8 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 		ginkgo.By("Keeping traffic running")
 		url := "http://" + net.JoinHostPort(server.Status.PodIP, strconv.Itoa(netconvertPort)) + "/hostname"
 		e2epodoutput.RunHostCmdOrDie(ns, peer.Name, fmt.Sprintf(
-			"nohup sh -c 'while true; do curl -s -m 1 %s >/dev/null && echo >>/tmp/passed || echo >>/tmp/lost; sleep 0.2; done' >/dev/null 2>&1 &", url))
+			"nohup sh -c 'while true; do curl -s -m 1 %s >/dev/null && echo >>/tmp/passed || echo >>/tmp/lost; sleep 0.2; done' >/dev/null 2>&1 &", url,
+		))
 		count := func(file string) int {
 			out := e2epodoutput.RunHostCmdOrDie(ns, peer.Name, "touch "+file+"; wc -l <"+file)
 			n, err := strconv.Atoi(strings.TrimSpace(out))

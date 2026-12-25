@@ -66,7 +66,7 @@ func resolve(t *testing.T, ns, svc string, port int32, objs ...client.Object) ([
 }
 
 func TestDirect(t *testing.T) {
-	a := func(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+	a := netip.MustParseAddrPort
 	good := pod("app", "good", "10.16.0.5", "ovn-cluster")
 
 	t.Run("the pods of the Service, at the target port", func(t *testing.T) {

@@ -2,6 +2,7 @@ package netconvert
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 type obj = map[string]any
 
-func object(apiVersion, kind, namespace, name string, spec obj, annotations obj) obj {
+func object(apiVersion, kind, namespace, name string, spec, annotations obj) obj {
 	meta := obj{"name": name}
 	if namespace != "" {
 		meta["namespace"] = namespace
@@ -108,9 +109,7 @@ func TestAGroupOfAnotherNamespace(t *testing.T) {
 func TestWhatCannotBeExpressedIsBlocked(t *testing.T) {
 	subnet := func(extra obj) obj {
 		spec := obj{"vpc": mainVpc, "cidrBlock": "10.1.0.0/24", "gateway": "10.1.0.1", "namespaces": []any{tenantA}}
-		for k, v := range extra {
-			spec[k] = v
-		}
+		maps.Copy(spec, extra)
 		return engine("Subnet", web, spec)
 	}
 	snat := func(spec obj) obj {
@@ -124,17 +123,23 @@ func TestWhatCannotBeExpressedIsBlocked(t *testing.T) {
 		"spec.acls":        {"Subnet " + web, subnet(obj{"acls": []any{obj{"action": "drop", "match": "ip4", "priority": 1, "direction": "to-lport"}}})},
 		"centralized":      {"Subnet " + web, subnet(obj{"gatewayType": "centralized"})},
 		"spec.natOutgoing": {"Subnet " + web, subnet(obj{"natOutgoing": true})},
-		"spec.policyRoutes": {"Vpc " + mainVpc, engine("Vpc", mainVpc, obj{"namespaces": []any{tenantA},
-			"policyRoutes": []any{obj{"priority": 1, "match": "ip4", "action": "drop"}}})},
+		"spec.policyRoutes": {"Vpc " + mainVpc, engine("Vpc", mainVpc, obj{
+			"namespaces":   []any{tenantA},
+			"policyRoutes": []any{obj{"priority": 1, "match": "ip4", "action": "drop"}},
+		})},
 		"no LoadBalancer owns it": {"SwitchLBRule alone", engine("SwitchLBRule", "alone", obj{"vip": "10.1.0.9"})},
 		"distributed floating IP": {"OvnFip web-fip", engine("OvnFip", "web-fip", obj{"ovnEip": "web-ip", "vpc": mainVpc, "v4Ip": "10.1.0.20", "type": "distributed"})},
 		"part of a subnet":        {"OvnEip out-ip snat", snat(obj{"v4IpCidr": "10.1.0.7/32"})},
 		"one workload":            {"OvnEip out-ip snat", snat(obj{"ipName": "web-1"})},
 		"spec.password":           {"BgpConf bgp", engine("BgpConf", "bgp", obj{"localASN": 64512, "password": "x"})},
-		"session affinity": {"LoadBalancer public", engine("LoadBalancer", "public", obj{"vpc": mainVpc, "namespace": tenantA,
-			"frontend": obj{"ovnEip": "lb-ip"}, "selector": []any{"app:web"}, "sessionAffinity": "Cookie"})},
-		"spec.endpoints": {"LoadBalancer public", engine("LoadBalancer", "public", obj{"vpc": mainVpc, "namespace": tenantA,
-			"frontend": obj{"ovnEip": "lb-ip"}, "endpoints": []any{"10.1.0.9"}})},
+		"session affinity": {"LoadBalancer public", engine("LoadBalancer", "public", obj{
+			"vpc": mainVpc, "namespace": tenantA,
+			"frontend": obj{"ovnEip": "lb-ip"}, "selector": []any{"app:web"}, "sessionAffinity": "Cookie",
+		})},
+		"spec.endpoints": {"LoadBalancer public", engine("LoadBalancer", "public", obj{
+			"vpc": mainVpc, "namespace": tenantA,
+			"frontend": obj{"ovnEip": "lb-ip"}, "endpoints": []any{"10.1.0.9"},
+		})},
 	} {
 		p := convert(t, Options{}, c.more)
 		require.Contains(t, blocked(p, "fabric.cloudyfolks.io/"+c.object), want, c.object)
@@ -240,8 +245,10 @@ func TestAPeeringStatesTheRoutesThatTheRouterHas(t *testing.T) {
 
 // Isolated drops the traffic inside the Subnet, which private allows.
 func TestAPrivateSubnetIsBlocked(t *testing.T) {
-	p := convert(t, Options{}, engine("Subnet", web, obj{"vpc": mainVpc, "cidrBlock": "10.1.0.0/24", "gateway": "10.1.0.1",
-		"namespaces": []any{tenantA}, "private": true, "allowSubnets": []any{"10.2.0.0/24"}}))
+	p := convert(t, Options{}, engine("Subnet", web, obj{
+		"vpc": mainVpc, "cidrBlock": "10.1.0.0/24", "gateway": "10.1.0.1",
+		"namespaces": []any{tenantA}, "private": true, "allowSubnets": []any{"10.2.0.0/24"},
+	}))
 	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Subnet "+web), "private")
 	require.NotContains(t, names(t, p), "Subnet "+tenantA+"/"+web)
 }

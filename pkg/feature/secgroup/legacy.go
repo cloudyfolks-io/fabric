@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -158,7 +159,7 @@ func convertRule(r fabricv1.SecurityGroupRule, report func(string, ...any), name
 			return nil, none, fmt.Errorf("invalid port range %d to %d", low, high)
 		case low == 1 && high == 65535:
 		case low == high:
-			m.Ports = fmt.Sprintf("%d", low)
+			m.Ports = strconv.Itoa(low)
 		default:
 			m.Ports = fmt.Sprintf("%d-%d", low, high)
 		}
@@ -205,7 +206,7 @@ func priorities(groups []LegacyGroup) (map[int]int32, error) {
 	for i, p := range sorted {
 		result[p] = int32(i + 1)
 		if keep {
-			result[p] = int32(p)
+			result[p] = int32(p) // #nosec G115 -- at most maxRulePriority
 		}
 	}
 	return result, nil

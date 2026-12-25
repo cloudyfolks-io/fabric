@@ -197,8 +197,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	ctx := context.Background()
 	network, err := c.serviceExternalNetwork(ctx, svc)
 	if err != nil {
-		var refusal *netapi.Refusal
-		if !errors.As(err, &refusal) {
+		if _, ok := errors.AsType[*netapi.Refusal](err); !ok {
 			return err
 		}
 		// an address that is already served stays: nothing shows where it would have to go

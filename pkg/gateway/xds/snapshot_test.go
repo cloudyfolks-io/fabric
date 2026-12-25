@@ -26,8 +26,9 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/cloudyfolks-io/fabric/pkg/gateway/ir"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+
+	"github.com/cloudyfolks-io/fabric/pkg/gateway/ir"
 )
 
 // testCA signs the certificates of a test.

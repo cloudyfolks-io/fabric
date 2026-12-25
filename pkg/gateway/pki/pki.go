@@ -30,7 +30,7 @@ const (
 	// CASecret holds the authority. Only the controller reads it.
 	CASecret = "fabric-gateway-ca"
 	// EnvoySecret holds what Envoy connects with: ca.crt, tls.crt and tls.key.
-	EnvoySecret = "fabric-envoy-xds"
+	EnvoySecret = "fabric-envoy-xds" // #nosec G101 -- the name of a Secret
 	// EnvoyName is the common name of the certificate of Envoy.
 	EnvoyName = "fabric-envoy"
 

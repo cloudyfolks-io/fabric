@@ -1,6 +1,7 @@
 package sharedservices
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -27,7 +28,7 @@ func ipv4Pool(ext *netv1.ExternalNetwork) (netip.Prefix, bool) {
 func checkRanges(ext *netv1.ExternalNetwork) (netip.Prefix, error) {
 	s := ext.Spec.SharedServices
 	if s == nil {
-		return netip.Prefix{}, fmt.Errorf("spec.sharedServices is not set")
+		return netip.Prefix{}, errors.New("spec.sharedServices is not set")
 	}
 	identity, err := netip.ParsePrefix(s.IdentityRange)
 	if err != nil || !identity.Addr().Is4() || identity.Bits() > 30 {

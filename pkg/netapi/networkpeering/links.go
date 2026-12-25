@@ -258,7 +258,7 @@ func (s *snapshot) wanted(local, remote types.NamespacedName, connect netip.Pref
 }
 
 // connect gives each router its address. A router keeps the address its record has.
-func (s *snapshot) connect(k pair, vpcs [2]string, cidr netip.Prefix) [2]end {
+func (s *snapshot) connect(vpcs [2]string, cidr netip.Prefix) [2]end {
 	low := cidr.Addr().Next()
 	addresses := [2]netip.Addr{low, low.Next()}
 	if vpcs[0] > vpcs[1] {
@@ -326,7 +326,7 @@ func (s *snapshot) links(next *fresh) []link {
 			cidr, ok = next.cidr, true
 		}
 		if ok {
-			out = append(out, link{pair: k, cidr: cidr, ends: s.connect(k, vpcs, cidr), frozen: refused})
+			out = append(out, link{pair: k, cidr: cidr, ends: s.connect(vpcs, cidr), frozen: refused})
 		}
 	}
 	s.route(out)

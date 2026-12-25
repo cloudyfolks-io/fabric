@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -73,8 +74,7 @@ var _ = ginkgo.Describe("[shared services]", ginkgo.Serial, func() {
 
 	ginkgo.AfterEach(func() {
 		// The Networks leave before the ExternalNetwork, and it before its ProviderNetwork.
-		for i := len(objects) - 1; i >= 0; i-- {
-			obj := objects[i]
+		for _, obj := range slices.Backward(objects) {
 			framework.ExpectNoError(client.IgnoreNotFound(c.Delete(context.Background(), obj)))
 			framework.WaitUntil(time.Second, 2*time.Minute, func(ctx context.Context) (bool, error) {
 				return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(obj), obj)), nil

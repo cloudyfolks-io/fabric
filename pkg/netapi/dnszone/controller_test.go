@@ -34,7 +34,7 @@ func start(t *testing.T) env {
 }
 
 // network creates a Network and, unless vpc is empty, the status that its controller writes.
-func (e env) network(t *testing.T, ns, name, vpc string, from string) *netv1.Network {
+func (e env) network(t *testing.T, ns, name, vpc, from string) *netv1.Network {
 	t.Helper()
 	n := netapitest.Network(ns, name, "10.0.0.0/16")
 	n.Spec.AllowedNamespaces.From = from

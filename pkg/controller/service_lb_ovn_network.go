@@ -3,6 +3,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -72,7 +73,7 @@ func (c *Controller) startExternalNetworkSource(ctx context.Context) error {
 		}
 	}()
 	if !source.WaitForCacheSync(ctx) {
-		return fmt.Errorf("sync the cache of the external networks")
+		return errors.New("sync the cache of the external networks")
 	}
 	c.externalNetworks = source
 	return nil

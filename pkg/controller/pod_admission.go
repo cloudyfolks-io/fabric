@@ -173,7 +173,7 @@ func (c *Controller) admitPodNet(pod *v1.Pod, podNet *fabricNet) (patch map[stri
 	public := record.Labels[netv1.LabelOwnerUID] != ""
 	if c.publicAPI.reader == nil {
 		if public {
-			return nil, fmt.Errorf("Subnet record %s: the network API is not started", record.Name)
+			return nil, fmt.Errorf("the network API is not started, so Subnet record %s cannot be checked", record.Name)
 		}
 		return nil, nil
 	}

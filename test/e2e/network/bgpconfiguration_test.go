@@ -144,7 +144,8 @@ router bgp %d
 `, bgpPeerASN, nodeIP, bgpNodeASN, nodeIP, password, nodeIP)
 	_, _, err = docker.Exec(peer.ID, nil, "sh", "-c", fmt.Sprintf(
 		"sed -i -e 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons && touch /etc/frr/vtysh.conf && echo %s | base64 -d > /etc/frr/frr.conf && (nohup /usr/lib/frr/docker-start >/dev/null 2>&1 &)",
-		base64.StdEncoding.EncodeToString([]byte(conf))))
+		base64.StdEncoding.EncodeToString([]byte(conf)),
+	))
 	framework.ExpectNoError(err)
 	return peer.ID, peer.NetworkSettings.Networks["kind"].IPAddress.String()
 }

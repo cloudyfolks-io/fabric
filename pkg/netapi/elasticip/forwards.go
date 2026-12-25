@@ -80,8 +80,7 @@ func (r *reconciler) engineRules(f forwarding) ([]string, error) {
 			if target == 0 {
 				target = rule.Port
 			}
-			wanted[protocol+" "+net.JoinHostPort(external.String(), strconv.Itoa(int(rule.Port)))] =
-				net.JoinHostPort(rule.Backend.String(), strconv.Itoa(int(target)))
+			wanted[protocol+" "+net.JoinHostPort(external.String(), strconv.Itoa(int(rule.Port)))] = net.JoinHostPort(rule.Backend.String(), strconv.Itoa(int(target)))
 		}
 	}
 	router, err := r.deps.NB.GetLogicalRouter(f.router, true)

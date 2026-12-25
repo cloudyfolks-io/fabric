@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,8 +59,7 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 	})
 
 	ginkgo.AfterEach(func() {
-		for i := len(created) - 1; i >= 0; i-- {
-			obj := created[i]
+		for _, obj := range slices.Backward(created) {
 			framework.ExpectNoError(client.IgnoreNotFound(api.Delete(context.Background(), obj)))
 			gomega.Eventually(func() error {
 				return api.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)

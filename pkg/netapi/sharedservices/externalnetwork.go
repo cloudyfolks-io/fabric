@@ -2,6 +2,7 @@ package sharedservices
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -97,7 +98,7 @@ func (r *externalReconciler) closeNetwork(ctx context.Context, ext *netv1.Extern
 	}
 	nb, ok := r.deps.NB.(aclClient)
 	if !ok {
-		return "", fmt.Errorf("the northbound client cannot write ACLs")
+		return "", errors.New("the northbound client cannot write ACLs")
 	}
 	acls, err := nb.ListAcls(ovnnb.ACLDirectionToLport, map[string]string{"parent": sw})
 	if err != nil {

@@ -28,7 +28,7 @@ func writeStatuses(ctx context.Context, c client.Client, in translate.Input, st 
 		next := obj.DeepCopy()
 		next.Status = desired
 		next.Status.Conditions = conditions(obj.Status.Conditions, desired.Conditions)
-		if err := update(ctx, c, obj, next, obj.Status, next.Status); err != nil {
+		if err := update(ctx, c, next, obj.Status, next.Status); err != nil {
 			return err
 		}
 	}
@@ -52,7 +52,7 @@ func writeStatuses(ctx context.Context, c client.Client, in translate.Input, st 
 			}
 			l.Conditions = conditions(current, l.Conditions)
 		}
-		if err := update(ctx, c, obj, next, obj.Status, next.Status); err != nil {
+		if err := update(ctx, c, next, obj.Status, next.Status); err != nil {
 			return err
 		}
 	}
@@ -73,7 +73,7 @@ func writeStatuses(ctx context.Context, c client.Client, in translate.Input, st 
 			}
 			l.Conditions = conditions(current, l.Conditions)
 		}
-		if err := update(ctx, c, obj, next, obj.Status, next.Status); err != nil {
+		if err := update(ctx, c, next, obj.Status, next.Status); err != nil {
 			return err
 		}
 	}
@@ -81,7 +81,7 @@ func writeStatuses(ctx context.Context, c client.Client, in translate.Input, st 
 		obj := &in.HTTPRoutes[i]
 		next := obj.DeepCopy()
 		next.Status.Parents = parents(obj.Status.Parents, st.HTTPRoutes[client.ObjectKeyFromObject(obj)].Parents)
-		if err := update(ctx, c, obj, next, obj.Status, next.Status); err != nil {
+		if err := update(ctx, c, next, obj.Status, next.Status); err != nil {
 			return err
 		}
 	}
@@ -89,7 +89,7 @@ func writeStatuses(ctx context.Context, c client.Client, in translate.Input, st 
 		obj := &in.BackendTLSPolicies[i]
 		next := obj.DeepCopy()
 		next.Status.Ancestors = ancestors(obj.Status.Ancestors, st.BackendTLSPolicies[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}].Ancestors)
-		if err := update(ctx, c, obj, next, obj.Status, next.Status); err != nil {
+		if err := update(ctx, c, next, obj.Status, next.Status); err != nil {
 			return err
 		}
 	}
@@ -97,14 +97,14 @@ func writeStatuses(ctx context.Context, c client.Client, in translate.Input, st 
 		obj := &in.RoutePolicies[i]
 		next := obj.DeepCopy()
 		next.Status.Ancestors = ancestors(obj.Status.Ancestors, st.RoutePolicies[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}].Ancestors)
-		if err := update(ctx, c, obj, next, obj.Status, next.Status); err != nil {
+		if err := update(ctx, c, next, obj.Status, next.Status); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func update(ctx context.Context, c client.Client, current, next client.Object, was, is any) error {
+func update(ctx context.Context, c client.Client, next client.Object, was, is any) error {
 	if equality.Semantic.DeepEqual(was, is) {
 		return nil
 	}

@@ -104,12 +104,12 @@ type activation struct {
 }
 
 var kinds = []schema.GroupVersionKind{
-	gwv1.SchemeGroupVersion.WithKind("GatewayClass"),
-	gwv1.SchemeGroupVersion.WithKind("Gateway"),
-	gwv1.SchemeGroupVersion.WithKind("ListenerSet"),
-	gwv1.SchemeGroupVersion.WithKind("HTTPRoute"),
-	gwv1.SchemeGroupVersion.WithKind("ReferenceGrant"),
-	gwv1.SchemeGroupVersion.WithKind("BackendTLSPolicy"),
+	schema.GroupVersion(gwv1.GroupVersion).WithKind("GatewayClass"),
+	schema.GroupVersion(gwv1.GroupVersion).WithKind("Gateway"),
+	schema.GroupVersion(gwv1.GroupVersion).WithKind("ListenerSet"),
+	schema.GroupVersion(gwv1.GroupVersion).WithKind("HTTPRoute"),
+	schema.GroupVersion(gwv1.GroupVersion).WithKind("ReferenceGrant"),
+	schema.GroupVersion(gwv1.GroupVersion).WithKind("BackendTLSPolicy"),
 	gatewayv1.GroupVersion.WithKind("RoutePolicy"),
 }
 

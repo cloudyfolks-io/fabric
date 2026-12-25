@@ -127,8 +127,8 @@ func report(en *netv1.ExternalNetwork, subnet *fabricv1.Subnet, vlan *fabricv1.V
 
 func count(v4, v6 internal.BigInt) int64 {
 	sum := v4.Add(v6)
-	if !sum.Int.IsInt64() {
+	if !sum.IsInt64() {
 		return math.MaxInt64
 	}
-	return sum.Int.Int64()
+	return sum.Int64()
 }

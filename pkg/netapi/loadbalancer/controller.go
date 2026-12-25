@@ -244,8 +244,7 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 		front.Addresses, front.Router, err = r.parts.internal(ctx, r.client, r.deps, lb)
 	}
 	if err != nil {
-		var refusal *netapi.Refusal
-		if errors.As(err, &refusal) {
+		if _, ok := errors.AsType[*netapi.Refusal](err); ok {
 			return ctrl.Result{}, r.withdraw(ctx, lb, err)
 		}
 		return ctrl.Result{}, err
@@ -269,8 +268,7 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 		return ctrl.Result{}, err
 	}
 	if err := r.deps.Program.Apply(ctx, ownerOf(lb), nil, rows); err != nil {
-		var refusal *netapi.Refusal
-		if errors.As(err, &refusal) {
+		if refusal, ok := errors.AsType[*netapi.Refusal](err); ok {
 			// Another object has the address until it lets go of it.
 			return ctrl.Result{}, &pending{refusal.Reason, refusal.Message}
 		}

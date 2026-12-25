@@ -175,14 +175,16 @@ func (r *reconciler) attachment(ctx context.Context, zone *netv1.DNSZone) (attac
 			continue
 		}
 		network := &netv1.Network{}
-		if err := r.client.Get(ctx, key, network); k8serrors.IsNotFound(err) {
+		err := r.client.Get(ctx, key, network)
+		switch {
+		case k8serrors.IsNotFound(err):
 			at.reason, at.message = netv1.ReasonRefNotFound, "there is no Network "+key.String()
-		} else if err != nil {
+		case err != nil:
 			return at, err
-		} else if network.Status.OVNName == "" {
+		case network.Status.OVNName == "":
 			at.pending[netapi.OVNName(network, "", netv1.RecordName)] = true
 			at.reason, at.message = netv1.ReasonPending, "waiting for Network "+key.String()
-		} else {
+		default:
 			at.vpcs[network.Status.OVNName] = key
 		}
 	}

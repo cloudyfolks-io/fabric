@@ -33,16 +33,16 @@ func TestAPIServerTakesTheGatewayOfTheChart(t *testing.T) {
 	count := 0
 	for {
 		object := &unstructured.Unstructured{}
-		if err := decoder.Decode(object); errors.Is(err, io.EOF) {
+		err := decoder.Decode(object)
+		if errors.Is(err, io.EOF) {
 			break
-		} else {
-			require.NoError(t, err)
 		}
+		require.NoError(t, err)
 		if object.Object == nil {
 			continue
 		}
 		count++
-		err := api.Client.Create(context.Background(), object, client.DryRunAll, client.FieldValidation(metav1.FieldValidationStrict))
+		err = api.Client.Create(context.Background(), object, client.DryRunAll, client.FieldValidation(metav1.FieldValidationStrict))
 		assert.NoError(t, err, "%s %s", object.GetKind(), object.GetName())
 	}
 	assert.Equal(t, 9, count)

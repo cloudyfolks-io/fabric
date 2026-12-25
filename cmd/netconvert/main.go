@@ -28,10 +28,10 @@ var errUsage = errors.New("usage: netconvert plan|apply|cleanup [flags]")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+	err := run(ctx, os.Args[1:], os.Stdout)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "netconvert:", err)
-		stop()
 		os.Exit(1)
 	}
 }

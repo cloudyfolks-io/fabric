@@ -353,5 +353,4 @@ func TestController(t *testing.T) {
 		api.Eventually(t, route, func() bool { return len(route.Status.Parents) == 1 })
 		require.Equal(t, []string{"example.com/other"}, controllers())
 	})
-
 }

@@ -353,9 +353,9 @@ func TestResolveForgedAnnotations(t *testing.T) {
 	require.Empty(t, e.recordAnnotation(t, record))
 
 	// Of a real port, the router and the address are those of the records.
-	real := map[string]string{"app": "real"}
+	labels := map[string]string{"app": "real"}
 	e.ipRecord(t, e.ns, "liar", util.OvnProvider, e.record, "10.0.1.60")
-	e.forged(t, "liar", real, targetsNIC{util.OvnProvider, e.record, router, "169.254.169.254"})
+	e.forged(t, "liar", labels, targetsNIC{util.OvnProvider, e.record, router, "169.254.169.254"})
 	lb.Spec.Frontend = netv1.Frontend{Internal: &netv1.InternalFrontend{SubnetRef: netv1.ObjectRef{Name: "sub"}}}
 	for _, frontend := range []*netv1.LoadBalancer{lb, netapitest.LoadBalancer(e.ns, "public", "ip")} {
 		got, backends, _, err = resolveTargets(context.Background(), e.api.Client, e.f.Deps, frontend, netv1.Listener{TargetPort: 8080, Targets: targetsSelector("real")})

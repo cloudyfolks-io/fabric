@@ -659,12 +659,18 @@ func TestBackends(t *testing.T) {
 		"no port":       {"[{name: svc, port: 81}]", "", "False BackendNotFound", 500, nil},
 		"not a service": {"[{kind: Thing, group: example.com, name: svc}]", "", "False InvalidKind", 500, nil},
 		"no grant":      {"[{namespace: other, name: svc, port: 80}]", "", "False RefNotPermitted", 500, nil},
-		"grant": {"[{namespace: other, name: svc, port: 80}]", grant, "True ResolvedRefs", 0,
-			[]ir.WeightedCluster{{Cluster: "other/svc/80", Weight: 1}}},
-		"weights": {"[{name: svc, port: 80, weight: 3}, {name: two, port: 80, weight: 7}]", "", "True ResolvedRefs", 0,
-			[]ir.WeightedCluster{{Cluster: "infra/svc/80", Weight: 3}, {Cluster: "infra/two/80", Weight: 7}}},
-		"one of two invalid": {"[{name: svc, port: 80}, {name: nothing, port: 80}]", "", "False BackendNotFound", 0,
-			[]ir.WeightedCluster{svc, {Cluster: InvalidCluster, Weight: 1}}},
+		"grant": {
+			"[{namespace: other, name: svc, port: 80}]", grant, "True ResolvedRefs", 0,
+			[]ir.WeightedCluster{{Cluster: "other/svc/80", Weight: 1}},
+		},
+		"weights": {
+			"[{name: svc, port: 80, weight: 3}, {name: two, port: 80, weight: 7}]", "", "True ResolvedRefs", 0,
+			[]ir.WeightedCluster{{Cluster: "infra/svc/80", Weight: 3}, {Cluster: "infra/two/80", Weight: 7}},
+		},
+		"one of two invalid": {
+			"[{name: svc, port: 80}, {name: nothing, port: 80}]", "", "False BackendNotFound", 0,
+			[]ir.WeightedCluster{svc, {Cluster: InvalidCluster, Weight: 1}},
+		},
 		"weight zero":             {"[{name: svc, port: 80, weight: 0}]", "", "True ResolvedRefs", 500, nil},
 		"refused by the resolver": {"[{name: two, port: 81}]", "", "False UnsupportedValue", 500, nil},
 	} {
@@ -746,12 +752,18 @@ func TestRedirect(t *testing.T) {
 		listener, filter string
 		want             ir.Redirect
 	}{
-		"to https": {"{name: l, port: 80, protocol: HTTP}", "{scheme: https, statusCode: 301}",
-			ir.Redirect{Scheme: "https", Port: 443, Status: 301}},
-		"keeps the listener": {"{name: l, port: 8080, protocol: HTTP}", "{hostname: b.example.com}",
-			ir.Redirect{Scheme: "http", Hostname: "b.example.com", Port: 8080, Status: 302}},
-		"port and path": {"{name: l, port: 80, protocol: HTTP}", "{port: 8443, path: {type: ReplaceFullPath, replaceFullPath: /x}}",
-			ir.Redirect{Scheme: "http", Port: 8443, Status: 302, Path: &ir.PathModifier{Full: true, Value: "/x"}}},
+		"to https": {
+			"{name: l, port: 80, protocol: HTTP}", "{scheme: https, statusCode: 301}",
+			ir.Redirect{Scheme: "https", Port: 443, Status: 301},
+		},
+		"keeps the listener": {
+			"{name: l, port: 8080, protocol: HTTP}", "{hostname: b.example.com}",
+			ir.Redirect{Scheme: "http", Hostname: "b.example.com", Port: 8080, Status: 302},
+		},
+		"port and path": {
+			"{name: l, port: 80, protocol: HTTP}", "{port: 8443, path: {type: ReplaceFullPath, replaceFullPath: /x}}",
+			ir.Redirect{Scheme: "http", Port: 8443, Status: 302, Path: &ir.PathModifier{Full: true, Value: "/x"}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg, _ := translateOK(t, load(t, `

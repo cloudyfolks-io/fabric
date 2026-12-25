@@ -174,8 +174,10 @@ func TestPublicListeners(t *testing.T) {
 	disabled := false
 	e.run(t)
 	lb := e.create(t, "l",
-		netv1.Listener{Port: 80, TargetPort: 8080, SessionAffinity: netv1.SessionAffinityClientIP,
-			HealthCheck: netv1.HealthCheck{IntervalSeconds: 2, TimeoutSeconds: 7, SuccessThreshold: 1, FailureThreshold: 4}},
+		netv1.Listener{
+			Port: 80, TargetPort: 8080, SessionAffinity: netv1.SessionAffinityClientIP,
+			HealthCheck: netv1.HealthCheck{IntervalSeconds: 2, TimeoutSeconds: 7, SuccessThreshold: 1, FailureThreshold: 4},
+		},
 		netv1.Listener{Port: 53, TargetPort: 53, Protocol: netv1.ProtocolUDP, HealthCheck: netv1.HealthCheck{Enabled: &disabled}},
 		netv1.Listener{Port: 9, TargetPort: 9, Protocol: netv1.ProtocolSCTP},
 	)

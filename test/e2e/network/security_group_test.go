@@ -66,7 +66,8 @@ var _ = framework.Describe("[group:network][feature:security-group]", func() {
 		ginkgo.By("Denying one client above an allow for the subnet")
 		sgSetIngress(ctx, c, namespace, "server", append(
 			sgRules(netv1.RuleAllow, 500, "80", subnetCIDRs...),
-			sgRules(netv1.RuleDeny, 100, "", sgHosts(second)...)...))
+			sgRules(netv1.RuleDeny, 100, "", sgHosts(second)...)...,
+		))
 		sgExpect(f, first, server, 80, true)
 		sgExpect(f, second, server, 80, false)
 		sgExpect(f, first, server, 81, false)
@@ -74,14 +75,16 @@ var _ = framework.Describe("[group:network][feature:security-group]", func() {
 		ginkgo.By("Allowing one client above a deny for the subnet")
 		sgSetIngress(ctx, c, namespace, "server", append(
 			sgRules(netv1.RuleDeny, 500, "", subnetCIDRs...),
-			sgRules(netv1.RuleAllow, 100, "80", sgHosts(first)...)...))
+			sgRules(netv1.RuleAllow, 100, "80", sgHosts(first)...)...,
+		))
 		sgExpect(f, first, server, 80, true)
 		sgExpect(f, second, server, 80, false)
 
 		ginkgo.By("Denying at the priority of an allow")
 		sgSetIngress(ctx, c, namespace, "server", append(
 			sgRules(netv1.RuleAllow, 300, "80", sgHosts(first)...),
-			sgRules(netv1.RuleDeny, 300, "80", sgHosts(first)...)...))
+			sgRules(netv1.RuleDeny, 300, "80", sgHosts(first)...)...,
+		))
 		sgExpect(f, first, server, 80, false)
 	})
 
@@ -198,10 +201,11 @@ func sgServer(f *framework.Framework, group string) *corev1.Pod {
 		families = append(families, "-6")
 	}
 	script := "/agnhost netexec --http-port=80 --udp-port=-1 & /agnhost netexec --http-port=81 --udp-port=-1 & "
+	var listeners strings.Builder
 	for i, family := range families {
-		script += fmt.Sprintf("nc %s -l %d >/tmp/%d & ", family, 9000+i, 9000+i)
+		fmt.Fprintf(&listeners, "nc %s -l %d >/tmp/%d & ", family, 9000+i, 9000+i)
 	}
-	return sgPod(f, "server", group, script+"sleep infinity")
+	return sgPod(f, "server", group, script+listeners.String()+"sleep infinity")
 }
 
 func sgClient(f *framework.Framework, name string) *corev1.Pod {

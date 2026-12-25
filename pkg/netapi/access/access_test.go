@@ -153,7 +153,7 @@ func decode(t *testing.T, manifest string) []*unstructured.Unstructured {
 	for {
 		obj := &unstructured.Unstructured{}
 		err := decoder.Decode(&obj.Object)
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return objs
 		}
 		require.NoError(t, err)

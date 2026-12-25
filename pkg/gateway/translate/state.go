@@ -103,7 +103,7 @@ func byAge[T any, P interface {
 func compareAge(a, b metav1.Object) int {
 	at, bt := a.GetCreationTimestamp(), b.GetCreationTimestamp()
 	return cmp.Or(
-		at.Time.Compare(bt.Time),
+		at.Compare(bt.Time),
 		cmp.Compare(a.GetNamespace()+"/"+a.GetName(), b.GetNamespace()+"/"+b.GetName()),
 	)
 }

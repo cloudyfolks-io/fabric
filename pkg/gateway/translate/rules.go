@@ -107,8 +107,7 @@ func incompatible(message string) error {
 }
 
 func asRefusal(err error) *netapi.Refusal {
-	var r *netapi.Refusal
-	if errors.As(err, &r) {
+	if r, ok := errors.AsType[*netapi.Refusal](err); ok {
 		return r
 	}
 	return refuse(gwv1.RouteReasonUnsupportedValue, err.Error())
