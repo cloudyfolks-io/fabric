@@ -4,7 +4,7 @@ description: Kubernetes network fabric for multi-tenant clouds, built on OVN wit
 type: application
 version: 1.2.9
 appVersion: v1.2.9
-kubeVersion: ">= 1.29.0-0"
+kubeVersion: ">= 1.31.0-0"
 home: https://github.com/cloudyfolks-io/fabric
 sources:
   - https://github.com/cloudyfolks-io/fabric

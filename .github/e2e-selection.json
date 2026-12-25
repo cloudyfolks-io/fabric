@@ -212,7 +212,7 @@
     "install-platform": {
       "jobs": [
         {"id": "chart-test", "matrix": {"ssl": ["true", "false"]}},
-        {"id": "installation-compatibility-test", "matrix": {"k8s-version": ["v1.29.14"]}}
+        {"id": "installation-compatibility-test", "matrix": {"k8s-version": ["v1.31.14"]}}
       ]
     },
     "ha-hosted": {

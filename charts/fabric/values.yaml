@@ -52,6 +52,13 @@ masterNodes: []
 masterNodesLabels:
   fabric/role: master
 
+# -- The API network.cloudyfolks.io.
+# @section -- Network API
+api:
+  # -- Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them, as apiNad.enabled does.
+  # @section -- Network API
+  lockRecords: true
+
 # -- General configuration of the network created by fabric.
 # @section -- Network parameters of the CNI
 # @default -- "{}"
@@ -413,7 +420,7 @@ networkPolicies:
 # @section -- API Network Attachment Definition configuration
 # @default -- "{}"
 apiNad:
-  # -- Enable the creation of the API NAD.
+  # -- Enable the creation of the API NAD. Its Subnet needs api.lockRecords=false.
   # @section -- API Network Attachment Definition configuration
   enabled: false
   # -- Name of the NAD.

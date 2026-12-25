@@ -28,6 +28,8 @@ LS_CT_SKIP_DST_LPORT_IPS=${LS_CT_SKIP_DST_LPORT_IPS:-true}
 CNI_CONFIG_PRIORITY=${CNI_CONFIG_PRIORITY:-01}
 ENABLE_OVN_LB_SVC=${ENABLE_OVN_LB_SVC:-false}
 ENABLE_KEEP_VM_IP=${ENABLE_KEEP_VM_IP:-true}
+# Only Fabric and system:masters write the objects of fabric.cloudyfolks.io.
+LOCK_RECORDS=${LOCK_RECORDS:-true}
 ENABLE_ARP_DETECT_IP_CONFLICT=${ENABLE_ARP_DETECT_IP_CONFLICT:-true}
 ENABLE_METRICS=${ENABLE_METRICS:-true}
 # comma-separated string of nodelocal DNS ip addresses
@@ -8834,6 +8836,151 @@ subjects:
     namespace: kube-system
 EOF
 
+cat <<'EOF' > fabric-network-roles.yaml
+# The tenant kinds of network.cloudyfolks.io. The admin kinds and the records are in
+# neither role, and no role writes a status: controllers trust it.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-network-view
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+  - apiGroups: ["network.cloudyfolks.io"]
+    resources:
+      - dnszones
+      - elasticips
+      - internetgateways
+      - ipallocations
+      - ippools
+      - loadbalancers
+      - networkpeerings
+      - networks
+      - privateips
+      - securitygroups
+      - subnets
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-network-edit
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+rules:
+  - apiGroups: ["network.cloudyfolks.io"]
+    resources:
+      - dnszones
+      - elasticips
+      - internetgateways
+      - ippools
+      - loadbalancers
+      - networkpeerings
+      - networks
+      - privateips
+      - securitygroups
+      - subnets
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+  # Fabric writes these.
+  - apiGroups: ["network.cloudyfolks.io"]
+    resources:
+      - ipallocations
+    verbs: ["get", "list", "watch"]
+EOF
+
+cat <<'EOF' > fabric-record-name-policy.yaml
+# The annotation makes Fabric adopt a record by its name, so on an object of a tenant
+# it would reach the network of another.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fabric-record-name
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["network.cloudyfolks.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["*/*"]
+  validations:
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        object.?metadata.?annotations[?'network.cloudyfolks.io/record-name'].orValue('') ==
+        (oldObject == null ? '' : oldObject.?metadata.?annotations[?'network.cloudyfolks.io/record-name'].orValue(''))
+      message: only system:masters sets, changes or removes the annotation network.cloudyfolks.io/record-name
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fabric-record-name
+spec:
+  policyName: fabric-record-name
+  validationActions: ["Deny"]
+EOF
+
+cat <<'EOF' > fabric-record-lock-policy.yaml
+# The records are the state of the engine. Only Fabric writes them. Kubernetes still
+# deletes those that lost their owner or their namespace.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fabric-records
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["fabric.cloudyfolks.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["*/*"]
+      - apiGroups: ["network.cloudyfolks.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["ipallocations", "ipallocations/*"]
+  variables:
+    - name: fabric
+      expression: >-
+        request.userInfo.username in [
+        'system:serviceaccount:kube-system:ovn',
+        'system:serviceaccount:kube-system:fabric-cni',
+        'system:serviceaccount:kube-system:fabric-frr',
+        'system:serviceaccount:kube-system:fabric-post-delete-hook']
+    - name: garbageCollector
+      expression: >-
+        request.userInfo.username in [
+        'system:kube-controller-manager',
+        'system:serviceaccount:kube-system:generic-garbage-collector']
+  validations:
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        variables.fabric ||
+        (variables.garbageCollector && request.operation != 'CREATE') ||
+        (request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller' && request.operation == 'DELETE')
+      message: only Fabric writes this object, use the kinds of network.cloudyfolks.io
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fabric-records
+spec:
+  policyName: fabric-records
+  validationActions: ["Deny"]
+EOF
+
+kubectl apply -f fabric-network-roles.yaml
+kubectl apply -f fabric-record-name-policy.yaml
+if [ "$LOCK_RECORDS" = "true" ]; then
+  kubectl apply -f fabric-record-lock-policy.yaml
+else
+  kubectl delete --ignore-not-found -f fabric-record-lock-policy.yaml
+fi
 kubectl apply -f fabric-crd.yaml
 kubectl apply -f ovn-ovs-sa.yaml
 kubectl apply -f fabric-sa.yaml

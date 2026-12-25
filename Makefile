@@ -194,6 +194,7 @@ install-chart:
 		--set global.images.fabric.tag=$(VERSION) \
 		--set networking.stack=$(subst dual,Dual,$(subst ipv6,IPv6,$(subst ipv4,IPv4,$(or $(NET_STACK),ipv4)))) \
 		--set networking.enableSsl=$(or $(ENABLE_SSL),false) \
+		--set api.lockRecords=$(LOCK_RECORDS) \
 		$(HELM_OVN_DB_TLS_ARGS) \
 		--set cni.nonPrimaryCNI=$(or $(ENABLE_NON_PRIMARY_CNI),false) \
 		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01) \
@@ -207,6 +208,7 @@ upgrade-chart:
 		--set global.images.fabric.tag=$(VERSION) \
 		--set networking.stack=$(subst dual,Dual,$(subst ipv6,IPv6,$(subst ipv4,IPv4,$(or $(NET_STACK),ipv4)))) \
 		--set networking.enableSsl=$(or $(ENABLE_SSL),false) \
+		--set api.lockRecords=$(LOCK_RECORDS) \
 		$(HELM_OVN_DB_TLS_ARGS) \
 		--set cni.nonPrimaryCNI=$(or $(ENABLE_NON_PRIMARY_CNI),false) \
 		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01)
