@@ -117,6 +117,10 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 	if err := r.libs.configureIPv6(&desired.Spec); err != nil && !errors.Is(err, netapi.ErrNotBuilt) {
 		return ctrl.Result{}, err
 	}
+	if existing != nil {
+		desired.Spec.DHCPv4Options = keepDHCPOptions(existing.Spec.DHCPv4Options, desired.Spec.DHCPv4Options, desired.Spec.Gateway)
+		desired.Spec.DHCPv6Options = keepDHCPOptions(existing.Spec.DHCPv6Options, desired.Spec.DHCPv6Options, desired.Spec.Gateway)
+	}
 	if existing != nil && foreignRecord(existing, subnet) {
 		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("the record %s belongs to another object", name)}
 	}

@@ -506,3 +506,25 @@ func TestDeleteWaitsForClaimers(t *testing.T) {
 		}, 30*time.Second, 100*time.Millisecond, "%s is still there", name)
 	}
 }
+
+// The records of an earlier release name the router and the lease time, which the engine
+// fills in by itself.
+func TestAdoptKeepsTheDHCPOptions(t *testing.T) {
+	h := start(t)
+	name := h.ns + "-old"
+	r := h.bedrockRecord(t, name)
+	const options = "router=10.0.1.1,lease_time=3600,mtu=1400"
+	require.Eventually(t, func() bool {
+		if h.Client.Get(context.Background(), client.ObjectKeyFromObject(r), r) != nil {
+			return false
+		}
+		r.Spec.DHCPv4Options = options
+		return h.Client.Update(context.Background(), r) == nil
+	}, 10*time.Second, 100*time.Millisecond)
+	s := adopting(h, name)
+	s.Spec.DHCP = &netv1.DHCP{Enabled: true, MTU: 1400}
+	h.Create(t, s)
+
+	h.Eventually(t, r, func() bool { return r.Labels[netv1.LabelOwnerName] == "s" })
+	require.Equal(t, options, r.Spec.DHCPv4Options)
+}

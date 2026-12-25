@@ -2,6 +2,7 @@ package subnet
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -210,6 +211,41 @@ func dhcpOf(s *netv1.Subnet, cfg netapi.Config, prefixes []netip.Prefix) dhcpSet
 			out.v4 = strings.Join(options, ",")
 		} else {
 			out.v6 = strings.Join(options, ",")
+		}
+	}
+	return out
+}
+
+// keepDHCPOptions returns the options of the record when they say what the wanted ones
+// say. The engine fills in the router and the lease time, so a record that names them runs
+// as one that does not, and keeps its string.
+func keepDHCPOptions(recorded, wanted, gateway string) string {
+	if maps.Equal(dhcpOptions(recorded, gateway), dhcpOptions(wanted, gateway)) {
+		return recorded
+	}
+	return wanted
+}
+
+// dhcpOptions are the options that a Subnet states, by name. A list is in braces or
+// separated by semicolons.
+func dhcpOptions(options, gateway string) map[string]string {
+	out := map[string]string{}
+	for options != "" {
+		key, rest, _ := strings.Cut(options, "=")
+		value := rest
+		options = ""
+		if strings.HasPrefix(rest, "{") {
+			inside, after, _ := strings.Cut(rest[1:], "}")
+			value, options = inside, strings.TrimPrefix(strings.TrimSpace(after), ",")
+		} else if before, after, found := strings.Cut(rest, ","); found {
+			value, options = before, after
+		}
+		switch key = strings.TrimSpace(key); {
+		case key == "lease_time" || key == "router" && slices.Contains(strings.Split(gateway, ","), value):
+		case key == "dns_server":
+			out[key] = strings.Join(strings.FieldsFunc(value, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }), ";")
+		default:
+			out[key] = value
 		}
 	}
 	return out
