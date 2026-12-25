@@ -30,6 +30,10 @@ func peeringName(networks ...*netv1.Network) string {
 // namespace: each object says what its own Network takes and gives.
 func (c *converter) peerings() error {
 	names := map[string]bool{}
+	fips, err := c.fips()
+	if err != nil {
+		return err
+	}
 	for _, name := range slices.Sorted(maps.Keys(c.networks)) {
 		local, vpc := c.networks[name], c.vpcs[name]
 		for _, peering := range vpc.Spec.VpcPeerings {
@@ -46,7 +50,7 @@ func (c *converter) peerings() error {
 					strings.Join(live, ", "), strings.Join(wanted, ", "))
 			}
 			_, given := c.routesThrough(peering.RemoteVpc, name)
-			c.mayTransit(object, local, remote, transit)
+			c.mayTransit(object, local, remote, transit, fips)
 			if local.Namespace == remote.Namespace && len(transit) == 0 && len(given) == 0 && name > peering.RemoteVpc {
 				continue
 			}
@@ -81,7 +85,7 @@ func (c *converter) peerings() error {
 }
 
 // mayTransit blocks what the NetworkPeering controller would take away again.
-func (c *converter) mayTransit(object string, local, remote *netv1.Network, transit []string) {
+func (c *converter) mayTransit(object string, local, remote *netv1.Network, transit []string, fips map[string][]oldFip) {
 	if len(transit) == 0 {
 		return
 	}
@@ -93,7 +97,11 @@ func (c *converter) mayTransit(object string, local, remote *netv1.Network, tran
 	if !slices.Contains(transit, "0.0.0.0/0") {
 		return
 	}
-	if len(local.Spec.ExternalNetworkRefs) != 0 || slices.ContainsFunc(c.objects, func(o client.Object) bool {
+	floating := false
+	for _, list := range fips {
+		floating = floating || slices.ContainsFunc(list, func(fip oldFip) bool { return fip.Spec.Vpc == local.Status.OVNName })
+	}
+	if floating || len(local.Spec.ExternalNetworkRefs) != 0 || slices.ContainsFunc(c.objects, func(o client.Object) bool {
 		gateway, ok := o.(*netv1.InternetGateway)
 		return ok && gateway.Namespace == local.Namespace && gateway.Spec.NetworkRef.Name == local.Name
 	}) {

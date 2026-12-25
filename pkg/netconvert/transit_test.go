@@ -100,6 +100,12 @@ func TestTransitThatCannotBeExpressedIsBlocked(t *testing.T) {
 	p = convert(t, Options{}, hubAndSpokes(own, ownIP)...)
 	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Vpc spoke-c peering hub"), "way out")
 
+	// A floating address of the spoke that leaves through the hub would lose its NAT.
+	floating := engine("OvnFip", "c-fip", obj{"ovnEip": "c-ip", "vpc": "spoke-c", "v4Ip": "10.53.0.9"})
+	floatingIP := engine("OvnEip", "c-ip", obj{"externalSubnet": "public", "v4Ip": "203.0.113.42", "type": "nat"})
+	p = convert(t, Options{}, hubAndSpokes(floating, floatingIP)...)
+	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Vpc spoke-c peering hub"), "way out")
+
 	// A hub of another namespace gives a range only when it is of the platform.
 	mapping := Overrides{Namespaces: map[string]string{"Vpc/hub": "kube-system"}}
 	p = convert(t, Options{Overrides: mapping}, hubAndSpokes()...)

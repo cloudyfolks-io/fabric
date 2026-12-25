@@ -56,7 +56,7 @@ func TestParseConfig(t *testing.T) {
 		"default-dns-servers": "1.1.1.1", "xds-port": "19000", "dry-run": "true", "transit-cidr": "100.100.0.0/16",
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"10.96.0.0/12", "100.64.0.0/16", "100.100.0.0/16"}, cfg.ReservedCIDRs)
+	require.Equal(t, []string{"10.96.0.0/12", "100.64.0.0/16", "100.100.0.0/16", "100.96.0.0/16"}, cfg.ReservedCIDRs)
 	require.Equal(t, []uint32{2001, 2002}, cfg.ReservedVRFs)
 	require.EqualValues(t, 2000, cfg.VRFFirst)
 	require.EqualValues(t, 3000, cfg.VRFLast)

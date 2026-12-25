@@ -17,7 +17,8 @@ type NetworkPeeringSpec struct {
 	PeerRef ObjectRef `json:"peerRef"`
 	// Remote ranges to import. Empty means all the ranges of the peer. A range outside of
 	// them is imported only when it is named here and the NetworkPeering of the peer
-	// exports a range that contains it.
+	// exports a range that contains it. What another peer of that Network sends here through
+	// it is dropped unless a range here names its source; a default route names nobody.
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="self.all(c, isCIDR(c) && string(cidr(c).masked()) == c)",message="routes must be canonical CIDRs"

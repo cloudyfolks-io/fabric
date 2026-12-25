@@ -2,6 +2,7 @@ package networkpeering_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -11,6 +12,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/networkpeering"
 )
 
@@ -88,7 +90,15 @@ func TestPartsTransit(t *testing.T) {
 	} {
 		parts := partsOf(t, objs, "x", name)
 		require.Equal(t, want, cidrsOf(parts), name)
-		require.Empty(t, parts.PolicyRoutes, "every pair agreed: "+name)
+		if name != "hub" {
+			require.Empty(t, parts.PolicyRoutes, "one peering: "+name)
+			continue
+		}
+		// The first two spokes did not ask for each other.
+		require.Equal(t, []string{
+			dropped("x", "a", "10.2.0.0/16", "10.3.0.0/16"),
+			dropped("x", "b", "10.3.0.0/16", "10.2.0.0/16"),
+		}, dropsOf(t, parts))
 	}
 }
 
@@ -124,11 +134,67 @@ func TestPartsNoTransitWithoutConsent(t *testing.T) {
 		d := private("x", "d", "10.5.0.0/16")
 		objs = append(objs, d, peering("x", "hub", "", "d", "100.96.0.12/30", 7))
 		parts := partsOf(t, objs, "x", "hub")
-		require.Equal(t, []fabricv1.PolicyRoute{{
-			Priority: netapi.RouterPolicyPriorityPeeringTransit, Match: `inport == "x.hub-x.c" && ip4.dst == 10.5.0.0/16`,
-			Action: fabricv1.PolicyRouteActionDrop,
-		}}, parts.PolicyRoutes)
+		require.Equal(t, []string{
+			dropped("x", "a", "10.2.0.0/16", "10.3.0.0/16"),
+			dropped("x", "a", "10.2.0.0/16", "10.5.0.0/16"),
+			dropped("x", "b", "10.3.0.0/16", "10.2.0.0/16"),
+			dropped("x", "b", "10.3.0.0/16", "10.5.0.0/16"),
+			dropped("x", "c", "10.4.0.0/16", "10.5.0.0/16"),
+			dropped("x", "d", "10.5.0.0/16", "10.2.0.0/16"),
+			dropped("x", "d", "10.5.0.0/16", "10.3.0.0/16"),
+			dropped("x", "d", "10.5.0.0/16", "10.4.0.0/16"),
+		}, dropsOf(t, parts))
 	})
+}
+
+// dropped is the match of a drop on the router of the hub.
+func dropped(namespace, sender, source, destination string) string {
+	return fmt.Sprintf(`inport == "%[1]s.hub-%[1]s.%[2]s" && ip4.src == %[3]s && ip4.dst == %[4]s`, namespace, sender, source, destination)
+}
+
+func dropsOf(t *testing.T, parts netapi.RouterParts) []string {
+	t.Helper()
+	var out []string
+	for _, r := range parts.PolicyRoutes {
+		require.Equal(t, netapi.RouterPolicyPriorityPeeringTransit, r.Priority)
+		require.Equal(t, fabricv1.PolicyRouteActionDrop, r.Action)
+		out = append(out, r.Match)
+	}
+	return out
+}
+
+// The hub routes to all of its peers, so it drops what a peer sends to another one that
+// does not take it back by name, whatever the sender itself asked for.
+func TestPartsTransitNeedsConsentOfTheDestination(t *testing.T) {
+	// s takes what the hub exports to it. v takes routes.
+	objects := func(sender []string, routes []string) []client.Object {
+		return named([]client.Object{
+			private("x", "hub", "10.1.0.0/16"), private("x", "s", "10.2.0.0/16", "10.7.0.0/16"), private("x", "v", "10.3.0.0/16"),
+			side("x", "hub", "", "s", "100.96.0.0/30", 1, nil, []string{"10.3.0.0/16"}),
+			side("x", "s", "", "hub", "100.96.0.0/30", 2, sender, nil),
+			side("x", "hub", "", "v", "100.96.0.4/30", 3, nil, []string{anyV4, "10.2.0.0/16", "10.7.0.0/16"}),
+			side("x", "v", "", "hub", "100.96.0.4/30", 4, routes, nil),
+		})
+	}
+	wide := []string{"10.1.0.0/16", "10.3.0.0/16"}
+	toS := func(source string) []string {
+		return []string{dropped("x", "v", source, "10.2.0.0/16"), dropped("x", "v", source, "10.7.0.0/16")}
+	}
+	toV := func(source string) string { return dropped("x", "s", source, "10.3.0.0/16") }
+
+	for name, c := range map[string]struct {
+		sender, routes []string
+		want           []string
+	}{
+		"a default route takes nobody":    {sender: wide, routes: []string{anyV4}, want: []string{toV("{10.2.0.0/16, 10.7.0.0/16}")}},
+		"one of two ranges of the sender": {sender: wide, routes: []string{"10.1.0.0/16", "10.2.0.0/16"}, want: []string{toV("10.7.0.0/16")}},
+		"a part of a range of the sender": {sender: wide, routes: []string{"10.1.0.0/16", "10.2.0.0/17", "10.7.0.0/16"}, want: []string{toV("10.2.128.0/17")}},
+		"neither asks for anything":       {want: append([]string{toV("{10.2.0.0/16, 10.7.0.0/16}")}, toS("10.3.0.0/16")...)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ElementsMatch(t, c.want, dropsOf(t, partsOf(t, objects(c.sender, c.routes), "x", "hub")))
+		})
+	}
 }
 
 func TestPartsDefaultRoute(t *testing.T) {
@@ -177,4 +243,28 @@ func TestPartsExportConflicts(t *testing.T) {
 	require.Equal(t, []fabricv1.StaticRoute{
 		route(anyV4, "100.96.0.1"), route("10.1.0.0/16", "100.96.0.1"), route("10.2.0.0/16", "100.96.0.6"), route("10.9.0.0/16", "100.96.0.1"),
 	}, parts.StaticRoutes)
+}
+
+// A default route would take the answers of a floating address or a port forward away from
+// its NAT, so it is refused while an ElasticIP leads into the Network.
+func TestPartsDefaultRouteGivesWayToAnElasticIP(t *testing.T) {
+	address := netv1.WorkloadRef{Kind: netv1.WorkloadAddress, SubnetRef: &netv1.LocalRef{Name: "web"}, Address: "10.4.0.9"}
+	pod := netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "vm"}
+	for name, spec := range map[string]netv1.ElasticIPSpec{
+		"a target":                {Target: &address},
+		"a target without subnet": {Target: &pod},
+		"a port forward":          {PortForwards: []netv1.PortForward{{Port: 80, Target: address}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eip := &netv1.ElasticIP{Spec: spec}
+			eip.Namespace, eip.Name = "x", "public"
+			subnet := netapitest.Subnet("x", "web", "c", "10.4.0.0/24")
+			record := &fabricv1.Subnet{Spec: fabricv1.SubnetSpec{Vpc: "x.c"}}
+			record.Name = "web-record"
+			ip := &fabricv1.IP{Spec: fabricv1.IPSpec{Namespace: "x", PodName: "vm", Subnet: "web-record"}}
+			ip.Name = "vm.x"
+			objs := append(named(hubAndSpokes("x")), eip, subnet, record, ip)
+			require.Equal(t, []string{"10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"}, cidrsOf(partsOf(t, objs, "x", "c")))
+		})
+	}
 }

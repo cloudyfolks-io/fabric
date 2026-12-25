@@ -33,7 +33,7 @@ func init() {
 }
 
 func register(parts netapi.Contributor) {
-	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{}, &netv1.InternetGateway{})
+	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{}, &netv1.InternetGateway{}, &netv1.ElasticIP{})
 }
 
 // Setup adds the controller to the manager.
@@ -60,7 +60,8 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 		For(&netv1.NetworkPeering{}).
 		Watches(&netv1.NetworkPeering{}, all, changed(peeringMatters)).
 		Watches(&netv1.Network{}, all, changed(networkMatters)).
-		Watches(&netv1.InternetGateway{}, all, changed(gatewayMatters)).
+		Watches(&netv1.InternetGateway{}, all, changed(specChanged)).
+		Watches(&netv1.ElasticIP{}, all, changed(specChanged)).
 		Watches(&fabricv1.Vpc{}, all, changed(vpcMatters)).
 		Complete(r)
 }
@@ -86,7 +87,7 @@ func networkMatters(before, after client.Object) bool {
 	return meta.IsStatusConditionFalse(a.Status.Conditions, netv1.ConditionAccepted) != meta.IsStatusConditionFalse(b.Status.Conditions, netv1.ConditionAccepted)
 }
 
-func gatewayMatters(before, after client.Object) bool {
+func specChanged(before, after client.Object) bool {
 	return before.GetGeneration() != after.GetGeneration()
 }
 

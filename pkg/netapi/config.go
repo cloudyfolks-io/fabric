@@ -37,7 +37,7 @@ const (
 
 // Config is the configuration of the public API.
 type Config struct {
-	// ReservedCIDRs are ranges no Network or ExternalNetwork may use. They include TransitCIDR.
+	// ReservedCIDRs are ranges no Network or ExternalNetwork may use. They include TransitCIDR and PeeringRange.
 	ReservedCIDRs []string
 	// SubnetAllowedRanges limits the ranges of tenants. Empty means no limit.
 	SubnetAllowedRanges []string
@@ -61,7 +61,7 @@ type Config struct {
 // DefaultConfig is the configuration without a ConfigMap.
 func DefaultConfig() Config {
 	return Config{
-		ReservedCIDRs:      []string{defaultTransitCIDR},
+		ReservedCIDRs:      []string{defaultTransitCIDR, defaultPeeringRange},
 		PlatformNamespaces: []string{ConfigMapNamespace},
 		PeeringRange:       defaultPeeringRange,
 		VRFFirst:           defaultVRFFirst,
@@ -78,7 +78,7 @@ func ParseConfig(data map[string]string) (Config, error) {
 
 	cfg.TransitCIDR = p.cidr(ConfigTransitCIDR, cfg.TransitCIDR)
 	cfg.PeeringRange = p.cidr(ConfigPeeringRange, cfg.PeeringRange)
-	cfg.ReservedCIDRs = append(p.cidrs(ConfigReservedCIDRs), cfg.TransitCIDR)
+	cfg.ReservedCIDRs = append(p.cidrs(ConfigReservedCIDRs), cfg.TransitCIDR, cfg.PeeringRange)
 	cfg.SubnetAllowedRanges = p.cidrs(ConfigSubnetAllowedRanges)
 	cfg.PlatformCIDRs = p.cidrs(ConfigPlatformCIDRs)
 	if list := p.list(ConfigPlatformNamespaces); len(list) != 0 {

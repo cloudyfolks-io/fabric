@@ -967,7 +967,11 @@ func TestAdoptionOfARegion(t *testing.T) {
 		}
 	}
 	after := a.rowsOfOVN(true)
-	// The engine writes rows from the records: a route that left one would go from OVN.
+	// The engine writes rows from the records: a route that left one would go from OVN. New
+	// are the drops between the two spokes of the hub that did not ask for each other.
+	for _, spokes := range [][3]string{{"adopt-spoke-a", "10.51.0.0/24", "10.52.0.0/24"}, {"adopt-spoke-b", "10.52.0.0/24", "10.51.0.0/24"}} {
+		routes["adopt-hub"] = append(routes["adopt-hub"], fmt.Sprintf(`inport == "adopt-hub-%s" && ip4.src == %s && ip4.dst == %s drop`, spokes[0], spokes[1], spokes[2]))
+	}
 	assert.Equal(t, routes, a.routesOfRecords(), "no record loses or changes a route")
 	assert.Equal(t, earlier, a.ofEarlierRelease(), "what a way back needs stays in the records")
 	stop()

@@ -17,6 +17,8 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 const connectBits = 30
@@ -29,6 +31,9 @@ type snapshot struct {
 	gateways []netv1.InternetGateway
 	networks map[types.NamespacedName]*netv1.Network
 	vpcs     map[string]*fabricv1.Vpc
+
+	// public names, by record, an ElasticIP that leads into the router.
+	public map[string]string
 
 	sides   map[[2]types.NamespacedName]*netv1.NetworkPeering // oldest of local and remote
 	pairs   map[pair][]*netv1.NetworkPeering                  // oldest first
@@ -99,7 +104,95 @@ func load(ctx context.Context, peeringReader, c client.Reader) (*snapshot, error
 		s.vpcs[vpcs.Items[i].Name] = &vpcs.Items[i]
 	}
 	s.index()
+	// Only a default route has to know them.
+	if slices.ContainsFunc(s.peerings, takesDefault) {
+		var err error
+		if s.public, err = s.publicAddresses(ctx, c); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+func takesDefault(p *netv1.NetworkPeering) bool {
+	return slices.ContainsFunc(p.Spec.Routes, func(r string) bool {
+		prefix, err := netip.ParsePrefix(r)
+		return err == nil && prefix.Bits() == 0
+	})
+}
+
+// publicAddresses names, by record of a router, an ElasticIP whose target or port forward
+// is behind it: its answers leave by the default route of the router.
+func (s *snapshot) publicAddresses(ctx context.Context, c client.Reader) (map[string]string, error) {
+	var eips netv1.ElasticIPList
+	if err := c.List(ctx, &eips); err != nil {
+		return nil, fmt.Errorf("list ElasticIPs: %w", err)
+	}
+	slices.SortFunc(eips.Items, func(a, b netv1.ElasticIP) int { return cmp.Compare(a.Name, b.Name) })
+	out := map[string]string{}
+	for i := range eips.Items {
+		eip := &eips.Items[i]
+		if !eip.DeletionTimestamp.IsZero() {
+			continue
+		}
+		var targets []netv1.WorkloadRef
+		if eip.Spec.Target != nil {
+			targets = append(targets, *eip.Spec.Target)
+		}
+		for _, forward := range eip.Spec.PortForwards {
+			targets = append(targets, forward.Target)
+		}
+		for _, target := range targets {
+			router, err := s.routerOf(ctx, c, eip.Namespace, target)
+			if err != nil {
+				return nil, err
+			}
+			if router != "" && out[router] == "" {
+				out[router] = eip.Name
+			}
+		}
+	}
+	return out, nil
+}
+
+// routerOf is the record of the router that the workload is behind, or nothing while that
+// cannot be told. A stopped virtual machine keeps its IP record when it keeps its address.
+func (s *snapshot) routerOf(ctx context.Context, c client.Reader, namespace string, ref netv1.WorkloadRef) (string, error) {
+	subnetRef := ref.SubnetRef
+	if subnetRef == nil && ref.Kind == netv1.WorkloadPrivateIP {
+		private := &netv1.PrivateIP{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, private); err != nil {
+			return "", client.IgnoreNotFound(err)
+		}
+		subnetRef = &private.Spec.SubnetRef
+	}
+	if subnetRef != nil {
+		subnet := &netv1.Subnet{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: subnetRef.Name}, subnet); err != nil {
+			return "", client.IgnoreNotFound(err)
+		}
+		network := s.networks[types.NamespacedName{
+			Namespace: cmp.Or(subnet.Spec.NetworkRef.Namespace, namespace), Name: subnet.Spec.NetworkRef.Name,
+		}]
+		if network == nil {
+			return "", nil
+		}
+		return vpcName(network), nil
+	}
+	ip := &fabricv1.IP{}
+	name := ovs.PodNameToPortName(ref.Name, namespace, util.OvnProvider)
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, ip); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	// Names with dots can make the port name of another namespace.
+	if ip.Spec.Namespace != namespace || ip.Spec.PodName != ref.Name {
+		return "", nil
+	}
+	record := &fabricv1.Subnet{}
+	if err := c.Get(ctx, types.NamespacedName{Name: ip.Spec.Subnet}, record); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	return record.Spec.Vpc, nil
 }
 
 // index makes every lookup of a pair or a record constant, so that links is linear.
@@ -352,6 +445,8 @@ func (s *snapshot) ownWayOut(key types.NamespacedName) string {
 		return "it names externalNetworkRefs"
 	case n.Spec.InternetAccess != netv1.InternetAccessPrivate:
 		return "its internetAccess is not " + netv1.InternetAccessPrivate
+	case s.public[vpcName(n)] != "":
+		return "it has the ElasticIP " + s.public[vpcName(n)]
 	}
 	return ""
 }
@@ -740,43 +835,75 @@ func partsWith(ctx context.Context, c client.Reader, n *netv1.Network, cfg netap
 	return parts, nil
 }
 
-// transitDrops are what the router of key drops. A peer that takes a range of another
-// peer through it, with a default route or a wide export, sends there only when that other
-// peer takes a route back: both owners have to agree.
+// transitDrops are what the router of key drops: what one peer sends to a range routed to
+// another peer, unless that other peer takes the source back through this router, so that
+// both owners agree. A default route is the way out of a peer and takes nobody.
 func (s *snapshot) transitDrops(key types.NamespacedName, links []link) []fabricv1.PolicyRoute {
 	var out []fabricv1.PolicyRoute
 	for _, from := range links {
 		f := slices.Index(from.pair[:], key)
-		sender := from.pair[1-f]
-		var senderRanges []string
-		if n := s.networks[sender]; n != nil {
-			senderRanges = n.Spec.CIDRs
+		sender := s.networks[from.pair[1-f]]
+		if sender == nil {
+			continue
 		}
 		for _, to := range links {
 			if to.pair == from.pair {
 				continue
 			}
 			i := slices.Index(to.pair[:], key)
-			returns := to.ends[1-i].imports
-			if slices.ContainsFunc(senderRanges, func(v string) bool {
-				p, err := netip.ParsePrefix(v)
-				return err == nil && overlapsAny(returns, p)
-			}) {
+			sources := notTaken(sender.Spec.CIDRs, to.ends[1-i].imports)
+			if len(sources) == 0 {
 				continue
+			}
+			source := strings.Join(sources, ", ")
+			if len(sources) > 1 {
+				source = "{" + source + "}"
 			}
 			for _, r := range to.ends[i].imports {
 				p, err := netip.ParsePrefix(r)
-				if err != nil || p.Bits() == 0 || !overlapsAny(from.ends[1-f].imports, p) {
+				if err != nil || p.Bits() == 0 {
 					continue
 				}
 				out = append(out, fabricv1.PolicyRoute{
 					Priority: netapi.RouterPolicyPriorityPeeringTransit,
-					Match:    fmt.Sprintf(`inport == "%s-%s" && ip4.dst == %s`, from.ends[f].vpc, from.ends[1-f].vpc, p),
+					Match:    fmt.Sprintf(`inport == "%s-%s" && ip4.src == %s && ip4.dst == %s`, from.ends[f].vpc, from.ends[1-f].vpc, source, p),
 					Action:   fabricv1.PolicyRouteActionDrop,
 				})
 			}
 		}
 	}
 	slices.SortFunc(out, func(a, b fabricv1.PolicyRoute) int { return cmp.Compare(a.Match, b.Match) })
+	return out
+}
+
+// notTaken are the parts of the IPv4 ranges that no range of taken contains, without the
+// default route.
+func notTaken(ranges, taken []string) []string {
+	var named []netip.Prefix
+	for _, v := range taken {
+		if p, err := netip.ParsePrefix(v); err == nil && p.Addr().Is4() && p.Bits() != 0 {
+			named = append(named, p)
+		}
+	}
+	var out []string
+	var rest func(netip.Prefix)
+	rest = func(p netip.Prefix) {
+		if slices.ContainsFunc(named, func(t netip.Prefix) bool { return t.Bits() <= p.Bits() && t.Contains(p.Addr()) }) {
+			return
+		}
+		if !slices.ContainsFunc(named, p.Overlaps) {
+			out = append(out, p.String())
+			return
+		}
+		upper := p.Addr().As4()
+		upper[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+		rest(netip.PrefixFrom(p.Addr(), p.Bits()+1))
+		rest(netip.PrefixFrom(netip.AddrFrom4(upper), p.Bits()+1))
+	}
+	for _, v := range ranges {
+		if p, err := netip.ParsePrefix(v); err == nil && p.Addr().Is4() {
+			rest(p.Masked())
+		}
+	}
 	return out
 }
