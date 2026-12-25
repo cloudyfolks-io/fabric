@@ -101,6 +101,11 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// A live router keeps working when a range becomes reserved.
 	breach := r.rangeBreach(network, cfg)
+	if breach == nil {
+		if breach, err = r.foreignBreach(ctx, network, name, exists, cfg); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if breach != nil && !exists {
 		return refuse(breach.Reason, breach.Message)
 	}
@@ -235,7 +240,7 @@ func (r *reconciler) holder(ctx context.Context, network *netv1.Network, name st
 
 func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *problem {
 	policy := rangepolicy.Policy{}
-	for _, cidr := range cfg.ReservedCIDRs {
+	for _, cidr := range netapi.ReservedRanges(cfg, network.Namespace) {
 		if prefix, err := netip.ParsePrefix(cidr); err == nil {
 			policy.Reserved = append(policy.Reserved, prefix)
 		}
@@ -258,6 +263,51 @@ func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *pro
 		}
 	}
 	return nil
+}
+
+// foreignBreach refuses a range outside of the overlay. A range that the router already
+// has Subnets in stays, as after the migration.
+func (r *reconciler) foreignBreach(ctx context.Context, network *netv1.Network, router string, exists bool, cfg netapi.Config) (*problem, error) {
+	foreign, err := netapi.ForeignRanges(ctx, r.client, cfg, network.Namespace)
+	if err != nil || len(foreign) == 0 {
+		return nil, err
+	}
+	var live []netip.Prefix
+	if exists {
+		if live, err = r.switchRanges(ctx, router); err != nil {
+			return nil, err
+		}
+	}
+	for _, cidr := range network.Spec.CIDRs {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil || slices.ContainsFunc(live, prefix.Overlaps) {
+			continue
+		}
+		if refusal := r.checkRange(prefix, rangepolicy.Policy{Reserved: foreign}, nil); refusal != nil {
+			return refusal, nil
+		}
+	}
+	return nil, nil
+}
+
+// switchRanges are the ranges of the Subnet records on the router.
+func (r *reconciler) switchRanges(ctx context.Context, router string) ([]netip.Prefix, error) {
+	var list fabricv1.SubnetList
+	if err := r.client.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	var out []netip.Prefix
+	for _, s := range list.Items {
+		if s.Spec.Vpc != router {
+			continue
+		}
+		for cidr := range strings.SplitSeq(s.Spec.CIDRBlock, ",") {
+			if prefix, err := netip.ParsePrefix(cidr); err == nil {
+				out = append(out, prefix)
+			}
+		}
+	}
+	return out, nil
 }
 
 func (r *reconciler) contributions(ctx context.Context, network *netv1.Network) ([]netapi.RouterParts, error) {

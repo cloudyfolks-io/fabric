@@ -502,3 +502,44 @@ func TestNetworkCountsAGatewayWithAnAddress(t *testing.T) {
 	h.api.Eventually(t, network, func() bool { return len(network.Status.DedicatedSources) == 1 })
 	require.Equal(t, []string{"10.0.0.0/16"}, network.Status.DedicatedSources)
 }
+
+func TestNetworkRangesOfThePlatform(t *testing.T) {
+	var platform string
+	h := start(t, func(c *netapi.Config) {
+		c.ReservedCIDRs = []string{"10.200.0.0/16", c.TransitCIDR}
+		c.PlatformCIDRs = []string{"10.201.0.0/16"}
+	})
+	platform = h.api.Namespace(t)
+	cfg := h.f.Deps.Config()
+	cfg.PlatformNamespaces = []string{platform}
+	h.f.SetConfig(cfg)
+	h.externalNetwork(t, "out", "203.0.113.0/24", "203.0.113.1")
+
+	refused := func(name, cidr string) {
+		network := netapitest.Network(h.ns, name, cidr)
+		h.api.Create(t, network)
+		h.waitReason(t, network, netv1.ConditionAccepted, netv1.ReasonCIDRReserved)
+		require.Empty(t, network.Status.OVNName, name)
+	}
+	refused("reserved", "10.200.1.0/24")
+	refused("platform-range", "10.201.1.0/24")
+	refused("over-external", "203.0.113.0/25")
+
+	for name, cidr := range map[string]string{"reserved": "10.200.2.0/24", "over-external": "203.0.113.128/25"} {
+		network := netapitest.Network(platform, name, cidr)
+		h.api.Create(t, network)
+		h.api.Eventually(t, network, func() bool { return network.Status.OVNName != "" })
+	}
+	transit := netapitest.Network(platform, "transit", cfg.TransitCIDR)
+	h.api.Create(t, transit)
+	h.waitReason(t, transit, netv1.ConditionAccepted, netv1.ReasonCIDRReserved)
+
+	// A router that has Subnets in such a range keeps it: a converted one stays.
+	live := netapitest.Network(h.ns, "live", "203.0.113.0/26")
+	router := netv1.RecordName(h.ns, "live")
+	record := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: router + "-s"}, Spec: fabricv1.SubnetSpec{Vpc: router, CIDRBlock: "203.0.113.0/27"}}
+	h.api.Create(t, record, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}})
+	t.Cleanup(func() { require.NoError(t, client.IgnoreNotFound(h.api.Client.Delete(context.Background(), record))) })
+	h.api.Create(t, live)
+	h.waitReason(t, live, netv1.ConditionAccepted, netv1.ReasonAccepted)
+}
