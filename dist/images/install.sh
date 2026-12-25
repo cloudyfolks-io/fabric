@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REGISTRY="ghcr.io/cloudyfolks-io"
-VERSION="v1.2.9"
+VERSION="v2.0.0-rc.1"
 
 DEL_NON_HOST_NET_POD=${DEL_NON_HOST_NET_POD:-true}
 IPV6=${IPV6:-false}

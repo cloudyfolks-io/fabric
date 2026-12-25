@@ -1,6 +1,6 @@
 # fabric Helm chart
 
-![Version: 1.2.9](https://img.shields.io/badge/Version-1.2.9-informational?style=flat-square)
+![Version: 2.0.0-rc.1](https://img.shields.io/badge/Version-2.0.0--rc.1-informational?style=flat-square)
 
 fabric is a Kubernetes network fabric for multi-tenant clouds. The project started as a fork of Kube-OVN and is now a standalone project.
 CRDs ship in the embedded `fabric-crds` subchart, so `helm upgrade` keeps them up to date. Set `crds.enabled=false` to manage CRDs yourself.
@@ -12,7 +12,7 @@ CRDs ship in the embedded `fabric-crds` subchart, so `helm upgrade` keeps them u
 The Helm chart is available from GitHub Container Registry:
 
 ```bash
-helm install fabric oci://ghcr.io/cloudyfolks-io/charts/fabric --version 1.2.9
+helm install fabric oci://ghcr.io/cloudyfolks-io/charts/fabric --version 2.0.0-rc.1
 ```
 
 ### From Source
@@ -662,7 +662,7 @@ false
     },
     "fabric": {
       "repository": "fabric",
-      "tag": "v1.2.9"
+      "tag": "v2.0.0-rc.1"
     }
   },
   "registry": {
@@ -2486,7 +2486,7 @@ false
 			<td>ovsOvn.dpdkHybrid.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"v1.2.9"
+"v2.0.0-rc.1"
 </pre>
 </td>
 			<td>DPDK image tag.</td>
