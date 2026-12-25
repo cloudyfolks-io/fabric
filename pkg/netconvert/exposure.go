@@ -317,7 +317,17 @@ func (c *converter) internetGateways() error {
 			}
 		}
 		if len(spec.SubnetRefs) == 0 {
-			if added := notIn(network.Spec.CIDRs, sources); len(added) != 0 {
+			covered := slices.Clone(sources)
+			for _, record := range subnets {
+				if s := c.subnets[record]; s != nil {
+					covered = append(covered, prefixes(s.Spec.CIDRBlock)...)
+				}
+			}
+			translated := slices.Clone(network.Spec.CIDRs)
+			for _, p := range c.takers(vpc) {
+				translated = append(translated, p.String())
+			}
+			if added := notIn(translated, covered); len(added) != 0 {
 				c.skip(object, "the gateway also translates %s, which no SNAT rule does today", strings.Join(added, ", "))
 			}
 		}
