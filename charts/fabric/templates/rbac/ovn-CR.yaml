@@ -30,8 +30,6 @@ rules:
       - ippools
       - ippools/status
       - ips
-      - vips
-      - vips/status
       - vlans
       - vlans/status
       - provider-networks
@@ -59,6 +57,14 @@ rules:
       - get
       - list
       - delete
+  # the addresses of Vips, until netconvert has removed them
+  - apiGroups:
+      - "fabric.cloudyfolks.io"
+    resources:
+      - vips
+    verbs:
+      - get
+      - list
   - apiGroups:
       - ""
     resources:

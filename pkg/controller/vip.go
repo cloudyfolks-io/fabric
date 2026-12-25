@@ -8,8 +8,6 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -91,7 +89,9 @@ func (c *Controller) holdVip(vip *vipRecord) {
 	portName := ovs.PodNameToPortName(vip.name, vip.namespace, subnet.Spec.Provider)
 	if _, _, _, err = c.ipam.GetStaticAddress(vip.name, portName, addresses, vip.reservedMAC(), vip.subnet, true); err != nil {
 		klog.Warningf("address %s of vip %s is not reserved: %v", addresses, vip.name, err)
+		return
 	}
+	c.heldVips.Store(vip.name, struct{}{})
 }
 
 func (c *Controller) holdVipByName(name string) error {
@@ -109,36 +109,30 @@ func (c *Controller) vipHolds(name, subnet string) bool {
 	return slices.ContainsFunc(c.ipam.GetPodAddress(name), func(a *ipam.SubnetAddress) bool { return a.Subnet.Name == subnet })
 }
 
+// vipsHolding counts the Vips that hold an address of the subnet. It frees what a Vip
+// that is gone held: the engine watches no Vip.
 func (c *Controller) vipsHolding(subnet string) (int, error) {
-	vips, err := c.virtualIpsLister.List(labels.Everything())
-	if err != nil {
-		return 0, fmt.Errorf("list vips: %w", err)
-	}
 	count := 0
-	for _, vip := range vips {
-		if c.vipHolds(vip.Name, subnet) {
+	var lookup error
+	c.heldVips.Range(func(key, _ any) bool {
+		name := key.(string)
+		if !c.vipHolds(name, subnet) {
+			return true
+		}
+		vip, err := c.existingVip(name)
+		switch {
+		case err != nil:
+			lookup = err
+			return false
+		case vip == nil:
+			c.ipam.ReleaseAddressByPod(name, subnet)
+			c.heldVips.Delete(name)
+		default:
 			count++
 		}
-	}
-	return count, nil
-}
-
-// releaseDeletedVip is all that the engine does for a Vip that goes away.
-func (c *Controller) releaseDeletedVip(obj any) {
-	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
-	}
-	vip, ok := obj.(*fabricv1.Vip)
-	if !ok {
-		klog.Warningf("unexpected object type: %T", obj)
-		return
-	}
-	// without a subnet the release would reach every claim of this name
-	if vip.Spec.Subnet == "" {
-		return
-	}
-	c.ipam.ReleaseAddressByPod(vip.Name, vip.Spec.Subnet)
-	c.updateSubnetStatusQueue.Add(vip.Spec.Subnet)
+		return true
+	})
+	return count, lookup
 }
 
 // acquireVipAddress gives the pod the addresses of the Vip that its annotation names.

@@ -32,8 +32,6 @@ type SecurityGroupExpansion interface{}
 
 type SubnetExpansion interface{}
 
-type VipExpansion interface{}
-
 type VlanExpansion interface{}
 
 type VpcExpansion interface{}

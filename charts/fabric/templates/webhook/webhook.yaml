@@ -53,7 +53,6 @@ webhooks:
         resources:
           - subnets
           - vpcs
-          - vips
     objectSelector:
       matchExpressions:
         - key: app.kubernetes.io/name

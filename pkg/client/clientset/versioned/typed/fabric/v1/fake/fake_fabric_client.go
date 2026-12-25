@@ -56,10 +56,6 @@ func (c *FakeFabricV1) Subnets() v1.SubnetInterface {
 	return newFakeSubnets(c)
 }
 
-func (c *FakeFabricV1) Vips() v1.VipInterface {
-	return newFakeVips(c)
-}
-
 func (c *FakeFabricV1) Vlans() v1.VlanInterface {
 	return newFakeVlans(c)
 }

@@ -1902,10 +1902,10 @@ func TestReconcileAllocateSubnetsSpecificFailureEventsIncludeStage(t *testing.T)
 		pod.Annotations[util.VipAnnotation] = "broadcast-vip"
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*fabricv1.Subnet{subnet}})
 		require.NoError(t, err)
-		fc.fakeController.config.DynamicClient = vipObjects(t, &fabricv1.Vip{
+		fc.fakeController.config.DynamicClient = vipObjects(t, &testVip{
 			ObjectMeta: metav1.ObjectMeta{Name: "broadcast-vip"},
-			Spec:       fabricv1.VipSpec{Subnet: subnet.Name},
-			Status:     fabricv1.VipStatus{V4ip: "10.0.0.255", Mac: "00:00:00:00:00:01"},
+			Spec:       testVipSpec{Subnet: subnet.Name},
+			Status:     testVipStatus{V4ip: "10.0.0.255", Mac: "00:00:00:00:00:01"},
 		})
 		// wider than the CIDR of the Subnet, so that IPAM gives out its broadcast address
 		require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, "10.0.0.0/16", subnet.Spec.Gateway, nil))

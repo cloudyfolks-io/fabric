@@ -426,7 +426,6 @@ var (
 
 	KindIP     = ObjectKind[*fabricv1.IP]()
 	KindSubnet = ObjectKind[*fabricv1.Subnet]()
-	KindVip    = ObjectKind[*fabricv1.Vip]()
 	KindVpc    = ObjectKind[*fabricv1.Vpc]()
 
 	KindVirtualMachine                  = ObjectKind[*kubevirtv1.VirtualMachine]()

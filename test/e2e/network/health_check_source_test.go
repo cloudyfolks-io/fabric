@@ -1,4 +1,3 @@
-// The specs of fabric-api-22: the engine makes no Vip.
 package network
 
 import (
@@ -18,7 +17,7 @@ import (
 var _ = ginkgo.Describe("[network] health check source", func() {
 	f := framework.NewDefaultFramework("network-vip")
 
-	ginkgo.It("probes a Service from an address recorded on the Subnet, without a Vip", func(_ context.Context) {
+	ginkgo.It("probes a Service from an address recorded on the Subnet, the engine chose", func(_ context.Context) {
 		ns := f.Namespace.Name
 		e2ekubectl.RunKubectlOrDieInput(ns, fmt.Sprintf(`apiVersion: v1
 kind: Pod
@@ -59,8 +58,5 @@ spec:
 			framework.ExpectNoError(err)
 			return string(out)
 		}).WithTimeout(2 * time.Minute).Should(gomega.ContainSubstring(":" + strings.Split(source, ",")[0]))
-
-		vips := e2ekubectl.RunKubectlOrDie("", "get", "vips.fabric.cloudyfolks.io", util.DefaultSubnet, "--ignore-not-found", "-o", "name")
-		gomega.Expect(vips).To(gomega.BeEmpty())
 	})
 })

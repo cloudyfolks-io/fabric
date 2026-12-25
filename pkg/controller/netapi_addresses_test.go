@@ -8,7 +8,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/addresses"
 )
@@ -19,7 +18,7 @@ func TestNetworkAddressesTakeOverAVipOnly(t *testing.T) {
 	fake, err := newFakeControllerWithOptions(t, nil)
 	require.NoError(t, err)
 	c := fake.fakeController
-	c.config.DynamicClient = vipObjects(t, &fabricv1.Vip{ObjectMeta: metav1.ObjectMeta{Name: "vip"}})
+	c.config.DynamicClient = vipObjects(t, &testVip{ObjectMeta: metav1.ObjectMeta{Name: "vip"}})
 	require.NoError(t, c.ipam.AddOrUpdateSubnet("public", "203.0.113.0/29", "203.0.113.1", nil))
 
 	for name, address := range map[string]string{"vip": "203.0.113.2", "vpc1-public": "203.0.113.3"} {

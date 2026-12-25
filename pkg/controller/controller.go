@@ -134,8 +134,8 @@ type Controller struct {
 	updateIPQueue workqueue.TypedRateLimitingInterface[string]
 	delIPQueue    workqueue.TypedRateLimitingInterface[*fabricv1.IP]
 
-	virtualIpsLister fabriclister.VipLister
-	virtualIpsSynced cache.InformerSynced
+	// heldVips are the names of the Vips of an earlier release whose addresses IPAM holds.
+	heldVips sync.Map
 
 	providerNetworksLister fabriclister.ProviderNetworkLister
 	providerNetworkSynced  cache.InformerSynced
@@ -312,7 +312,6 @@ func Run(ctx context.Context, config *Configuration) {
 	subnetInformer := fabricInformerFactory.Fabric().V1().Subnets()
 	ippoolInformer := fabricInformerFactory.Fabric().V1().IPPools()
 	ipInformer := fabricInformerFactory.Fabric().V1().IPs()
-	virtualIPInformer := fabricInformerFactory.Fabric().V1().Vips()
 	vlanInformer := fabricInformerFactory.Fabric().V1().Vlans()
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	sgInformer := fabricInformerFactory.Fabric().V1().SecurityGroups()
@@ -367,9 +366,6 @@ func Run(ctx context.Context, config *Configuration) {
 		addIPQueue:    newTypedRateLimitingQueue[string]("AddIP", nil),
 		updateIPQueue: newTypedRateLimitingQueue[string]("UpdateIP", nil),
 		delIPQueue:    newTypedRateLimitingQueue[*fabricv1.IP]("DeleteIP", nil),
-
-		virtualIpsLister: virtualIPInformer.Lister(),
-		virtualIpsSynced: virtualIPInformer.Informer().HasSynced,
 
 		vlansLister:     vlanInformer.Lister(),
 		vlanSynced:      vlanInformer.Informer().HasSynced,
@@ -557,7 +553,7 @@ func Run(ctx context.Context, config *Configuration) {
 	klog.Info("Waiting for informer caches to sync")
 	cacheSyncs := []cache.InformerSynced{
 		controller.vpcSynced, controller.subnetSynced,
-		controller.ipSynced, controller.virtualIpsSynced,
+		controller.ipSynced,
 		controller.vlanSynced, controller.podsSynced, controller.namespacesSynced, controller.nodesSynced,
 		controller.serviceSynced, controller.endpointSlicesSynced, controller.deploymentsSynced, controller.configMapsSynced,
 	}
@@ -666,12 +662,6 @@ func Run(ctx context.Context, config *Configuration) {
 		UpdateFunc: controller.enqueueUpdateSg,
 	}); err != nil {
 		util.LogFatalAndExit(err, "failed to add security group event handler")
-	}
-
-	if _, err = virtualIPInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		DeleteFunc: controller.releaseDeletedVip,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add vip event handler")
 	}
 
 	if controller.ovnLbSvcEnabled() {

@@ -35,7 +35,6 @@ type FabricV1Interface interface {
 	ProviderNetworksGetter
 	SecurityGroupsGetter
 	SubnetsGetter
-	VipsGetter
 	VlansGetter
 	VpcsGetter
 }
@@ -71,10 +70,6 @@ func (c *FabricV1Client) SecurityGroups() SecurityGroupInterface {
 
 func (c *FabricV1Client) Subnets() SubnetInterface {
 	return newSubnets(c)
-}
-
-func (c *FabricV1Client) Vips() VipInterface {
-	return newVips(c)
 }
 
 func (c *FabricV1Client) Vlans() VlanInterface {

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -101,11 +100,8 @@ func (c *Controller) releaseHealthCheckSource(name string) error {
 		return err
 	}
 	recorded := subnet.Annotations[util.HealthCheckSourceAnnotation] != ""
-	_, err = c.virtualIpsLister.Get(name)
-	if err != nil && !k8serrors.IsNotFound(err) {
-		return err
-	}
-	vipHolds := err == nil && c.vipHolds(name, name)
+	_, held := c.heldVips.Load(name)
+	vipHolds := held && c.vipHolds(name, name)
 	if !recorded && !vipHolds {
 		return nil
 	}

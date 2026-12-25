@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -370,11 +371,12 @@ func TestResolveKeepsTheSourceOfTheVip(t *testing.T) {
 	e := newTargetsEnv(t)
 	ctx := context.Background()
 	// The kind has no status subresource.
-	e.api.Create(t, &fabricv1.Vip{
-		ObjectMeta: metav1.ObjectMeta{Name: e.record},
-		Spec:       fabricv1.VipSpec{Subnet: e.record},
-		Status:     fabricv1.VipStatus{V4ip: "10.0.1.7"},
-	})
+	e.api.Create(t, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": fabricv1.SchemeGroupVersion.String(), "kind": "Vip",
+		"metadata": map[string]any{"name": e.record},
+		"spec":     map[string]any{"subnet": e.record},
+		"status":   map[string]any{"v4ip": "10.0.1.7"},
+	}})
 	// The engine holds the address under the name of the Vip.
 	_, err := e.f.Addresses.Claim(ctx, netapi.Claim{Pool: e.record, Key: e.record, Addresses: []string{"10.0.1.7"}})
 	require.NoError(t, err)

@@ -108,12 +108,6 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.SubnetStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("U2OFeatures"):
 		return &fabricv1.U2OFeaturesApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("Vip"):
-		return &fabricv1.VipApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("VipSpec"):
-		return &fabricv1.VipSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("VipStatus"):
-		return &fabricv1.VipStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("Vlan"):
 		return &fabricv1.VlanApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("VlanSpec"):

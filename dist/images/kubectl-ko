@@ -652,7 +652,6 @@ diagnose(){
   kubectl get crd vlans.fabric.cloudyfolks.io
   kubectl get crd provider-networks.fabric.cloudyfolks.io
   kubectl get crd security-groups.fabric.cloudyfolks.io
-  kubectl get crd vips.fabric.cloudyfolks.io
   kubectl get crd dns-zones.fabric.cloudyfolks.io
   kubectl get crd ippools.fabric.cloudyfolks.io
 

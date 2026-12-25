@@ -47,7 +47,7 @@ Removed, with the replacement in parentheses:
 - VpcEgressGateway and its BGP/EVPN announcer (`EgressGateway` of
   `network.cloudyfolks.io`; the FRR agent announces the routes)
 - `OvnEip`/`OvnFip`/`OvnSnatRule`/`OvnDnatRule`, `SwitchLBRule`,
-  `RouterLBRule` and `LoadBalancerPool` (the public network API,
+  `RouterLBRule`, `Vip` and `LoadBalancerPool` (the public network API,
   `network.cloudyfolks.io`)
 - Kernel fastpath module (the OVN datapath does not need it)
 

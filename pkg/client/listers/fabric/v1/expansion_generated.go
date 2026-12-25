@@ -46,10 +46,6 @@ type SecurityGroupListerExpansion interface{}
 // SubnetLister.
 type SubnetListerExpansion interface{}
 
-// VipListerExpansion allows custom methods to be added to
-// VipLister.
-type VipListerExpansion interface{}
-
 // VlanListerExpansion allows custom methods to be added to
 // VlanLister.
 type VlanListerExpansion interface{}

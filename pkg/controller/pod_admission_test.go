@@ -44,11 +44,11 @@ func ipPool(name, subnet string, labels map[string]string) *fabricv1.IPPool {
 	return &fabricv1.IPPool{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: fabricv1.IPPoolSpec{Subnet: subnet}}
 }
 
-func podVip(name, namespace, subnet string) *fabricv1.Vip {
-	return &fabricv1.Vip{
+func podVip(name, namespace, subnet string) *testVip {
+	return &testVip{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       fabricv1.VipSpec{Namespace: namespace, Subnet: subnet},
-		Status:     fabricv1.VipStatus{V4ip: "10.2.0.50", Mac: "00:00:00:bb:bb:bb"},
+		Spec:       testVipSpec{Namespace: namespace, Subnet: subnet},
+		Status:     testVipStatus{V4ip: "10.2.0.50", Mac: "00:00:00:bb:bb:bb"},
 	}
 }
 
@@ -76,18 +76,15 @@ func newAdmissionFixture(t *testing.T) *admissionFixture {
 	})
 	require.NoError(t, err)
 
-	vips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	for _, vip := range []*fabricv1.Vip{
+	for _, vip := range []*testVip{
 		podVip("my-vip", "a", "a.s.hash"),
 		podVip("my-vip-elsewhere", "a", "join"),
 		podVip("their-vip", "b", "b.s.hash"),
 		podVip("platform-vip", "", "a.s.hash"),
 	} {
-		require.NoError(t, vips.Add(vip))
-		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Create(t.Context(), vip, metav1.CreateOptions{})
+		_, err = fc.fakeController.config.DynamicClient.Resource(vipResource).Create(t.Context(), vipObject(t, vip), metav1.CreateOptions{})
 		require.NoError(t, err)
 	}
-	fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(vips)
 
 	sgs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	for name, labels := range map[string]map[string]string{
@@ -488,9 +485,9 @@ func TestForeignVipStaysWithItsOwner(t *testing.T) {
 	f.mockOvnClient.EXPECT().ListLogicalSwitchPorts(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 
 	requireRefusal(t, c.handleAddOrUpdatePod("a/p"), netv1.ReasonNotPermitted)
-	vip, err := c.config.FabricClient.FabricV1().Vips().Get(t.Context(), "their-vip", metav1.GetOptions{})
+	vip, err := c.config.DynamicClient.Resource(vipResource).Get(t.Context(), "their-vip", metav1.GetOptions{})
 	require.NoError(t, err)
-	require.Empty(t, vip.Labels[util.IPReservedLabel])
+	require.Empty(t, vip.GetLabels()[util.IPReservedLabel])
 }
 
 // The engine writes no Vip, so the pod that goes cannot free the reservation of another one.
@@ -503,19 +500,16 @@ func TestDeletedPodKeepsTheVipOfAnother(t *testing.T) {
 			pod := f.tenantPod(t, map[string]string{util.VipAnnotation: "their-vip"})
 			held := podVip("their-vip", "b", "b.s.hash")
 			held.Labels = map[string]string{util.IPReservedLabel: holder}
-			vips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			require.NoError(t, vips.Add(held))
-			c.virtualIpsLister = fabriclister.NewVipLister(vips)
-			_, err := c.config.FabricClient.FabricV1().Vips().Update(t.Context(), held, metav1.UpdateOptions{})
+			_, err := c.config.DynamicClient.Resource(vipResource).Update(t.Context(), vipObject(t, held), metav1.UpdateOptions{})
 			require.NoError(t, err)
 			f.mockOvnClient.EXPECT().ListNormalLogicalSwitchPorts(true, map[string]string{"pod": "a/p"}).Return(nil, nil)
 			c.deletingPodObjMap = xsync.NewMap[string, *corev1.Pod]()
 			c.deletingPodObjMap.Store("a/p", pod)
 
 			require.NoError(t, c.handleDeletePod("a/p"))
-			vip, err := c.config.FabricClient.FabricV1().Vips().Get(t.Context(), "their-vip", metav1.GetOptions{})
+			vip, err := c.config.DynamicClient.Resource(vipResource).Get(t.Context(), "their-vip", metav1.GetOptions{})
 			require.NoError(t, err)
-			require.Equal(t, holder, vip.Labels[util.IPReservedLabel])
+			require.Equal(t, holder, vip.GetLabels()[util.IPReservedLabel])
 		})
 	}
 }

@@ -51,8 +51,6 @@ rules:
           - ippools
           - ippools/status
           - ips
-          - vips
-          - vips/status
           - vlans
           - vlans/status
           - provider-networks

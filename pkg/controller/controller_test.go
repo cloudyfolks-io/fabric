@@ -210,7 +210,6 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	ippoolInformer := fabricInformerFactory.Fabric().V1().IPPools()
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
-	vipInformer := fabricInformerFactory.Fabric().V1().Vips()
 
 	fakeInformers := &fakeControllerInformers{
 		vpcInformer:       vpcInformer,
@@ -248,7 +247,6 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		dnsZoneKeyMutex:         keymutex.NewHashed(0),
 		addOrUpdateDNSZoneQueue: newTypedRateLimitingQueue[string]("AddOrUpdateDNSZone", nil),
 		delDNSZoneQueue:         newTypedRateLimitingQueue[string]("DeleteDNSZone", nil),
-		virtualIpsLister:        vipInformer.Lister(),
 		netAttachLister:         nadInformer.Lister(),
 		netAttachSynced:         alwaysReady,
 		OVNNbClient:             mockOvnClient,

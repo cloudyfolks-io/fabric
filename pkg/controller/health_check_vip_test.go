@@ -4,18 +4,14 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
-	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
@@ -25,36 +21,23 @@ import (
 
 const claimSubnet = "tenant-subnet"
 
-func vipObjects(t *testing.T, vips ...*fabricv1.Vip) *dynamicfake.FakeDynamicClient {
+func vipObjects(t *testing.T, vips ...*testVip) *dynamicfake.FakeDynamicClient {
 	t.Helper()
 	objects := make([]runtime.Object, 0, len(vips))
 	for _, vip := range vips {
-		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(vip)
-		require.NoError(t, err)
-		u := &unstructured.Unstructured{Object: content}
-		u.SetAPIVersion(fabricv1.SchemeGroupVersion.String())
-		u.SetKind(util.KindVip)
-		objects = append(objects, u)
+		objects = append(objects, vipObject(t, vip))
 	}
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{vipResource: "VipList", ovnEipResource: "OvnEipList"}, objects...)
 }
 
-func claimFixture(t *testing.T, subnet *fabricv1.Subnet, vips ...*fabricv1.Vip) *fakeController {
+func claimFixture(t *testing.T, subnet *fabricv1.Subnet, vips ...*testVip) *fakeController {
 	t.Helper()
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{subnet}})
 	require.NoError(t, err)
 	c := fc.fakeController
 	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil).AnyTimes() // InitIPAM reads the router ports
 	c.config.DynamicClient = vipObjects(t, vips...)
-	for _, vip := range vips {
-		_, err := c.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip.DeepCopy(), metav1.CreateOptions{})
-		require.NoError(t, err)
-	}
-	require.Eventually(t, func() bool {
-		cached, err := c.virtualIpsLister.List(labels.Everything())
-		return err == nil && len(cached) == len(vips)
-	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps))
 	return fc
 }
@@ -66,11 +49,11 @@ func tenantSubnet(annotations map[string]string) *fabricv1.Subnet {
 	}
 }
 
-func probeVip(name, v4ip string) *fabricv1.Vip {
-	return &fabricv1.Vip{
+func probeVip(name, v4ip string) *testVip {
+	return &testVip{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec:       fabricv1.VipSpec{Subnet: claimSubnet},
-		Status:     fabricv1.VipStatus{V4ip: v4ip, Mac: "02:00:00:00:00:10"},
+		Spec:       testVipSpec{Subnet: claimSubnet},
+		Status:     testVipStatus{V4ip: v4ip, Mac: "02:00:00:00:00:10"},
 	}
 }
 
@@ -102,7 +85,7 @@ func TestHealthCheckSourceIsOneClaimOfTheSubnet(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, first, second)
 
-	vips, err := c.config.FabricClient.FabricV1().Vips().List(context.Background(), metav1.ListOptions{})
+	vips, err := c.config.DynamicClient.Resource(vipResource).List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Empty(t, vips.Items)
 }
@@ -181,12 +164,12 @@ func TestADeletingSubnetWaitsForTheVipsThatHoldAnAddress(t *testing.T) {
 		item, _ := c.updateSubnetStatusQueue.Get()
 		c.updateSubnetStatusQueue.Done(item)
 	}
-	c.releaseDeletedVip(cache.DeletedFinalStateUnknown{Obj: vip})
-	require.Empty(t, heldAddresses(c, "db-vip"))
-	require.Equal(t, 1, c.updateSubnetStatusQueue.Len())
+	// the next count of the subnet frees what a Vip that is gone held
+	require.NoError(t, c.config.DynamicClient.Resource(vipResource).Delete(context.Background(), "db-vip", metav1.DeleteOptions{}))
 	users, err := c.subnetUsersBesidesGatewayPorts(deletingSubnet(nil))
 	require.NoError(t, err)
 	require.True(t, users.EqualInt64(0))
+	require.Empty(t, heldAddresses(c, "db-vip"))
 }
 
 func TestDeletingSubnetReleasesTheVipNamedLikeIt(t *testing.T) {

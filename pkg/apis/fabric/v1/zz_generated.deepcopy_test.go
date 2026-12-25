@@ -45,8 +45,6 @@ func TestDeepCopyObject(t *testing.T) {
 	deepCopyObjectTestHelper(t, &SecurityGroupList{})
 	deepCopyObjectTestHelper(t, &Subnet{})
 	deepCopyObjectTestHelper(t, &SubnetList{})
-	deepCopyObjectTestHelper(t, &Vip{})
-	deepCopyObjectTestHelper(t, &VipList{})
 	deepCopyObjectTestHelper(t, &Vlan{})
 	deepCopyObjectTestHelper(t, &VlanList{})
 	deepCopyObjectTestHelper(t, &DNSZone{})

@@ -38,8 +38,6 @@ type Interface interface {
 	SecurityGroups() SecurityGroupInformer
 	// Subnets returns a SubnetInformer.
 	Subnets() SubnetInformer
-	// Vips returns a VipInformer.
-	Vips() VipInformer
 	// Vlans returns a VlanInformer.
 	Vlans() VlanInformer
 	// Vpcs returns a VpcInformer.
@@ -90,11 +88,6 @@ func (v *version) SecurityGroups() SecurityGroupInformer {
 // Subnets returns a SubnetInformer.
 func (v *version) Subnets() SubnetInformer {
 	return &subnetInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// Vips returns a VipInformer.
-func (v *version) Vips() VipInformer {
-	return &vipInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // Vlans returns a VlanInformer.

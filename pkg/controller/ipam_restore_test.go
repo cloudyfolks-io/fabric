@@ -22,10 +22,10 @@ func TestInitIPAM_RestoresBothFamiliesOfAVip(t *testing.T) {
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{dualSubnet()}})
 	require.NoError(t, err)
 	c := fc.fakeController
-	c.config.DynamicClient = vipObjects(t, &fabricv1.Vip{
+	c.config.DynamicClient = vipObjects(t, &testVip{
 		ObjectMeta: metav1.ObjectMeta{Name: "vip", Labels: map[string]string{util.IPReservedLabel: "pod.default"}},
-		Spec:       fabricv1.VipSpec{Subnet: "public"},
-		Status:     fabricv1.VipStatus{V4ip: "192.0.2.20", V6ip: "fd00::20", Mac: "00:00:00:00:00:20"},
+		Spec:       testVipSpec{Subnet: "public"},
+		Status:     testVipStatus{V4ip: "192.0.2.20", V6ip: "fd00::20", Mac: "00:00:00:00:00:20"},
 	})
 
 	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)

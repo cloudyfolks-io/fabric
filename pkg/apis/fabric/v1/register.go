@@ -38,8 +38,6 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&SecurityGroupList{},
 		&Subnet{},
 		&SubnetList{},
-		&Vip{},
-		&VipList{},
 		&Vlan{},
 		&VlanList{},
 		&DNSZone{},

@@ -14,7 +14,7 @@ cluster.
 ## The kinds of the NAT and balancer rules
 
 `OvnEip`, `OvnFip`, `OvnSnatRule`, `OvnDnatRule`, `SwitchLBRule`,
-`RouterLBRule`, `LoadBalancerPool` and the `LoadBalancer` of
+`RouterLBRule`, `Vip`, `LoadBalancerPool` and the `LoadBalancer` of
 `fabric.cloudyfolks.io` are gone. The public network API
 (`network.cloudyfolks.io`) replaces them. A cluster that has such objects
 moves them with `netconvert`: `netconvert plan` writes a runbook with the order.
@@ -343,7 +343,8 @@ their switch ports. A reserved address counts as used, so a Subnet waits for its
 Subnet by itself, once no health check refers to the Subnet.
 
 The controller does not remove the finalizers of a `Vip`. To delete one, remove
-its finalizers by hand. The controller then releases its address.
+its finalizers by hand. The controller releases its address when it next counts
+the addresses of the Subnet, and at the latest at its next start.
 
 ## Allowed address pairs by Vip name
 
