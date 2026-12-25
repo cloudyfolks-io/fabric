@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -25,7 +28,7 @@ type Applied struct {
 }
 
 // Apply creates the objects of a plan with their status. It never changes a spec, never
-// replaces a status and never deletes, so it can run again after it stopped half way.
+// changes a value of a status and never deletes, so it can run again after it stopped half way.
 // The controllers of the public API must not run: an object without its status is one
 // that they would build anew.
 func Apply(ctx context.Context, c client.Client, plan *PlanFiles, opts ApplyOptions) (Applied, error) {
@@ -46,6 +49,8 @@ func Apply(ctx context.Context, c client.Client, plan *PlanFiles, opts ApplyOpti
 		case !equality.Semantic.DeepDerivative(want.Object["spec"], have.Object["spec"]) ||
 			want.GetAnnotations()[netv1.AnnotationRecordName] != have.GetAnnotations()[netv1.AnnotationRecordName]:
 			clashes = append(clashes, fmt.Errorf("%s exists with another spec", describeKind(want)))
+		case len(differing(want, have)) != 0:
+			clashes = append(clashes, fmt.Errorf("%s exists with another status.%s", describeKind(want), strings.Join(differing(want, have), ", status.")))
 		default:
 			existing[i] = have
 		}
@@ -69,7 +74,7 @@ func Apply(ctx context.Context, c client.Client, plan *PlanFiles, opts ApplyOpti
 				return done, fmt.Errorf("create %s: %w", describeKind(want), err)
 			}
 			done.Created++
-		case !hasStatus || have.Object["status"] != nil:
+		case complete(want, have):
 			done.Unchanged++
 			continue
 		default:
@@ -78,12 +83,42 @@ func Apply(ctx context.Context, c client.Client, plan *PlanFiles, opts ApplyOpti
 		if !hasStatus || opts.DryRun {
 			continue
 		}
-		have.Object["status"] = status
+		merged, _ := have.Object["status"].(map[string]any)
+		if merged == nil {
+			merged = map[string]any{}
+		}
+		maps.Copy(merged, status)
+		have.Object["status"] = merged
 		if err := c.Status().Update(ctx, have); err != nil {
 			return done, fmt.Errorf("set the status of %s: %w", describeKind(want), err)
 		}
 	}
 	return done, nil
+}
+
+// complete says whether have holds every field of the planned status.
+func complete(want, have *unstructured.Unstructured) bool {
+	planned, _ := want.Object["status"].(map[string]any)
+	status, _ := have.Object["status"].(map[string]any)
+	for field := range planned {
+		if _, ok := status[field]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// differing are the fields of the planned status that have holds with another value.
+func differing(want, have *unstructured.Unstructured) []string {
+	planned, _ := want.Object["status"].(map[string]any)
+	status, _ := have.Object["status"].(map[string]any)
+	var out []string
+	for _, field := range slices.Sorted(maps.Keys(planned)) {
+		if value, ok := status[field]; ok && !equality.Semantic.DeepDerivative(planned[field], value) {
+			out = append(out, field)
+		}
+	}
+	return out
 }
 
 func describeKind(o *unstructured.Unstructured) string {

@@ -125,6 +125,62 @@ func TestApplyCompletesAStatus(t *testing.T) {
 	require.Equal(t, Applied{Created: len(p.Objects) - 1, Completed: 1}, done)
 }
 
+// A controller may have written a status of its own onto an object whose claims are missing.
+func TestApplyCompletesAStatusThatAnotherWriterStarted(t *testing.T) {
+	api := netapitest.Start(t)
+	ctx := context.Background()
+	oldObjects(t, api)
+	p := accepted(t, api)
+	network := planned(t, p, "Network", "blue")
+	half := network.DeepCopy()
+	delete(half.Object, "status")
+	require.NoError(t, api.Client.Create(ctx, half))
+	half.Object["status"] = map[string]any{"conditions": []any{map[string]any{
+		"type": "Ready", "status": "False", "reason": "Pending", "message": "", "lastTransitionTime": "2026-01-01T00:00:00Z",
+	}}}
+	require.NoError(t, api.Client.Status().Update(ctx, half))
+
+	done, err := Apply(ctx, api.Client, p, ApplyOptions{})
+	require.NoError(t, err)
+	require.Equal(t, Applied{Created: len(p.Objects) - 1, Completed: 1}, done)
+	have, err := get(t, api, network)
+	require.NoError(t, err)
+	status := have.Object["status"].(map[string]any)
+	require.NotEmpty(t, status["conditions"], "what was there stays")
+	for field, value := range network.Object["status"].(map[string]any) {
+		require.Equal(t, value, status[field], field)
+	}
+}
+
+func TestApplyRefusesAnotherStatusAndCreatesNothing(t *testing.T) {
+	api := netapitest.Start(t)
+	ctx := context.Background()
+	oldObjects(t, api)
+	p := accepted(t, api)
+	other := planned(t, p, "Network", "blue").DeepCopy()
+	delete(other.Object, "status")
+	require.NoError(t, api.Client.Create(ctx, other))
+	other.Object["status"] = map[string]any{"vrfID": int64(4999)}
+	require.NoError(t, api.Client.Status().Update(ctx, other))
+
+	done, err := Apply(ctx, api.Client, p, ApplyOptions{})
+	require.ErrorContains(t, err, "Network platform/blue exists with another status.vrfID")
+	require.Equal(t, Applied{}, done)
+	_, err = get(t, api, p.Objects[0])
+	require.True(t, apierrors.IsNotFound(err), "nothing is created: %v", err)
+}
+
+func planned(t *testing.T, p *PlanFiles, kind, name string) *unstructured.Unstructured {
+	t.Helper()
+	for _, o := range p.Objects {
+		if o.GetKind() == kind && o.GetName() == name {
+			return o
+		}
+	}
+	require.Failf(t, "not in the plan", "%s %s", kind, name)
+	return nil
+}
+
 func TestApplyRefusesAnObjectWithAnotherSpecAndCreatesNothing(t *testing.T) {
 	api := netapitest.Start(t)
 	ctx := context.Background()
