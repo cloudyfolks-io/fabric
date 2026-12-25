@@ -2,6 +2,8 @@ package network
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,6 +40,22 @@ func (r *reconciler) createClusterNetwork(ctx context.Context) (ctrl.Result, err
 	return ctrl.Result{}, err
 }
 
+// unapplied are the fields of the spec that nothing writes to the router of the cluster.
+// Private is what it is made with.
+func unapplied(spec netv1.NetworkSpec) []string {
+	var fields []string
+	if len(spec.ExternalNetworkRefs) != 0 {
+		fields = append(fields, "externalNetworkRefs")
+	}
+	if spec.InternetAccess != netv1.InternetAccessPrivate {
+		fields = append(fields, "internetAccess "+spec.InternetAccess)
+	}
+	if len(spec.StaticRoutes) != 0 {
+		fields = append(fields, "staticRoutes")
+	}
+	return fields
+}
+
 // clusterNetwork reports the router of the cluster, which the engine owns: nothing is
 // written to its Vpc record.
 func (r *reconciler) clusterNetwork(ctx context.Context, network *netv1.Network) (ctrl.Result, error) {
@@ -48,6 +66,12 @@ func (r *reconciler) clusterNetwork(ctx context.Context, network *netv1.Network)
 	var err error
 	if network.Status.Subnets, err = r.subnets(ctx, network); err != nil {
 		return ctrl.Result{}, err
+	}
+	// Accepted says that nothing of the spec is left unread. The Subnets need the name alone.
+	if refused := unapplied(network.Spec); len(refused) != 0 {
+		netapi.Refuse(status, generation, netv1.ReasonInvalid, fmt.Sprintf(
+			"the router of the cluster takes cidrs and allowedNamespaces only, not %s", strings.Join(refused, ", ")))
+		return ctrl.Result{}, netapi.Publish(ctx, r.client, network, before)
 	}
 	netapi.Accept(status, generation)
 	record := &fabricv1.Vpc{}

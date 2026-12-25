@@ -46,6 +46,17 @@ func TestClusterNetworkIsMadeAndStaysWithoutARecordWrite(t *testing.T) {
 	h.api.Eventually(t, network, func() bool { return len(network.Status.Subnets) == 1 })
 	require.Equal(t, platform, network.Status.Subnets[0].Namespace, "a tenant has no Subnet on the router of the cluster")
 
+	// Nothing programs a route on the router of the cluster, so it is not accepted.
+	require.NoError(t, h.api.Client.Get(context.Background(), client.ObjectKeyFromObject(network), network))
+	network.Spec.StaticRoutes = []netv1.StaticRoute{{CIDR: "192.168.0.0/24", NextHop: "100.72.0.5"}}
+	network.Spec.InternetAccess = netv1.InternetAccessShared
+	require.NoError(t, h.api.Client.Update(context.Background(), network))
+	h.waitReason(t, network, netv1.ConditionAccepted, netv1.ReasonInvalid)
+	message := condition(network.Status.Status, netv1.ConditionAccepted).Message
+	require.Contains(t, message, "staticRoutes")
+	require.Contains(t, message, "internetAccess Shared")
+	require.Equal(t, util.DefaultVpc, network.Status.OVNName, "its Subnets still find the router")
+
 	// Deleted, it comes back.
 	old := network.UID
 	require.NoError(t, h.api.Client.Delete(context.Background(), network))
