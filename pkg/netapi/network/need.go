@@ -77,7 +77,8 @@ func (n needReader) needsOf(ctx context.Context) (needs, error) {
 			return out, err
 		}
 		use(eip)
-		if !meta.IsStatusConditionTrue(gateway.Status.Conditions, netv1.ConditionReady) {
+		// A gateway with an address has its rows, also while it is not Ready.
+		if gateway.Status.Address == "" {
 			continue
 		}
 		if len(gateway.Spec.SubnetRefs) == 0 {

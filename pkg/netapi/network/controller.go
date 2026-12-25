@@ -463,17 +463,17 @@ func (r *reconciler) observe(ctx context.Context, network *netv1.Network, record
 		if i := slices.IndexFunc(list.Items, func(n netv1.ExternalNetwork) bool { return n.Status.OVNName == subnet }); i >= 0 {
 			externalNetwork = list.Items[i].Name
 		}
-		port, err := r.deps.NB.GetLogicalRouterPort(record.Name+"-"+subnet, true)
+		values, mac, err := r.externalPort(record, subnet)
 		if err != nil {
 			return "", err
 		}
-		if port == nil {
+		if len(values) == 0 {
 			missing = "waiting for the router port on " + externalNetwork
 			continue
 		}
-		for _, value := range port.Networks {
+		for _, value := range values {
 			address, _, _ := strings.Cut(value, "/")
-			addresses = append(addresses, netv1.ExternalAddress{ExternalNetwork: externalNetwork, Address: address, MAC: port.MAC})
+			addresses = append(addresses, netv1.ExternalAddress{ExternalNetwork: externalNetwork, Address: address, MAC: mac})
 		}
 	}
 	network.Status.ExternalAddresses = addresses
@@ -481,6 +481,21 @@ func (r *reconciler) observe(ctx context.Context, network *netv1.Network, record
 		return "waiting for Fabric to program the router", nil
 	}
 	return missing, nil
+}
+
+// externalPort is the addresses and the MAC of the router on an external switch: those
+// that the engine recorded in the Vpc, else those of a port that it has not recorded yet.
+func (r *reconciler) externalPort(record *fabricv1.Vpc, subnet string) ([]string, string, error) {
+	for _, port := range record.Status.ExternalPorts {
+		if port.Subnet == subnet {
+			return splitList(port.IP), port.MAC, nil
+		}
+	}
+	port, err := r.deps.NB.GetLogicalRouterPort(record.Name+"-"+subnet, true)
+	if err != nil || port == nil {
+		return nil, "", err
+	}
+	return port.Networks, port.MAC, nil
 }
 
 func networkOf(s *netv1.Subnet) types.NamespacedName {

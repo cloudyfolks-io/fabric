@@ -464,3 +464,35 @@ func TestExternalChangedIgnoresCounters(t *testing.T) {
 	require.True(t, passes(func(n *netv1.ExternalNetwork) { n.Status.OVNName = "e" }))
 	require.True(t, passes(func(n *netv1.ExternalNetwork) { n.Generation++ }))
 }
+
+// The Vpc keeps the addresses of its external ports, which is what the Network shows.
+func TestNetworkShowsTheExternalPortsOfTheVpc(t *testing.T) {
+	h := start(t)
+	external := h.externalNetwork(t, "public", "203.0.113.0/24", "203.0.113.1", func(e *netv1.ExternalNetwork) { e.Spec.Default = true })
+	network := netapitest.Network(h.ns, "n", "10.0.0.0/16")
+	network.Spec.ExternalNetworkRefs = []netv1.LocalRef{{Name: external.Name}}
+	h.api.Create(t, network)
+	vpc := h.record(t, network)
+	h.api.Eventually(t, vpc, func() bool { return vpc.Spec.EnableExternal })
+
+	vpc.Status.Standby = true
+	vpc.Status.ExternalPorts = []fabricv1.VpcExternalPort{{Subnet: external.Name, IP: "203.0.113.9,fd00::9", MAC: "00:00:00:00:00:09"}}
+	require.NoError(t, h.api.Client.Status().Update(context.Background(), vpc))
+	h.waitReason(t, network, netv1.ConditionReady, netv1.ReasonReady)
+	require.Equal(t, []netv1.ExternalAddress{
+		{ExternalNetwork: external.Name, Address: "203.0.113.9", MAC: "00:00:00:00:00:09"},
+		{ExternalNetwork: external.Name, Address: "fd00::9", MAC: "00:00:00:00:00:09"},
+	}, network.Status.ExternalAddresses)
+}
+
+// Ranges of a gateway that has its rows must not be taken by the shared egress.
+func TestNetworkCountsAGatewayWithAnAddress(t *testing.T) {
+	h := start(t)
+	network := netapitest.Network(h.ns, "n", "10.0.0.0/16")
+	gateway := netapitest.InternetGateway(h.ns, "g", "n", "e")
+	h.api.Create(t, network, gateway)
+	gateway.Status.Address = "203.0.113.8"
+	require.NoError(t, h.api.Client.Status().Update(context.Background(), gateway))
+	h.api.Eventually(t, network, func() bool { return len(network.Status.DedicatedSources) == 1 })
+	require.Equal(t, []string{"10.0.0.0/16"}, network.Status.DedicatedSources)
+}
