@@ -83,7 +83,7 @@ func TestController(t *testing.T) {
 		active(t, p)
 		require.Equal(t, netv1.ReasonPending, reason(p, netv1.ConditionReady))
 
-		names := [2]string{netv1.RecordName(ns, "a"), netv1.RecordName(ns, "b")}
+		names := [2]string{netv1.NetworkRecordName(ns, "a"), netv1.NetworkRecordName(ns, "b")}
 		for i, name := range names {
 			record := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: name}}
 			require.NoError(t, api.Client.Create(ctx, record))

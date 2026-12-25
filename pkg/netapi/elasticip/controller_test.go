@@ -56,7 +56,7 @@ func newWorld(t *testing.T) *world {
 	api := netapitest.Start(t)
 	w := &world{t: t, api: api, f: netapitest.NewDeps(t), ns: api.Namespace(t), forwards: map[netapi.Owner]map[netip.Addr]forwarded{}}
 	w.extnet, w.pool = w.ns+"-ext", w.ns+"-ext-rec"
-	w.network, w.record = netv1.RecordName(w.ns, "n"), netv1.RecordName(w.ns, "s")
+	w.network, w.record = netv1.NetworkRecordName(w.ns, "n"), netv1.RecordName(w.ns, "s")
 
 	w.externalNetwork(w.extnet, w.pool, func(*netv1.ExternalNetwork) {})
 	api.Create(t,
@@ -342,8 +342,8 @@ func TestPodOnASwitchOfAnotherNamespace(t *testing.T) {
 	subnet := netapitest.Subnet(other, "s", "n", "172.16.5.0/24")
 	w.api.Create(t, subnet, &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: record, Labels: map[string]string{
 		netv1.LabelOwnerKind: "Subnet", netv1.LabelOwnerNamespace: other, netv1.LabelOwnerName: "s", netv1.LabelOwnerUID: "u",
-	}}, Spec: fabricv1.SubnetSpec{Vpc: netv1.RecordName(other, "n"), CIDRBlock: "172.16.5.0/24"}})
-	router := netv1.RecordName(other, "n")
+	}}, Spec: fabricv1.SubnetSpec{Vpc: netv1.NetworkRecordName(other, "n"), CIDRBlock: "172.16.5.0/24"}})
+	router := netv1.NetworkRecordName(other, "n")
 	w.api.Create(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}})
 	require.NoError(t, w.f.OVN.CreateLogicalRouter(router))
 	w.routerPort(router, w.pool)
