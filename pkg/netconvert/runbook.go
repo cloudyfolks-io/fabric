@@ -21,9 +21,10 @@ const steps = `
    installer does not remove a CRD that left its chart.
 4. Set ` + "`dry-run: \"true\"`" + ` in the ConfigMap kube-system/fabric-network-config.
 5. Apply this plan: ` + "`netconvert apply -plan DIR -dry-run`" + `, then without -dry-run.
-6. Start the new fabric-controller. It is in dry run. Read its log: it must not delete or
-   replace a row, a route or a record. Added LoadBalancer rows are expected: the old
-   rows are shared and a public LoadBalancer has its own.
+6. Start the new fabric-controller. It is in dry run and writes no row. Read its log: it
+   must not announce that it would delete or replace a row, a route or a record. It
+   announces LoadBalancer rows that it would add, as expected: the old rows are shared
+   and a public LoadBalancer has its own.
 7. Remove dry-run from the ConfigMap. Check that pods keep their addresses, that
    floating IPs answer, that pods leave with their public address and that balancers
    answer.
