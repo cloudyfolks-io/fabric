@@ -512,3 +512,24 @@ func TestElasticIPWithForwardsOfAnotherNetwork(t *testing.T) {
 	_, ok := w.f.Program.Of(owner(g))
 	require.False(t, ok)
 }
+
+// A router that leaves with BGP has its port on the transit network, not on the pool.
+func TestBgpPool(t *testing.T) {
+	w := newWorld(t)
+	transit := netapitest.ExternalNetwork(w.ns+"-transit", "p", "198.51.100.0/24", "198.51.100.1")
+	transit.Spec.Purpose = netv1.PurposeTransit
+	w.api.Create(t, transit)
+	transit.Status.OVNName = transit.Name
+	w.status(transit)
+	external := &netv1.ExternalNetwork{}
+	require.NoError(t, w.api.Client.Get(context.Background(), client.ObjectKey{Name: w.external}, external))
+	external.Spec.Announce, external.Spec.BGPTransitRef = netv1.AnnounceBGP, &netv1.LocalRef{Name: transit.Name}
+	require.NoError(t, w.api.Client.Update(context.Background(), external))
+	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.router, w.router+"-"+transit.Name, "00:00:5e:00:53:02", []string{"198.51.100.2/24"}))
+	w.network("10.1.0.0/16")
+	w.elasticIP("nat", "192.0.2.10")
+
+	g := w.gateway("main", "nat")
+	w.ready(g)
+	w.rows(g, w.snat("192.0.2.10", "10.1.0.0/16"))
+}

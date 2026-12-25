@@ -209,13 +209,21 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 	if ok, err := r.get(ctx, "", eip.Status.ExternalNetwork, external); err != nil || !ok || external.Status.OVNName == "" {
 		return pending("the ExternalNetwork %s is not ready yet", eip.Status.ExternalNetwork), err
 	}
+	// With BGP the router is on the transit network, not on the pool.
+	carrier := external
+	if ref := external.Spec.BGPTransitRef; external.Spec.Announce == netv1.AnnounceBGP && ref != nil {
+		carrier = &netv1.ExternalNetwork{}
+		if ok, err := r.get(ctx, "", ref.Name, carrier); err != nil || !ok || carrier.Status.OVNName == "" {
+			return pending("the ExternalNetwork %s is not ready yet", ref.Name), err
+		}
+	}
 	// Without the port a NAT would be bound to another way out of the router.
-	port, err := r.deps.NB.GetLogicalRouterPort(router+"-"+external.Status.OVNName, true)
+	port, err := r.deps.NB.GetLogicalRouterPort(router+"-"+carrier.Status.OVNName, true)
 	if err != nil {
 		return plan{}, err
 	}
 	if port == nil {
-		return pending("the router %s is not on the ExternalNetwork %s yet", router, external.Name), nil
+		return pending("the router %s is not on the ExternalNetwork %s yet", router, carrier.Name), nil
 	}
 
 	served, err := r.forwardsElsewhere(eip, router)
