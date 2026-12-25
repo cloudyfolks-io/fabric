@@ -578,11 +578,15 @@ func (c *Controller) detachVpcLBsFromRouterIfUnused(vpcName, excludeKey string, 
 	if vpcLBNames == nil || vpcLBNames.Len() == 0 || c.hasOvnLbSvcInVpc(vpcName, excludeKey) {
 		return nil
 	}
-	rlrs, err := c.routerLBRuleLister.List(labels.Everything())
+	// The headless Service of an old RouterLBRule keeps its address on these rows.
+	svcs, err := c.servicesLister.List(labels.Everything())
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(rlrs, func(r *fabricv1.RouterLBRule) bool { return r.Spec.Vpc == vpcName }) {
+	if slices.ContainsFunc(svcs, func(svc *corev1.Service) bool {
+		return svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" && c.ovnLbSvcVpc(svc) == vpcName &&
+			cache.MetaObjectToName(svc).String() != excludeKey
+	}) {
 		return nil
 	}
 	klog.Infof("detach LBs from router %s after last ovn lb service released", vpcName)

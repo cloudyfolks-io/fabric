@@ -20,8 +20,25 @@ import (
 )
 
 // An OvnEip of type lrp kept the address of a router port before the status of the Vpc
-// did. It is read without its Go type, and only to move the address over.
+// did. It is read without its Go type, to move the address over and to keep the ports
+// of the others.
 var ovnEipResource = fabricv1.SchemeGroupVersion.WithResource("ovn-eips")
+
+// oldEipNames returns the names of the OvnEips of an earlier release.
+func (c *Controller) oldEipNames() ([]string, error) {
+	eips, err := c.config.DynamicClient.Resource(ovnEipResource).List(context.Background(), metav1.ListOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list ovn eips: %w", err)
+	}
+	names := make([]string, 0, len(eips.Items))
+	for _, eip := range eips.Items {
+		names = append(names, eip.GetName())
+	}
+	return names, nil
+}
 
 func vpcExternalPort(vpc *fabricv1.Vpc, subnet string) (fabricv1.VpcExternalPort, bool) {
 	i := slices.IndexFunc(vpc.Status.ExternalPorts, func(p fabricv1.VpcExternalPort) bool { return p.Subnet == subnet })

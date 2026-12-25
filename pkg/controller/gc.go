@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -50,7 +51,6 @@ func (c *Controller) gc() error {
 		c.gcLogicalRouterPort,
 		c.gcIP,
 		c.gcLbSvcPods,
-		c.gcRouterLBRules,
 	}
 	for _, gcFunc := range gcFunctions {
 		if err := gcFunc(); err != nil {
@@ -398,11 +398,15 @@ func (c *Controller) markAndCleanLSP() error {
 		if node.Annotations[util.AllocatedAnnotation] == "true" {
 			ipMap.Add(util.NodeLspName(node.Name))
 		}
-
-		if _, err := c.ovnEipsLister.Get(node.Name); err == nil {
-			ipMap.Add(node.Name)
-		}
 	}
+
+	// An OvnEip of an earlier release may have a port of its name. It goes with the object.
+	oldEips, err := c.oldEipNames()
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	ipMap.Add(oldEips...)
 
 	vmLsps, err := c.getVMLsps()
 	if err != nil {
@@ -510,17 +514,6 @@ func (c *Controller) markAndCleanLSP() error {
 func (c *Controller) gcLoadBalancer() error {
 	klog.Infof("start to gc load balancers")
 
-	dnats, err := c.ovnDnatRulesLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list dnats, %v", err)
-		return err
-	}
-
-	vpcLbs := strset.NewWithSize(len(dnats))
-	for _, dnat := range dnats {
-		vpcLbs.Add(dnat.Name)
-	}
-
 	if !c.config.EnableLb {
 		vpcs, err := c.vpcsLister.List(labels.Everything())
 		if err != nil {
@@ -567,10 +560,7 @@ func (c *Controller) gcLoadBalancer() error {
 		}
 
 		if err = c.OVNNbClient.DeleteLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
-			if lb.ExternalIDs["vendor"] != util.VendorTag || netapi.Owned(lb.ExternalIDs) {
-				return false
-			}
-			return !vpcLbs.Has(lb.Name)
+			return c.isEngineLoadBalancer(lb)
 		}); err != nil {
 			klog.Errorf("delete all load balancers: %v", err)
 			return err
@@ -584,6 +574,8 @@ func (c *Controller) gcLoadBalancer() error {
 		klog.Errorf("failed to list svc, %v", err)
 		return err
 	}
+
+	vpcLbs := strset.New()
 
 	// Frontends are collected by their ownership records only. A record goes
 	// when its Service is gone, was replaced under the same name, or no longer
@@ -654,11 +646,9 @@ func (c *Controller) gcLoadBalancer() error {
 		}
 	}
 
-	// A row is only ours to delete when it carries the vendor tag that
-	// CreateLoadBalancer sets: an unexpected name alone proves nothing.
 	if err = c.OVNNbClient.DeleteLoadBalancers(
 		func(lb *ovnnb.LoadBalancer) bool {
-			return lb.ExternalIDs["vendor"] == util.VendorTag && !vpcLbs.Has(lb.Name) && !netapi.Owned(lb.ExternalIDs)
+			return !vpcLbs.Has(lb.Name) && c.isEngineLoadBalancer(lb)
 		},
 	); err != nil {
 		klog.Errorf("delete load balancers: %v", err)
@@ -666,6 +656,22 @@ func (c *Controller) gcLoadBalancer() error {
 	}
 	klog.Infof("finish to gc load balancers")
 	return nil
+}
+
+var vpcLoadBalancerName = regexp.MustCompile(`^vpc-.+-(tcp|udp|sctp)(-sess)?-load$`)
+
+// isEngineLoadBalancer tells whether the engine made the row and may delete it: it has
+// the vendor tag that CreateLoadBalancer sets and a name that the engine gives. A row of
+// another name, such as one of an OvnDnatRule of an earlier release, is not ours.
+func (c *Controller) isEngineLoadBalancer(lb *ovnnb.LoadBalancer) bool {
+	if lb.ExternalIDs["vendor"] != util.VendorTag || netapi.Owned(lb.ExternalIDs) {
+		return false
+	}
+	return vpcLoadBalancerName.MatchString(lb.Name) || slices.Contains([]string{
+		c.config.ClusterTCPLoadBalancer, c.config.ClusterTCPSessionLoadBalancer,
+		c.config.ClusterUDPLoadBalancer, c.config.ClusterUDPSessionLoadBalancer,
+		c.config.ClusterSctpLoadBalancer, c.config.ClusterSctpSessionLoadBalancer,
+	}, lb.Name)
 }
 
 func (c *Controller) gcAddressSet() error {
@@ -1104,62 +1110,6 @@ func (c *Controller) gcLbSvcPods() error {
 		}
 	}
 	klog.Infof("finish to gc lb svc pods")
-	return nil
-}
-
-func (c *Controller) gcRouterLBRules() error {
-	if !c.config.EnableLb {
-		return nil
-	}
-
-	klog.Infof("start to gc router lb rules")
-
-	rlrs, err := c.routerLBRuleLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list RouterLBRules: %v", err)
-		return err
-	}
-
-	expectedSvcs := make(map[string]struct{}, len(rlrs))
-	for _, rlr := range rlrs {
-		namespace := rlr.Spec.Namespace
-		if namespace == "" {
-			namespace = metav1.NamespaceDefault
-		}
-		expectedSvcs[namespace+"/"+generateRlrSvcName(rlr.Name)] = struct{}{}
-	}
-
-	svcs, err := c.servicesLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list services for RouterLBRule gc: %v", err)
-		return err
-	}
-
-	for _, svc := range svcs {
-		if svc.Annotations[util.RouterLBRuleVipsAnnotation] == "" {
-			continue
-		}
-		if _, ok := expectedSvcs[svc.Namespace+"/"+svc.Name]; ok {
-			continue
-		}
-
-		klog.Infof("gc: cleaning up orphaned RouterLBRule service %s/%s", svc.Namespace, svc.Name)
-		ports := make([]int32, 0, len(svc.Spec.Ports))
-		for _, p := range svc.Spec.Ports {
-			ports = append(ports, p.Port)
-		}
-		info := &RouterLBRuleInfo{
-			Name:      strings.TrimPrefix(svc.Name, "rlr-"),
-			Namespace: svc.Namespace,
-			Ports:     ports,
-		}
-		if err = c.handleDelRouterLBRule(info); err != nil {
-			klog.Errorf("gc: failed to cleanup orphaned RouterLBRule service %s/%s: %v", svc.Namespace, svc.Name, err)
-			return err
-		}
-	}
-
-	klog.Infof("finish to gc router lb rules")
 	return nil
 }
 
