@@ -1,0 +1,592 @@
+package network
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/feature/alloc"
+	"github.com/cloudyfolks-io/fabric/pkg/feature/rangepolicy"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
+)
+
+const (
+	pendingRequeue = 5 * time.Second
+	// What a refusal waits for has no watch, and tenants can make many refused objects.
+	refusedRequeue = time.Minute
+	// The configuration has no watch, so a dry run looks again by itself.
+	dryRunRequeue     = time.Minute
+	remainingShown    = 3
+	recordKindNetwork = "Network"
+)
+
+type reconciler struct {
+	client client.Client
+	// live reads past the cache: a VRF id or a record name is given once.
+	live client.Reader
+	deps *netapi.Deps
+
+	vrf        func(low, high uint32, used map[uint32]bool) (uint32, error)
+	checkRange func(netip.Prefix, rangepolicy.Policy, []rangepolicy.Named) *netapi.Refusal
+}
+
+func newReconciler(c client.Client, live client.Reader, d *netapi.Deps) *reconciler {
+	return &reconciler{client: c, live: live, deps: d, vrf: alloc.VRF, checkRange: rangepolicy.Check}
+}
+
+// problem is a condition reason with its message.
+type problem = netapi.Refusal
+
+func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	network := &netv1.Network{}
+	if err := r.client.Get(ctx, req.NamespacedName, network); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	cfg := r.deps.Config()
+	if !network.DeletionTimestamp.IsZero() {
+		return r.finalize(ctx, network, cfg)
+	}
+	if !cfg.DryRun && !controllerutil.ContainsFinalizer(network, netv1.Finalizer) {
+		before := network.DeepCopy()
+		controllerutil.AddFinalizer(network, netv1.Finalizer)
+		if err := r.client.Patch(ctx, network, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	before := network.DeepCopy()
+	status := &network.Status.Status
+	generation := network.Generation
+	refuse := func(reason, message string) (ctrl.Result, error) {
+		netapi.Refuse(status, generation, reason, message)
+		return ctrl.Result{RequeueAfter: refusedRequeue}, netapi.Publish(ctx, r.client, network, before)
+	}
+
+	name := netapi.OVNName(network, network.Status.OVNName, netv1.RecordName)
+	if name == util.DefaultVpc {
+		return refuse(netv1.ReasonConflict, name+" is the router of the cluster")
+	}
+	holder, err := r.holder(ctx, network, name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if holder != "" {
+		return refuse(netv1.ReasonConflict, fmt.Sprintf("the Network %s holds the router %s", holder, name))
+	}
+	record := &fabricv1.Vpc{}
+	exists := true
+	if err := r.live.Get(ctx, types.NamespacedName{Name: name}, record); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+		exists = false
+	}
+	if exists && takenByOther(record, network) {
+		return refuse(netv1.ReasonConflict, fmt.Sprintf("the Vpc record %s belongs to another object", name))
+	}
+
+	// A live router keeps working when a range becomes reserved.
+	breach := r.rangeBreach(network, cfg)
+	if breach != nil && !exists {
+		return refuse(breach.Reason, breach.Message)
+	}
+
+	// A contributor names rows after the router, which a new status does not hold yet.
+	named := network.DeepCopy()
+	named.Status.OVNName = name
+	parts, err := r.contributions(ctx, named)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	external, err := r.external(ctx, network, name, cfg)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	switches, err := r.switches(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	in := routerInput{
+		spec: network.Spec, current: record.Spec, wanted: external.wanted,
+		detach: external.detach, switches: switches, parts: parts,
+	}
+	usesBGP := slices.ContainsFunc(external.wanted, func(c carrier) bool { return c.bgp })
+	in.vrf, err = r.vrfID(ctx, network, record, cfg, usesBGP)
+	if refusal, ok := errors.AsType[*problem](err); ok {
+		return refuse(refusal.Reason, refusal.Message)
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	wanted := planRouter(in)
+
+	network.Status.OVNName = name
+	// A dry run pins no new VRF id.
+	if !cfg.DryRun || in.vrf == recordedVRF(record) {
+		network.Status.VRFID = int32(in.vrf) // #nosec G115 -- the range ends at 9999
+	}
+	network.Status.Egress = egressMode(network.Spec, parts)
+	network.Status.DedicatedSources = external.dedicated
+	if network.Status.Subnets, err = r.subnets(ctx, network); err != nil {
+		return ctrl.Result{}, err
+	}
+	switch {
+	case breach != nil:
+		netapi.Refuse(status, generation, breach.Reason, breach.Message)
+	case external.invalid != nil:
+		netapi.Refuse(status, generation, external.invalid.Reason, external.invalid.Message)
+	default:
+		netapi.Accept(status, generation)
+	}
+
+	// A refusal already says why the object is not Ready.
+	accepted := meta.IsStatusConditionTrue(status.Conditions, netv1.ConditionAccepted)
+	result := ctrl.Result{}
+	if cfg.DryRun {
+		result.RequeueAfter = dryRunRequeue
+		message := "dry run: the Vpc record needs no change"
+		if changed := changedFields(record.Spec, wanted); !exists {
+			message = "dry run: the Vpc record " + name + " would be created"
+		} else if len(changed) != 0 {
+			message = "dry run: the Vpc record would change in " + strings.Join(changed, ", ")
+		}
+		klog.Infof("network %s: %s", req, message)
+		if accepted {
+			netapi.NotReady(status, generation, netv1.ReasonNotProgrammed, message)
+		}
+	} else {
+		applied, err := r.apply(ctx, network, name, wanted)
+		if errors.Is(err, netapi.ErrRecordTaken) {
+			network.Status = before.DeepCopy().Status
+			return refuse(netv1.ReasonConflict, err.Error())
+		}
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		missing, err := r.observe(ctx, network, applied)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if pending := external.pending; pending != nil {
+			missing = pending.Message
+		}
+		switch {
+		case missing != "" && accepted:
+			result.RequeueAfter = pendingRequeue
+			netapi.NotReady(status, generation, netv1.ReasonPending, missing)
+		case missing != "":
+			result.RequeueAfter = refusedRequeue
+		case accepted:
+			netapi.Ready(status, generation)
+		}
+	}
+	return result, netapi.Publish(ctx, r.client, network, before)
+}
+
+func takenByOther(record *fabricv1.Vpc, network *netv1.Network) bool {
+	labels := record.Labels
+	return labels[netv1.LabelOwnerUID] != "" && (labels[netv1.LabelOwnerKind] != recordKindNetwork ||
+		labels[netv1.LabelOwnerNamespace] != network.Namespace || labels[netv1.LabelOwnerName] != network.Name)
+}
+
+func ownerOf(network *netv1.Network) netapi.Owner {
+	return netapi.Owner{Kind: recordKindNetwork, Namespace: network.Namespace, Name: network.Name, UID: network.UID}
+}
+
+// holder names another Network that has the router of this name before this one: the one
+// with it in its status, else the older one.
+func (r *reconciler) holder(ctx context.Context, network *netv1.Network, name string) (string, error) {
+	mine := network.Status.OVNName == name
+	// Only a first claim of a name has to see what the cache may not hold yet.
+	reader := r.live
+	if mine {
+		reader = r.client
+	}
+	var all netv1.NetworkList
+	if err := reader.List(ctx, &all); err != nil {
+		return "", err
+	}
+	for i := range all.Items {
+		other := &all.Items[i]
+		if other.UID == network.UID || netapi.OVNName(other, other.Status.OVNName, netv1.RecordName) != name {
+			continue
+		}
+		theirs := other.Status.OVNName == name
+		if theirs && !mine || theirs == mine && netapi.Older(other, network) {
+			return other.Namespace + "/" + other.Name, nil
+		}
+	}
+	return "", nil
+}
+
+func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *problem {
+	policy := rangepolicy.Policy{}
+	for _, cidr := range cfg.ReservedCIDRs {
+		if prefix, err := netip.ParsePrefix(cidr); err == nil {
+			policy.Reserved = append(policy.Reserved, prefix)
+		}
+	}
+	for _, cidr := range network.Spec.CIDRs {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return &problem{Reason: netv1.ReasonInvalid, Message: cidr + " is not a CIDR"}
+		}
+		if refusal := r.checkRange(prefix, policy, nil); refusal != nil {
+			return refusal
+		}
+	}
+	return nil
+}
+
+func (r *reconciler) contributions(ctx context.Context, network *netv1.Network) ([]netapi.RouterParts, error) {
+	var parts []netapi.RouterParts
+	for _, c := range netapi.Contributions() {
+		// A record that misses a part would lose its rows, so nothing is written then.
+		part, err := c.Parts(ctx, r.client, network)
+		if err != nil {
+			return nil, fmt.Errorf("contributor %s: %w", c.Name, err)
+		}
+		parts = append(parts, part)
+	}
+	return parts, nil
+}
+
+type externalPlan struct {
+	wanted    []carrier
+	detach    map[string]bool
+	dedicated []string
+	invalid   *problem // of externalNetworkRefs
+	pending   *problem // an ExternalNetwork that is not programmed yet
+}
+
+func (r *reconciler) external(ctx context.Context, network *netv1.Network, record string, cfg netapi.Config) (externalPlan, error) {
+	var list netv1.ExternalNetworkList
+	if err := r.client.List(ctx, &list); err != nil {
+		return externalPlan{}, err
+	}
+	byName := map[string]*netv1.ExternalNetwork{}
+	var fallback *netv1.ExternalNetwork
+	for i := range list.Items {
+		n := &list.Items[i]
+		byName[n.Name] = n
+		if n.Spec.Default && addressPurpose(n) && (fallback == nil || netapi.Older(n, fallback)) {
+			fallback = n
+		}
+	}
+	reader := needReader{Reader: r.client, network: network, record: record, platform: cfg.PlatformNamespaces}
+	if fallback != nil {
+		reader.fallback = fallback.Name
+	}
+	used, err := reader.needsOf(ctx)
+	if err != nil {
+		return externalPlan{}, err
+	}
+	out := externalPlan{dedicated: used.dedicated}
+
+	refs := len(network.Spec.ExternalNetworkRefs) != 0
+	names := used.externalNetworks
+	if refs {
+		names = nil
+		for _, ref := range network.Spec.ExternalNetworkRefs {
+			names = append(names, ref.Name)
+		}
+	}
+	for _, name := range names {
+		c, refusal, err := r.carrier(ctx, network, byName, name)
+		if err != nil {
+			return externalPlan{}, err
+		}
+		switch {
+		case refusal == nil:
+			out.wanted = append(out.wanted, c)
+		case refusal.Reason == netv1.ReasonPending:
+			out.pending = refusal
+		case refs:
+			out.invalid = refusal
+		}
+	}
+	// Nothing is detached while a carrier is unknown: it may be an attached one.
+	if refs && out.pending == nil && out.invalid == nil {
+		out.detach = map[string]bool{}
+		for i := range list.Items {
+			n := &list.Items[i]
+			if n.Spec.Purpose != netv1.PurposeSharedServices && n.Status.OVNName != "" &&
+				!slices.ContainsFunc(out.wanted, func(c carrier) bool { return c.record == n.Status.OVNName }) {
+				out.detach[n.Status.OVNName] = true
+			}
+		}
+	}
+	return out, nil
+}
+
+func addressPurpose(n *netv1.ExternalNetwork) bool {
+	return n.Spec.Purpose == "" || n.Spec.Purpose == netv1.PurposeAddresses
+}
+
+func (r *reconciler) carrier(ctx context.Context, network *netv1.Network, byName map[string]*netv1.ExternalNetwork, name string) (carrier, *problem, error) {
+	n := byName[name]
+	if n == nil {
+		return carrier{}, &problem{Reason: netv1.ReasonRefNotFound, Message: "there is no ExternalNetwork " + name}, nil
+	}
+	if !addressPurpose(n) {
+		return carrier{}, &problem{Reason: netv1.ReasonInvalid, Message: fmt.Sprintf("the ExternalNetwork %s has the purpose %s", name, n.Spec.Purpose)}, nil
+	}
+	permitted, err := netapi.Permitted(ctx, r.client, "", n.Spec.AllowedNamespaces, network.Namespace)
+	if err != nil {
+		return carrier{}, nil, err
+	}
+	if !permitted {
+		return carrier{}, &problem{Reason: netv1.ReasonNotPermitted, Message: fmt.Sprintf("the ExternalNetwork %s does not allow the namespace %s", name, network.Namespace)}, nil
+	}
+	port, bgp := n, n.Spec.Announce == netv1.AnnounceBGP
+	if bgp && n.Spec.BGPTransitRef != nil {
+		if port = byName[n.Spec.BGPTransitRef.Name]; port == nil {
+			return carrier{}, &problem{Reason: netv1.ReasonPending, Message: "there is no transit ExternalNetwork " + n.Spec.BGPTransitRef.Name}, nil
+		}
+	}
+	if port.Status.OVNName == "" {
+		return carrier{}, &problem{Reason: netv1.ReasonPending, Message: fmt.Sprintf("the ExternalNetwork %s is not programmed yet", port.Name)}, nil
+	}
+	return carrier{record: port.Status.OVNName, gateways: port.Spec.Gateways, bgp: bgp}, nil, nil
+}
+
+// switches are the ranges of the Subnet records.
+func (r *reconciler) switches(ctx context.Context) (map[string]string, error) {
+	var list fabricv1.SubnetList
+	if err := r.client.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(list.Items))
+	for _, s := range list.Items {
+		out[s.Name] = s.Spec.CIDRBlock
+	}
+	return out, nil
+}
+
+// vrfID returns the VRF of the router, or 0 when it needs none. A value in the status
+// never changes, and the record of an adopted router brings its own.
+func (r *reconciler) vrfID(ctx context.Context, network *netv1.Network, record *fabricv1.Vpc, cfg netapi.Config, bgp bool) (uint32, error) {
+	held := uint32(network.Status.VRFID) // #nosec G115 -- never negative
+	id := held
+	if id == 0 {
+		id = recordedVRF(record)
+	}
+	if !bgp {
+		return id, nil
+	}
+
+	used := map[uint32]bool{}
+	for _, reserved := range cfg.ReservedVRFs {
+		used[reserved] = true
+	}
+	// Only a new id has to see what the cache may not hold yet.
+	reader := r.live
+	if held != 0 {
+		reader = r.client
+	}
+	var networks netv1.NetworkList
+	var records fabricv1.VpcList
+	if err := errors.Join(reader.List(ctx, &networks), reader.List(ctx, &records)); err != nil {
+		return 0, err
+	}
+	for i := range networks.Items {
+		other := &networks.Items[i]
+		if other.UID == network.UID || other.Status.VRFID == 0 {
+			continue
+		}
+		taken := uint32(other.Status.VRFID) // #nosec G115 -- never negative
+		used[taken] = true
+		if taken == id && (held == 0 || netapi.Older(other, network)) {
+			return 0, &problem{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("the Network %s/%s holds the VRF id %d", other.Namespace, other.Name, id)}
+		}
+	}
+	for _, other := range records.Items {
+		if dr := other.Spec.DynamicRouting; other.Name != record.Name && dr.IsEnabled() {
+			used[dr.VrfID] = true
+		}
+	}
+	if id != 0 {
+		return id, nil
+	}
+	return r.vrf(cfg.VRFFirst, cfg.VRFLast, used)
+}
+
+func recordedVRF(record *fabricv1.Vpc) uint32 {
+	if dr := record.Spec.DynamicRouting; dr.IsEnabled() {
+		return dr.VrfID
+	}
+	return 0
+}
+
+func (r *reconciler) apply(ctx context.Context, network *netv1.Network, name string, wanted fabricv1.VpcSpec) (*fabricv1.Vpc, error) {
+	record := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: *wanted.DeepCopy()}
+	if err := netapi.ApplyRecord(ctx, r.client, ownerOf(network), record); err != nil {
+		return nil, err
+	}
+	applied := &fabricv1.Vpc{}
+	if err := r.live.Get(ctx, types.NamespacedName{Name: name}, applied); err != nil {
+		return nil, err
+	}
+	// Apply leaves a field that an earlier writer of an adopted record set too.
+	stale := map[string]any{}
+	set := changedFields(fabricv1.VpcSpec{}, wanted)
+	for _, field := range changedFields(applied.Spec, wanted) {
+		if !slices.Contains(set, field) {
+			stale[field] = nil
+		}
+	}
+	if len(stale) == 0 {
+		return applied, nil
+	}
+	patch, err := json.Marshal(map[string]any{"spec": stale})
+	if err != nil {
+		return nil, err
+	}
+	return applied, r.client.Patch(ctx, applied, client.RawPatch(types.MergePatchType, patch), client.FieldOwner(netapi.FieldOwner))
+}
+
+// observe reads the router ports and says what the engine has not done yet.
+func (r *reconciler) observe(ctx context.Context, network *netv1.Network, record *fabricv1.Vpc) (string, error) {
+	var list netv1.ExternalNetworkList
+	if err := r.client.List(ctx, &list); err != nil {
+		return "", err
+	}
+	subnets := record.Spec.ExtraExternalSubnets
+	if record.Spec.EnableExternal && len(subnets) == 0 {
+		subnets = []string{engineExternalSubnet}
+	}
+	missing := ""
+	var addresses []netv1.ExternalAddress
+	for _, subnet := range subnets {
+		externalNetwork := subnet
+		if i := slices.IndexFunc(list.Items, func(n netv1.ExternalNetwork) bool { return n.Status.OVNName == subnet }); i >= 0 {
+			externalNetwork = list.Items[i].Name
+		}
+		port, err := r.deps.NB.GetLogicalRouterPort(record.Name+"-"+subnet, true)
+		if err != nil {
+			return "", err
+		}
+		if port == nil {
+			missing = "waiting for the router port on " + externalNetwork
+			continue
+		}
+		for _, value := range port.Networks {
+			address, _, _ := strings.Cut(value, "/")
+			addresses = append(addresses, netv1.ExternalAddress{ExternalNetwork: externalNetwork, Address: address, MAC: port.MAC})
+		}
+	}
+	network.Status.ExternalAddresses = addresses
+	if !record.Status.Standby {
+		return "waiting for Fabric to program the router", nil
+	}
+	return missing, nil
+}
+
+func networkOf(s *netv1.Subnet) types.NamespacedName {
+	namespace := s.Spec.NetworkRef.Namespace
+	if namespace == "" {
+		namespace = s.Namespace
+	}
+	return types.NamespacedName{Namespace: namespace, Name: s.Spec.NetworkRef.Name}
+}
+
+// permittedSubnets are the Subnets that name the Network and may be in it.
+func (r *reconciler) permittedSubnets(ctx context.Context, network *netv1.Network) ([]netv1.Subnet, error) {
+	var list netv1.SubnetList
+	if err := r.client.List(ctx, &list); err != nil {
+		return nil, err
+	}
+	var out []netv1.Subnet
+	for _, s := range list.Items {
+		if networkOf(&s) != client.ObjectKeyFromObject(network) {
+			continue
+		}
+		permitted, err := netapi.Permitted(ctx, r.client, network.Namespace, network.Spec.AllowedNamespaces, s.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		if permitted {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b netv1.Subnet) int {
+		return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
+	})
+	return out, nil
+}
+
+func (r *reconciler) subnets(ctx context.Context, network *netv1.Network) ([]netv1.NetworkSubnet, error) {
+	subnets, err := r.permittedSubnets(ctx, network)
+	if err != nil {
+		return nil, err
+	}
+	var out []netv1.NetworkSubnet
+	for _, s := range subnets {
+		if meta.IsStatusConditionFalse(s.Status.Conditions, netv1.ConditionAccepted) {
+			continue
+		}
+		for _, cidr := range s.Spec.CIDRs {
+			out = append(out, netv1.NetworkSubnet{Namespace: s.Namespace, Name: s.Name, CIDR: cidr})
+		}
+	}
+	return out, nil
+}
+
+// finalize removes the record once no Subnet uses the router.
+func (r *reconciler) finalize(ctx context.Context, network *netv1.Network, cfg netapi.Config) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(network, netv1.Finalizer) {
+		return ctrl.Result{}, nil
+	}
+	before := network.DeepCopy()
+	wait := func(message string) (ctrl.Result, error) {
+		netapi.NotReady(&network.Status.Status, network.Generation, netv1.ReasonInUse, message)
+		return ctrl.Result{RequeueAfter: pendingRequeue}, netapi.Publish(ctx, r.client, network, before)
+	}
+	subnets, err := r.permittedSubnets(ctx, network)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(subnets) != 0 {
+		var names []string
+		for _, s := range subnets[:min(len(subnets), remainingShown)] {
+			names = append(names, s.Namespace+"/"+s.Name)
+		}
+		return wait(fmt.Sprintf("%d subnets remain: %s", len(subnets), strings.Join(names, ", ")))
+	}
+	// The shared services attachment has a port on the router.
+	if controllerutil.ContainsFinalizer(network, netv1.FinalizerSharedServices) {
+		return wait("waiting for the shared services attachment to be removed")
+	}
+	if cfg.DryRun {
+		return wait("dry run: the Vpc record stays")
+	}
+	name := netapi.OVNName(network, network.Status.OVNName, netv1.RecordName)
+	record := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if err := netapi.DeleteRecord(ctx, r.client, ownerOf(network), record); err != nil {
+		return ctrl.Result{}, err
+	}
+	switch err := r.live.Get(ctx, types.NamespacedName{Name: name}, record); {
+	case client.IgnoreNotFound(err) != nil:
+		return ctrl.Result{}, err
+	case err == nil && record.Labels[netv1.LabelOwnerUID] == string(network.UID):
+		return wait("waiting for Fabric to delete the router " + name)
+	}
+	controllerutil.RemoveFinalizer(network, netv1.Finalizer)
+	err = r.client.Patch(ctx, network, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	return ctrl.Result{}, client.IgnoreNotFound(err)
+}
