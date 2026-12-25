@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "targetBindingVersion": 1,
-  "expectedRunnerJobs": 72,
+  "expectedRunnerJobs": 73,
   "forceFull": false,
   "fullThreshold": 3,
   "productionPrefixes": ["cmd/", "pkg/", "versions/"],
@@ -91,6 +91,12 @@
       "groups": ["bgp-routing"],
       "owner": "networking-e2e",
       "reason": "VPC dynamic routing control plane and end-to-end coverage"
+    },
+    {
+      "patterns": ["test/e2e/network/**", "api/**"],
+      "groups": ["network-api"],
+      "owner": "networking-e2e",
+      "reason": "public network API types and their end-to-end suite"
     },
     {
       "patterns": ["test/e2e/multus/**", "test/e2e/non-primary-cni/**", "yamls/cilium-chaining.yaml"],
@@ -226,6 +232,11 @@
       "jobs": [
         {"id": "fabric-ic-conformance-e2e", "matrix": {"ip-family": ["ipv4", "ipv6", "dual"]}},
         {"id": "fabric-submariner-conformance-e2e"}
+      ]
+    },
+    "network-api": {
+      "jobs": [
+        {"id": "fabric-network-e2e"}
       ]
     },
     "nat-egress": {

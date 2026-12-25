@@ -196,7 +196,8 @@ install-chart:
 		--set networking.enableSsl=$(or $(ENABLE_SSL),false) \
 		$(HELM_OVN_DB_TLS_ARGS) \
 		--set cni.nonPrimaryCNI=$(or $(ENABLE_NON_PRIMARY_CNI),false) \
-		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01)
+		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01) \
+		$(HELM_EXTRA_ARGS)
 
 .PHONY: upgrade-chart
 upgrade-chart:

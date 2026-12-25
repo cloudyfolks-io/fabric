@@ -4259,6 +4259,126 @@ jobs:
           name: dns-zone-e2e-ko-log
           path: dns-zone-e2e-ko-log.tar.gz
 
+  fabric-network-e2e:
+    name: Fabric Network E2E
+    if: contains(fromJSON(needs.e2e-selection.outputs.executionJobIds || '[]'), 'fabric-network-e2e')
+    needs:
+      - e2e-selection
+      - build-fabric
+      - build-e2e-binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.headSHA || github.sha }}
+          persist-credentials: false
+
+      - *checkout-producer-source
+
+      - uses: actions/setup-go@v7
+        id: setup-go
+        env: *base-go-environment
+        with:
+          go-version-file: ${{ env.E2E_DIR }}/go.mod
+          check-latest: true
+          cache: false
+
+      - name: Export Go full version
+        run: echo "GO_VERSION=${{ steps.setup-go.outputs.go-version }}" >> "$GITHUB_ENV"
+
+      - *restore-e2e-binaries
+      - name: Go cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
+            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
+
+      - name: Install kind
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          install_only: true
+
+      - name: Download image
+        uses: actions/download-artifact@v8
+        with:
+          name: fabric
+
+      - name: Load image
+        run: docker load --input fabric.tar
+
+      - name: Create kind cluster
+        run: |
+          pipx install jinjanator
+          make kind-init-ipv4
+
+      - name: Install fabric
+        id: install
+        env:
+          HELM_EXTRA_ARGS: >-
+            --set api.lockRecords=true
+            --set features.enableOvnLbSvc=true
+            --set frr.enabled=true
+        run: make kind-install-chart
+
+      - name: Load the vrf kernel module
+        run: |
+          sudo modprobe vrf || {
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe vrf
+          }
+
+      - name: Run E2E
+        id: e2e
+        working-directory: ${{ env.E2E_DIR }}
+        env:
+          GOWORK: 'off'
+          E2E_BRANCH: ${{ needs.e2e-selection.outputs.baseRef }}
+        run: make fabric-network-e2e
+
+      - name: Collect k8s events
+        if: failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure')
+        run: |
+          kubectl get events -A -o yaml > fabric-network-e2e-events.yaml
+          tar zcf fabric-network-e2e-events.tar.gz fabric-network-e2e-events.yaml
+
+      - name: Upload k8s events
+        uses: actions/upload-artifact@v7
+        if: failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure')
+        with:
+          name: fabric-network-e2e-events
+          path: fabric-network-e2e-events.tar.gz
+
+      - name: Check fabric pod restarts
+        id: check-restarts
+        if: ${{ success() || (failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure')) }}
+        run: make check-fabric-pod-restarts
+
+      - name: kubectl ko log
+        if: failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
+        run: |
+          make kubectl-ko-log
+          mv kubectl-ko-log.tar.gz fabric-network-e2e-ko-log.tar.gz
+
+      - name: upload kubectl ko log
+        uses: actions/upload-artifact@v7
+        if: failure() && (steps.install.conclusion == 'failure' || steps.e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
+        with:
+          name: fabric-network-e2e-ko-log
+          path: fabric-network-e2e-ko-log.tar.gz
+
+      - name: Cleanup
+        run: timeout -k 10 180 sh -x dist/images/cleanup.sh
 
   e2e-executor-result:
     name: x86 E2E Executor Result
@@ -4281,6 +4401,7 @@ jobs:
       - fabric-ic-conformance-e2e
       - fabric-ipsec-cert-mgr-e2e
       - fabric-ipsec-e2e
+      - fabric-network-e2e
       - fabric-submariner-conformance-e2e
       - fabric-underlay-metallb-e2e
       - multus-conformance-e2e

@@ -32,7 +32,7 @@ gh api "$repo/git/trees/$tree?recursive=1" | jq -e --arg tree "$tree" '
     "hack/e2e_invalidate.py": "59177329f50af0a2c26cf8b34c67ed2f3fa77a86",
     "hack/e2e_target_history.py": "97b52afe0dfb2c9d13f5d505f4d3c0efe8f485ee",
     "hack/e2e_control.py": "9b58f6986f5a42132bdb2c638d5233edff908da6",
-    "hack/e2e_selector.py": "13923dd4c4c9f7e0127a7700da851af0f589fbcf"
+    "hack/e2e_selector.py": "260235574d95800b23f48a4c9a890fb7842a6337"
   } as $qualified |
   .sha == $tree and .truncated == false and
   all(.tree[].path; shadows_import | not) and
