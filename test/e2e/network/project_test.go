@@ -178,6 +178,10 @@ var _ = framework.SerialDescribe("[group:network] a project of a platform", func
 			noRoute(fromPod(from), projectAddress(workload, util.IPAddressAnnotation), podPort)
 		}
 
+		ginkgo.By("Not reaching the platform from a workload pod")
+		noRoute(fromPod(workload), service.Spec.ClusterIP, podPort)
+		noRoute(fromPod(workload), server.Status.PodIP, podPort)
+
 		ginkgo.By("Reaching a service of the platform by the management routes of a managed pod")
 		answer := curlFrom(fromPod(managed), service.Spec.ClusterIP, podPort, "clientip")
 		gomega.Expect(clientAddress(answer)).To(gomega.Equal(projectAddress(managed, util.IPAddressAnnotation)))
