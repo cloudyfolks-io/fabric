@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	gatewayv1 "github.com/cloudyfolks-io/fabric/pkg/apis/gateway/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/infra"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/ir"
@@ -63,7 +64,7 @@ func (r *reconciler) setup(mgr ctrl.Manager) error {
 	for _, obj := range []client.Object{
 		&gwv1.GatewayClass{}, &gwv1.Gateway{}, &gwv1.ListenerSet{}, &gwv1.HTTPRoute{}, &gwv1.ReferenceGrant{},
 		&gwv1.BackendTLSPolicy{}, &gatewayv1.RoutePolicy{}, &corev1.Namespace{}, &corev1.Service{}, &corev1.Secret{},
-		&discoveryv1.EndpointSlice{},
+		&discoveryv1.EndpointSlice{}, &fabricv1.IP{},
 	} {
 		b = b.Watches(obj, changed)
 	}

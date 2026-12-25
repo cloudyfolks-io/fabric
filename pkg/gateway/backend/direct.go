@@ -2,9 +2,12 @@
 package backend
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -14,8 +17,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/translate"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // Direct resolves backends of the default VPC, whose pod addresses Envoy reaches itself.
@@ -171,8 +177,35 @@ func (d *Direct) permitted(ctx context.Context, namespace string, address netip.
 		}
 		return false, "a pod uses the host network", nil
 	}
-	if router, _, _, ok := netapi.Attachment(pod); !ok || router != d.Router {
-		return false, "a pod is not in the default VPC", nil
+	ok, err := d.inRouter(ctx, pod, address)
+	if err != nil || !ok {
+		return false, "a pod is not in the default VPC", err
 	}
 	return true, "", nil
+}
+
+// inRouter says whether the address is the one that the pod has in the VPC of Envoy. The
+// VPCs may use the same ranges and whoever may patch a pod writes its annotations, so this
+// comes from the records, which only Fabric writes.
+func (d *Direct) inRouter(ctx context.Context, pod *corev1.Pod, address netip.Addr) (bool, error) {
+	name := cmp.Or(pod.Annotations[fmt.Sprintf(util.VMAnnotationTemplate, util.OvnProvider)], pod.Name)
+	ip := &fabricv1.IP{}
+	if err := d.Reader.Get(ctx, types.NamespacedName{Name: ovs.PodNameToPortName(name, pod.Namespace, util.OvnProvider)}, ip); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	// Names with dots can make the port name of another namespace.
+	if ip.Spec.Namespace != pod.Namespace || ip.Spec.PodName != name {
+		return false, nil
+	}
+	if !slices.ContainsFunc(strings.Split(ip.Spec.IPAddress, ","), func(v string) bool {
+		got, err := netip.ParseAddr(v)
+		return err == nil && got == address
+	}) {
+		return false, nil
+	}
+	subnet := &fabricv1.Subnet{}
+	if err := d.Reader.Get(ctx, types.NamespacedName{Name: ip.Spec.Subnet}, subnet); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return subnet.Spec.Vpc == d.Router, nil
 }

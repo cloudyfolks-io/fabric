@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/ir"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/pki"
@@ -205,7 +206,12 @@ func TestController(t *testing.T) {
 		}},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
 	}
-	api.Create(t, pod)
+	api.Create(t, pod,
+		&fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "ovn-default"}, Spec: fabricv1.SubnetSpec{Vpc: util.DefaultVpc, CIDRBlock: "10.16.0.0/16", Gateway: "10.16.0.1"}},
+		&fabricv1.IP{ObjectMeta: metav1.ObjectMeta{Name: "web-0." + ns}, Spec: fabricv1.IPSpec{
+			PodName: "web-0", Namespace: ns, Subnet: "ovn-default", IPAddress: "10.16.0.5", V4IPAddress: "10.16.0.5", MacAddress: "02:00:00:00:00:05",
+		}},
+	)
 	pod.Status.PodIPs = []corev1.PodIP{{IP: "10.16.0.5"}}
 	require.NoError(t, api.Client.Status().Update(ctx, pod))
 	api.Create(t,

@@ -1,19 +1,23 @@
 package backend
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/gateway/translate"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -25,6 +29,42 @@ func pod(ns, name, ip, router string) *corev1.Pod {
 		}},
 		Status: corev1.PodStatus{PodIPs: []corev1.PodIP{{IP: ip}}},
 	}
+}
+
+// withRecords adds the records that Fabric keeps for the pods: their address, on a switch
+// of the router that they were made for.
+func withRecords(objs []client.Object) []client.Object {
+	out := slices.Clone(objs)
+	switches := map[string]bool{}
+	for _, o := range objs {
+		p, ok := o.(*corev1.Pod)
+		if !ok {
+			continue
+		}
+		router := cmp.Or(p.Annotations[madeFor], p.Annotations[util.LogicalRouterAnnotation])
+		if router == "" {
+			continue
+		}
+		if !switches[router] {
+			switches[router] = true
+			out = append(out, &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "sw-" + router}, Spec: fabricv1.SubnetSpec{Vpc: router}})
+		}
+		out = append(out, &fabricv1.IP{
+			ObjectMeta: metav1.ObjectMeta{Name: p.Name + "." + p.Namespace},
+			Spec:       fabricv1.IPSpec{PodName: p.Name, Namespace: p.Namespace, Subnet: "sw-" + router, IPAddress: p.Status.PodIPs[0].IP},
+		})
+	}
+	return out
+}
+
+// madeFor is the router of the records of a pod whose annotation names another one.
+const madeFor = "test/router-of-the-records"
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s, err := netapi.NewScheme()
+	require.NoError(t, err)
+	return s
 }
 
 func service(ns, name string) *corev1.Service {
@@ -53,7 +93,7 @@ func slice(ns, svc string, port int32, endpoints ...discoveryv1.Endpoint) *disco
 
 func resolve(t *testing.T, ns, svc string, port int32, objs ...client.Object) ([]netip.AddrPort, string) {
 	t.Helper()
-	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objs...).Build()
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(withRecords(objs)...).Build()
 	d := &Direct{Reader: c, Router: "ovn-cluster", PlatformNamespaces: func() []string { return []string{"kube-system"} }}
 	key := translate.BackendKey{Namespace: ns, Service: svc, Port: port}
 	require.NoError(t, d.Sync(context.Background(), []translate.BackendKey{key}))
@@ -158,9 +198,32 @@ func TestDirect(t *testing.T) {
 		require.Equal(t, "UnsupportedValue", reason)
 	})
 
+	// The VPCs use the same ranges, and whoever may patch a pod writes its annotations.
+	t.Run("a pod of another router stays unreachable when its annotation names the default one", func(t *testing.T) {
+		forged := pod("app", "vpc", "10.16.0.5", "ovn-cluster")
+		forged.Annotations[madeFor] = "vpc-a"
+		got, reason := resolve(t, "app", "web", 80, service("app", "web"), forged,
+			slice("app", "web", 8080, endpoint("10.16.0.5", "vpc")))
+		require.Equal(t, "UnsupportedValue", reason)
+		require.Empty(t, got)
+	})
+
+	t.Run("a pod whose status names another address than its record", func(t *testing.T) {
+		moved := pod("app", "good", "10.16.0.5", "ovn-cluster")
+		c := withRecords([]client.Object{service("app", "web"), moved, slice("app", "web", 8080, endpoint("10.16.0.99", "good"))})
+		moved.Status.PodIPs = []corev1.PodIP{{IP: "10.16.0.99"}}
+		client := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(c...).Build()
+		d := &Direct{Reader: client, Router: "ovn-cluster", PlatformNamespaces: func() []string { return nil }}
+		key := translate.BackendKey{Namespace: "app", Service: "web", Port: 80}
+		require.NoError(t, d.Sync(context.Background(), []translate.BackendKey{key}))
+		_, refusal := d.Endpoints(key)
+		require.NotNil(t, refusal)
+	})
+
 	t.Run("what is not wanted any more is gone", func(t *testing.T) {
-		c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(service("app", "web"), good,
-			slice("app", "web", 8080, endpoint("10.16.0.5", "good"))).Build()
+		c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(withRecords([]client.Object{
+			service("app", "web"), good, slice("app", "web", 8080, endpoint("10.16.0.5", "good")),
+		})...).Build()
 		d := &Direct{Reader: c, Router: "ovn-cluster", PlatformNamespaces: func() []string { return nil }}
 		key := translate.BackendKey{Namespace: "app", Service: "web", Port: 80}
 		require.NoError(t, d.Sync(context.Background(), []translate.BackendKey{key}))
