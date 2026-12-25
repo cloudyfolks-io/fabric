@@ -7,6 +7,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -75,11 +76,7 @@ func TestVpcAdvertisementsSkipTablesOwnedByAVrfDevice(t *testing.T) {
 	}
 }
 
-func TestAdvertisedSubnetNamesIncludeNatEipSubnets(t *testing.T) {
-	pools := []*fabricv1.LoadBalancerPool{
-		{ObjectMeta: metav1.ObjectMeta{Name: "pool-bgp"}, Spec: fabricv1.LoadBalancerPoolSpec{Subnet: "lb-pool", Announce: fabricv1.LoadBalancerPoolAnnounceBGP}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "pool-l2"}, Spec: fabricv1.LoadBalancerPoolSpec{Subnet: "external", Announce: fabricv1.LoadBalancerPoolAnnounceL2}},
-	}
+func TestAdvertisedSubnetNamesAreTheNatEipSubnets(t *testing.T) {
 	eips := []*fabricv1.OvnEip{
 		{ObjectMeta: metav1.ObjectMeta{Name: "eip-a"}, Spec: fabricv1.OvnEipSpec{Type: util.OvnEipTypeNAT, ExternalSubnet: "eip-pool"}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "eip-b"}, Spec: fabricv1.OvnEipSpec{Type: util.OvnEipTypeNAT, ExternalSubnet: "eip-pool"}},
@@ -87,21 +84,16 @@ func TestAdvertisedSubnetNamesIncludeNatEipSubnets(t *testing.T) {
 		lrpEip("vpc-a", "external", "10.0.0.21"),
 	}
 
-	got := advertisedSubnetNames(pools, eips)
+	got := advertisedSubnetNames(eips)
 
 	want := []string{"eip-pool", "lb-pool"}
 	if !slices.Equal(got, want) {
-		t.Errorf("expected the bgp pool subnet and the nat eip subnets once each, got %v", got)
+		t.Errorf("expected the nat eip subnets once each, got %v", got)
 	}
 }
 
 func TestHostRouteEntriesAreIPv4HostPrefixes(t *testing.T) {
-	subnets := []*fabricv1.Subnet{
-		{ObjectMeta: metav1.ObjectMeta{Name: "eip-pool"}, Spec: fabricv1.SubnetSpec{CIDRBlock: "203.0.113.0/24,fd00::/64"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "lb-pool"}, Spec: fabricv1.SubnetSpec{CIDRBlock: "198.51.100.0/24"}},
-	}
-
-	got := hostRouteEntries(subnets)
+	got := hostRouteEntries([]string{"203.0.113.0/24,fd00::/64", "198.51.100.0/24"})
 
 	want := []string{"198.51.100.0/24 ge 32 le 32", "203.0.113.0/24 ge 32 le 32"}
 	if !slices.Equal(got, want) {
@@ -185,5 +177,22 @@ func TestLrpAddressFromTheStatusOfTheVpc(t *testing.T) {
 	got, err = lrpAddress([]*fabricv1.OvnEip{lrpEip("vpc-b", "transit", "10.0.0.32")}, dynamicRoutingVpc("vpc-b", 1002, "transit"))
 	if err != nil || got != "10.0.0.32" {
 		t.Errorf("expected the address of the ovn-eip, got %q, %v", got, err)
+	}
+}
+
+func TestBgpExternalNetworkCIDRs(t *testing.T) {
+	network := func(announce string, cidrs ...string) netv1.ExternalNetwork {
+		return netv1.ExternalNetwork{Spec: netv1.ExternalNetworkSpec{Announce: announce, CIDRs: cidrs}}
+	}
+
+	got := bgpExternalNetworkCIDRs([]netv1.ExternalNetwork{
+		network(netv1.AnnounceBGP, "198.51.100.0/24", "fd00::/64"),
+		network(netv1.AnnounceL2, "192.0.2.0/24"),
+		network("", "203.0.113.0/24"),
+	})
+
+	want := []string{"198.51.100.0/24", "fd00::/64"}
+	if !slices.Equal(got, want) {
+		t.Errorf("expected the cidrs of the bgp networks, got %v", got)
 	}
 }

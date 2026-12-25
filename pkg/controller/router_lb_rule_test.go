@@ -392,7 +392,7 @@ func Test_setVpcLBHairpinSNATIP(t *testing.T) {
 			Return(&ovnnb.LoadBalancer{
 				Name: "vpc1-tcp-lb",
 				Vips: map[string]string{
-					"91.246.31.10:443": "10.3.1.11:443,10.3.1.12:443,10.3.1.13:443",
+					"203.0.113.10:443": "10.3.1.11:443,10.3.1.12:443,10.3.1.13:443",
 				},
 			}, nil)
 		fc.mockOvnClient.EXPECT().
@@ -414,7 +414,7 @@ func Test_setVpcLBHairpinSNATIP(t *testing.T) {
 			GetLoadBalancer("vpc1-tcp-lb", true).
 			Return(&ovnnb.LoadBalancer{
 				Name: "vpc1-tcp-lb",
-				Vips: map[string]string{"91.246.31.10:443": "10.9.1.11:443"},
+				Vips: map[string]string{"203.0.113.10:443": "10.9.1.11:443"},
 			}, nil)
 		fc.mockOvnClient.EXPECT().
 			SetLoadBalancerHairpinSNATIP("vpc1-tcp-lb", "").
@@ -796,7 +796,7 @@ func Test_handleAddOrUpdateRouterLBRule(t *testing.T) {
 		require.NoError(t, fc.fakeController.handleAddOrUpdateRouterLBRule("rlr1"))
 	})
 
-	t.Run("EIP from a bgp pool subnet needs no LRP when the VPC advertises lb", func(t *testing.T) {
+	t.Run("EIP from a bgp external network subnet needs no LRP when the VPC advertises lb", func(t *testing.T) {
 		rlr := makeRlr("rlr1", "eip1", "vpc1", []fabricv1.RouterLBRulePort{{Port: 80, Protocol: "TCP"}})
 		vpc := makeVpc("vpc1", "vpc1-tcp-lb")
 		vpc.Spec.EnableExternal = true
@@ -809,14 +809,11 @@ func Test_handleAddOrUpdateRouterLBRule(t *testing.T) {
 			RouterLBRules: []*fabricv1.RouterLBRule{rlr},
 			OvnEips:       []*fabricv1.OvnEip{makeEip("eip1", "10.0.0.1", util.OvnEipTypeNAT, "ipam-only")},
 			Vpcs:          []*fabricv1.Vpc{vpc},
-			LoadBalancerPools: []*fabricv1.LoadBalancerPool{{
-				ObjectMeta: metav1.ObjectMeta{Name: "pool-bgp"},
-				Spec:       fabricv1.LoadBalancerPoolSpec{Subnet: "ipam-only", Announce: fabricv1.LoadBalancerPoolAnnounceBGP},
-			}},
 		})
 		require.NoError(t, err)
 		fc.fakeController.config.EnableOvnLbSvc = true
 		fc.fakeController.config.EnableLb = true
+		fc.fakeController.externalNetworks = externalNetworkClient(t, bgpExternalNetwork("public-bgp", "ipam-only"))
 		fc.mockOvnClient.EXPECT().
 			LogicalRouterUpdateLoadBalancers(gomock.Any(), gomock.Any(), gomock.Any()).
 			Return(nil)
@@ -828,20 +825,17 @@ func Test_handleAddOrUpdateRouterLBRule(t *testing.T) {
 		require.NoError(t, fc.fakeController.handleAddOrUpdateRouterLBRule("rlr1"))
 	})
 
-	t.Run("EIP from a bgp pool subnet returns error when the VPC does not advertise lb", func(t *testing.T) {
+	t.Run("EIP from a bgp external network subnet returns error when the VPC does not advertise lb", func(t *testing.T) {
 		rlr := makeRlr("rlr1", "eip1", "vpc1", []fabricv1.RouterLBRulePort{{Port: 80, Protocol: "TCP"}})
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 			RouterLBRules: []*fabricv1.RouterLBRule{rlr},
 			OvnEips:       []*fabricv1.OvnEip{makeEip("eip1", "10.0.0.1", util.OvnEipTypeNAT, "ipam-only")},
 			Vpcs:          []*fabricv1.Vpc{makeVpc("vpc1", "vpc1-tcp-lb")},
-			LoadBalancerPools: []*fabricv1.LoadBalancerPool{{
-				ObjectMeta: metav1.ObjectMeta{Name: "pool-bgp"},
-				Spec:       fabricv1.LoadBalancerPoolSpec{Subnet: "ipam-only", Announce: fabricv1.LoadBalancerPoolAnnounceBGP},
-			}},
 		})
 		require.NoError(t, err)
 		fc.fakeController.config.EnableOvnLbSvc = true
 		fc.fakeController.config.EnableLb = true
+		fc.fakeController.externalNetworks = externalNetworkClient(t, bgpExternalNetwork("public-bgp", "ipam-only"))
 
 		err = fc.fakeController.handleAddOrUpdateRouterLBRule("rlr1")
 		require.Error(t, err)

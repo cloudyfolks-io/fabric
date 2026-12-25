@@ -28,6 +28,7 @@ import (
 	fabricinformerfactory "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions"
 	fabricinformer "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions/fabric/v1"
 	ovnipam "github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -36,7 +37,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "failed to set KUBE_FEATURE_WatchListClient: %v\n", err)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	netapitest.Main(m)
 }
 
 type fakeControllerInformers struct {
@@ -73,7 +74,6 @@ type FakeControllerOptions struct {
 	Vpcs               []*fabricv1.Vpc
 	RouterLBRules      []*fabricv1.RouterLBRule
 	LoadBalancers      []*fabricv1.LoadBalancer
-	LoadBalancerPools  []*fabricv1.LoadBalancerPool
 	OvnEips            []*fabricv1.OvnEip
 	OvnDnatRules       []*fabricv1.OvnDnatRule
 	OvnFipRules        []*fabricv1.OvnFip
@@ -196,14 +196,6 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 			return nil, err
 		}
 	}
-	for _, pool := range opts.LoadBalancerPools {
-		_, err := fabricClient.FabricV1().LoadBalancerPools().Create(
-			context.Background(), pool, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
 	for _, eip := range opts.OvnEips {
 		_, err := fabricClient.FabricV1().OvnEips().Create(
 			context.Background(), eip, metav1.CreateOptions{},
@@ -274,7 +266,6 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	routerLBRuleInformer := fabricInformerFactory.Fabric().V1().RouterLBRules()
 	loadBalancerInformer := fabricInformerFactory.Fabric().V1().LoadBalancers()
 	switchLBRuleInformer := fabricInformerFactory.Fabric().V1().SwitchLBRules()
-	loadBalancerPoolInformer := fabricInformerFactory.Fabric().V1().LoadBalancerPools()
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
 	vipInformer := fabricInformerFactory.Fabric().V1().Vips()
 	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
@@ -319,8 +310,6 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		loadBalancerSynced:        alwaysReady,
 		switchLBRuleLister:        switchLBRuleInformer.Lister(),
 		switchLBRuleSynced:        alwaysReady,
-		loadBalancerPoolLister:    loadBalancerPoolInformer.Lister(),
-		loadBalancerPoolSynced:    alwaysReady,
 		dnsZoneLister:             dnsZoneInformer.Lister(),
 		dnsZoneSynced:             alwaysReady,
 		dnsZoneKeyMutex:           keymutex.NewHashed(0),

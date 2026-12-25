@@ -513,10 +513,14 @@ func (c *Controller) InitIPAM() error {
 		klog.Errorf("failed to list ovn eips: %v", err)
 		return err
 	}
+	// the address of a Service was an OvnEip: its claim goes first, see restoreNetworkClaims
+	var serviceEips []*fabricv1.OvnEip
 	for _, oeip := range oeips {
-		if _, _, _, err = c.ipam.GetStaticAddress(oeip.Name, oeip.Name, util.GetStringIP(oeip.Status.V4Ip, oeip.Status.V6Ip), &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
-			klog.Errorf("failed to init ipam from ovn eip cr %s: %v", oeip.Name, err)
+		if _, ok := oeip.Labels[util.LoadBalancerServiceLabel]; ok {
+			serviceEips = append(serviceEips, oeip)
+			continue
 		}
+		c.initOvnEipAddress(oeip)
 	}
 
 	klog.Infof("Init IPAM from router ports")
@@ -558,8 +562,18 @@ func (c *Controller) InitIPAM() error {
 		klog.Errorf("failed to restore the address claims of public objects: %v", err)
 		return err
 	}
+	// what no claim took stays held, until the Service claims it
+	for _, oeip := range serviceEips {
+		c.initOvnEipAddress(oeip)
+	}
 
 	return nil
+}
+
+func (c *Controller) initOvnEipAddress(oeip *fabricv1.OvnEip) {
+	if _, _, _, err := c.ipam.GetStaticAddress(oeip.Name, oeip.Name, util.GetStringIP(oeip.Status.V4Ip, oeip.Status.V6Ip), &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
+		klog.Errorf("failed to init ipam from ovn eip cr %s: %v", oeip.Name, err)
+	}
 }
 
 func (c *Controller) initDefaultProviderNetwork() error {
