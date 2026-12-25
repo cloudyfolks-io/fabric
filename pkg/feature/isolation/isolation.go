@@ -5,6 +5,10 @@
 // the Subnet that opens it or that it goes to. Replies always pass, as OVN lets the
 // packets of a connection through that one side has allowed.
 //
+// An open connection to a Service stays open while the exceptions have any range in to, also
+// after the range that admitted it is gone. OVN has no match for the address that a
+// connection was opened to.
+//
 // The exceptions are above the rules of SecurityGroups and of NetworkPolicies, so neither
 // closes them on a port.
 //
