@@ -58,3 +58,26 @@ func TestRestartAfterTakeoverKeepsTheCompiledACLs(t *testing.T) {
 	require.True(t, patched.Status.IngressLastSyncSuccess && patched.Status.EgressLastSyncSuccess)
 	require.Equal(t, 1, c.syncSgPortsQueue.Len())
 }
+
+// The record keeps the rules of the earlier release, which may name a group that is gone.
+// The engine still has to report the record, or the SecurityGroup never gets Ready.
+func TestTakenOverRecordSyncsWithRulesThatNoLongerResolve(t *testing.T) {
+	record := &fabricv1.SecurityGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "taken", Generation: 1, Labels: map[string]string{netv1.LabelOwnerUID: "u1"}},
+		Spec: fabricv1.SecurityGroupSpec{IngressRules: []fabricv1.SecurityGroupRule{{
+			IPVersion: "ipv4", Priority: 100, RemoteType: fabricv1.SgRemoteTypeSg,
+			RemoteSecurityGroup: "gone", Policy: fabricv1.SgPolicyAllow,
+		}}},
+	}
+	fake := newSecurityGroupController(t, record)
+	c := fake.fakeController
+	c.OVNNbClient = netapitest.NewNB(t)
+	_, err := c.config.FabricClient.FabricV1().SecurityGroups().Create(context.Background(), record, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, c.handleAddOrUpdateSg(record.Name, false))
+
+	patched, err := c.config.FabricClient.FabricV1().SecurityGroups().Get(context.Background(), record.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, patched.Status.IngressLastSyncSuccess && patched.Status.EgressLastSyncSuccess)
+}
