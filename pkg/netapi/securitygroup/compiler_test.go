@@ -2,7 +2,6 @@ package securitygroup_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -11,7 +10,6 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/feature/secgroup"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/securitygroup"
@@ -24,9 +22,6 @@ import (
 func TestACLs(t *testing.T) {
 	api := netapitest.Start(t)
 	f := netapitest.NewDeps(t)
-	if errors.Is(secgroup.Delete(f.OVN, "ovn.sg.probe"), netapi.ErrNotBuilt) {
-		t.Skip("pkg/feature/secgroup is not built")
-	}
 	api.Run(t, f.Deps, securitygroup.Setup)
 
 	group := netapitest.SecurityGroup(api.Namespace(t), "web")

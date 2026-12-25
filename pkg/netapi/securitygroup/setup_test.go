@@ -376,9 +376,6 @@ func TestMissingReferenceOfCompiler(t *testing.T) {
 // first: the allow rule is there after every sync.
 func TestAdoptedReferenceKeepsAllow(t *testing.T) {
 	api, f := netapitest.Start(t), netapitest.NewDeps(t)
-	if errors.Is(secgroup.Delete(f.OVN, "ovn.sg.probe"), netapi.ErrNotBuilt) {
-		t.Skip("pkg/feature/secgroup is not built")
-	}
 	db := legacy(t, api)
 	web := referrer(db.Namespace, "web", db.Name)
 	web.Annotations = map[string]string{netv1.AnnotationRecordName: "legacy-web-" + db.Namespace}
