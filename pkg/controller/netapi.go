@@ -21,7 +21,6 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/all"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/routerports"
-	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // publicAPI is what the pod handlers need of the public network API.
@@ -37,15 +36,14 @@ func (c *Controller) networkClientConfig() *rest.Config {
 	return cfg
 }
 
-// networkAddresses shares the addresses of the OvnEips and Vips that public objects take
-// over. The OvnEips of router and switch ports are never taken over.
+// networkAddresses shares the addresses of the Vips that public objects take over.
 func (c *Controller) networkAddresses(reader client.Reader) netapi.Addresses {
 	return addresses.New(c.ipam, addresses.Replaces(func(holder string) bool {
-		if eip, err := c.ovnEipsLister.Get(holder); err == nil {
-			return eip.Spec.Type != util.OvnEipTypeLRP && eip.Spec.Type != util.OvnEipTypeLSP
+		vip, err := c.existingVip(holder)
+		if err != nil {
+			klog.Errorf("failed to look up the holder %s of an address: %v", holder, err)
 		}
-		_, err := c.virtualIpsLister.Get(holder)
-		return err == nil
+		return vip != nil
 	}, reader, netapi.Restorers()...))
 }
 

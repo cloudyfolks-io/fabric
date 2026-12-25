@@ -8,16 +8,11 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
-	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -126,9 +121,6 @@ func (c *Controller) holdServedAddresses(ctx context.Context, pool string, netwo
 			continue
 		}
 		key := cache.MetaObjectToName(o).String()
-		if err := c.releaseServiceEipHolds(pool, ips); err != nil {
-			return err
-		}
 		_, err := c.serviceAddressClaims.Claim(ctx, netapi.Claim{Pool: pool, Key: serviceClaimKey(key), Addresses: ips})
 		var refusal *netapi.Refusal
 		// a refusal says that somebody holds it, which is enough here
@@ -179,9 +171,6 @@ func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Serv
 				c.serviceAddressClaims.Release(pool, serviceClaimKey(user))
 			}
 		}
-		if err = c.releaseServiceEipHolds(pool, want); err != nil {
-			return nil, err
-		}
 	}
 	claim, err := c.serviceAddressClaims.Claim(ctx, netapi.Claim{Pool: pool, Key: serviceClaimKey(holder), Addresses: want})
 	if err != nil {
@@ -193,7 +182,7 @@ func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Serv
 			return nil, err
 		}
 	}
-	return claim.Addresses, c.deleteServiceEips(pool, claim.Addresses)
+	return claim.Addresses, nil
 }
 
 // reserveServiceAddresses makes sure that a Service which leaves its address can have
@@ -240,43 +229,6 @@ func (c *Controller) releaseServiceReservation(ctx context.Context, key string) 
 	return nil
 }
 
-// Before the addresses of a Service were claims, each was an OvnEip that held it in IPAM.
-func (c *Controller) serviceEips(pool string, ips []string) ([]*fabricv1.OvnEip, error) {
-	requirement, err := labels.NewRequirement(util.LoadBalancerServiceLabel, selection.Exists, nil)
-	if err != nil {
-		return nil, err
-	}
-	eips, err := c.ovnEipsLister.List(labels.NewSelector().Add(*requirement))
-	if err != nil {
-		return nil, fmt.Errorf("list ovn eips: %w", err)
-	}
-	return slices.DeleteFunc(eips, func(eip *fabricv1.OvnEip) bool {
-		return eip.Spec.ExternalSubnet != pool || !intersects(ips, []string{eip.Status.V4Ip, eip.Status.V6Ip})
-	}), nil
-}
-
-func (c *Controller) releaseServiceEipHolds(pool string, ips []string) error {
-	eips, err := c.serviceEips(pool, ips)
-	for _, eip := range eips {
-		c.ipam.ReleaseAddressByPod(eip.Name, pool)
-	}
-	return err
-}
-
-func (c *Controller) deleteServiceEips(pool string, ips []string) error {
-	eips, err := c.serviceEips(pool, ips)
-	if err != nil {
-		return err
-	}
-	for _, eip := range eips {
-		err = c.config.FabricClient.FabricV1().OvnEips().Delete(context.Background(), eip.Name, metav1.DeleteOptions{})
-		if err != nil && !k8serrors.IsNotFound(err) {
-			return fmt.Errorf("delete ovn eip %s: %w", eip.Name, err)
-		}
-	}
-	return nil
-}
-
 // releaseServiceAddresses gives the addresses of a released Service back. What other
 // Services still use stays claimed by the first of them.
 func (c *Controller) releaseServiceAddresses(ctx context.Context, rel *ovnLbSvcRelease, remaining []string) error {
@@ -294,12 +246,6 @@ func (c *Controller) releaseServiceAddresses(ctx context.Context, rel *ovnLbSvcR
 			continue
 		}
 		if len(remaining) == 0 {
-			if err := c.releaseServiceEipHolds(pool, rel.vips); err != nil {
-				return err
-			}
-			if err := c.deleteServiceEips(pool, rel.vips); err != nil {
-				return err
-			}
 			continue
 		}
 		claim := netapi.Claim{Pool: pool, Key: serviceClaimKey(slices.Min(remaining)), Addresses: rel.vips}

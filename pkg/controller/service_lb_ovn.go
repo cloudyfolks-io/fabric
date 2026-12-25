@@ -319,20 +319,6 @@ func vpcAdvertisesLoadBalancerVips(vpc *fabricv1.Vpc) bool {
 	return dr.IsEnabled() && slices.Contains(dr.Redistribute, fabricv1.RedistributeLB)
 }
 
-func (c *Controller) checkEipAnnouncePath(eip *fabricv1.OvnEip, vpcName string) string {
-	if vpc, err := c.vpcsLister.Get(vpcName); err == nil && vpcAdvertisesLoadBalancerVips(vpc) {
-		return ""
-	}
-	network, err := c.bgpNetworkOnSubnet(context.Background(), eip.Spec.ExternalSubnet)
-	if err != nil {
-		return err.Error()
-	}
-	if network != nil {
-		return c.checkBgpAnnouncePath(network.Name, vpcName)
-	}
-	return c.checkLrpAnnouncePath(vpcName, eip.Spec.ExternalSubnet)
-}
-
 func (c *Controller) checkBgpAnnouncePath(network, vpcName string) string {
 	vpc, err := c.vpcsLister.Get(vpcName)
 	if err != nil {
@@ -340,19 +326,6 @@ func (c *Controller) checkBgpAnnouncePath(network, vpcName string) string {
 	}
 	if !vpcAdvertisesLoadBalancerVips(vpc) {
 		return fmt.Sprintf("vpc %s does not advertise loadbalancer vips: enable dynamicRouting and add lb to redistribute", vpcName)
-	}
-	return ""
-}
-
-func (c *Controller) checkLrpAnnouncePath(vpcName, subnet string) string {
-	if vpc, err := c.vpcsLister.Get(vpcName); err == nil {
-		if _, ok := vpcExternalPort(vpc, subnet); ok {
-			return ""
-		}
-	}
-	lrpEip, err := c.ovnEipsLister.Get(fmt.Sprintf("%s-%s", vpcName, subnet))
-	if err != nil || !lrpEip.Status.Ready || lrpEip.Spec.Type != util.OvnEipTypeLRP {
-		return fmt.Sprintf("vpc %s has no ready LRP on external subnet %s: ensure the subnet is in the vpc external subnets", vpcName, subnet)
 	}
 	return ""
 }

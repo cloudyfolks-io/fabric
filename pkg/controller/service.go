@@ -314,17 +314,6 @@ func (c *Controller) handleUpdateService(item *updateSvcObject) error {
 	if needUpdate {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
-	if vip := svc.Annotations[util.SwitchLBRuleVipsAnnotation]; vip != "" {
-		rules, err := c.switchLBRuleLister.List(labels.Everything())
-		if err != nil {
-			return err
-		}
-		for _, rule := range rules {
-			if rule.Spec.Vip == vip {
-				c.addOrUpdateEndpointSliceQueue.Add(fmt.Sprintf("%s/slr-%s", rule.Spec.Namespace, rule.Name))
-			}
-		}
-	}
 	return nil
 }
 

@@ -452,3 +452,38 @@ func (c *Controller) updateVpcExternalStatus(key string) error {
 
 	return nil
 }
+
+func (c *Controller) natGatewayPort(vpcName, externalSubnet string) (string, error) {
+	vpc, err := c.vpcsLister.Get(vpcName)
+	if err != nil {
+		klog.Errorf("failed to get vpc %s, %v", vpcName, err)
+		return "", err
+	}
+	routing := vpc.Spec.DynamicRouting
+	if !routing.IsEnabled() || routing.ExternalSubnet == "" {
+		return "", nil
+	}
+	if externalSubnet != "" && externalSubnet != routing.ExternalSubnet {
+		lrp, err := c.OVNNbClient.GetLogicalRouterPort(fmt.Sprintf("%s-%s", vpc.Name, externalSubnet), true)
+		if err != nil {
+			klog.Errorf("failed to get gateway port of subnet %s for vpc %s, %v", externalSubnet, vpc.Name, err)
+			return "", err
+		}
+		if lrp != nil {
+			return lrp.UUID, nil
+		}
+		// Attached external legs reconcile asynchronously with NAT resources.
+		// Falling back while this LRP is pending permanently scopes its SNAT
+		// to the wrong leg, potentially conflicting with public-pool SNAT.
+		if slices.Contains(vpc.Spec.ExtraExternalSubnets, externalSubnet) {
+			return "", fmt.Errorf("gateway port %s-%s is not ready", vpc.Name, externalSubnet)
+		}
+	}
+	lrpName := fmt.Sprintf("%s-%s", vpc.Name, routing.ExternalSubnet)
+	lrp, err := c.OVNNbClient.GetLogicalRouterPort(lrpName, false)
+	if err != nil {
+		klog.Errorf("failed to get gateway port %s of vpc %s, %v", lrpName, vpc.Name, err)
+		return "", err
+	}
+	return lrp.UUID, nil
+}

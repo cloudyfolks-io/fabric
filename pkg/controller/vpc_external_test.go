@@ -1,8 +1,8 @@
 package controller
 
 import (
+	"errors"
 	"testing"
-	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/stretchr/testify/require"
@@ -86,7 +86,7 @@ func TestAddVpcExternalSubnetStoresTheAddressInTheVpc(t *testing.T) {
 	require.Equal(t, ports[0].IP+"/24", network)
 	require.Equal(t, ports[0].MAC, mac)
 	requirePortAddress(t, c, "vpc1-public", ports[0].IP)
-	eips, err := c.config.FabricClient.FabricV1().OvnEips().List(t.Context(), metav1.ListOptions{})
+	eips, err := c.config.DynamicClient.Resource(ovnEipResource).List(t.Context(), metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Empty(t, eips.Items)
 }
@@ -172,7 +172,7 @@ func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 	requirePortAddress(t, c, "egw-public", "192.0.2.68")
 }
 
-func TestSubnetUsageCountsRouterPortsOnce(t *testing.T) {
+func TestSubnetUsageCountsRouterPorts(t *testing.T) {
 	fc := newExternalPortController(t, &fabricv1.Vpc{
 		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
 		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
@@ -182,16 +182,6 @@ func TestSubnetUsageCountsRouterPortsOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	using, err := c.calculateUsingIPs(subnet, nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, "1", using.String())
-
-	_, err = c.config.FabricClient.FabricV1().OvnEips().Create(t.Context(), &fabricv1.OvnEip{ObjectMeta: metav1.ObjectMeta{
-		Name: "vpc1-public", Labels: map[string]string{util.SubnetNameLabel: "public"},
-	}}, metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { _, err := c.ovnEipsLister.Get("vpc1-public"); return err == nil }, time.Second, 10*time.Millisecond)
-
-	using, err = c.calculateUsingIPs(subnet, []*fabricv1.IP{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "1", using.String())
 }
@@ -227,17 +217,6 @@ func TestVpcSyncKeepsTheExternalPortItAdded(t *testing.T) {
 	ports := storedExternalPorts(t, c, "vpc1")
 	require.Len(t, ports, 1)
 	require.Equal(t, "public", ports[0].Subnet)
-}
-
-func TestAnnouncePathUsesTheExternalPortOfTheVpc(t *testing.T) {
-	fc := newExternalPortController(t, &fabricv1.Vpc{
-		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
-		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
-	})
-	c := fc.fakeController
-
-	require.Empty(t, c.checkLrpAnnouncePath("vpc1", "public"))
-	require.NotEmpty(t, c.checkLrpAnnouncePath("vpc1", "other"))
 }
 
 func TestRouterPortEngine(t *testing.T) {
@@ -348,4 +327,104 @@ func TestEnsureVpcExternalPortsGoesOnAfterAFailedClaim(t *testing.T) {
 	require.NoError(t, c.ensureVpcExternalPorts(vpc))
 
 	require.Empty(t, storedExternalPorts(t, c, "vpc1"))
+}
+
+func TestNatGatewayPort(t *testing.T) {
+	routedVpc := func(name string, routing *fabricv1.VpcDynamicRouting) *fabricv1.Vpc {
+		return &fabricv1.Vpc{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: fabricv1.VpcSpec{
+				ExtraExternalSubnets: []string{"transit", "services"},
+				DynamicRouting:       routing,
+			},
+		}
+	}
+
+	t.Run("routed vpc names the lrp of the external subnet", func(t *testing.T) {
+		vpc := routedVpc("vpc-a", &fabricv1.VpcDynamicRouting{Enabled: true, ExternalSubnet: "transit"})
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-transit", false).Return(&ovnnb.LogicalRouterPort{UUID: "lrp-uuid"}, nil)
+
+		gatewayPort, err := fc.fakeController.natGatewayPort("vpc-a", "transit")
+		require.NoError(t, err)
+		require.Equal(t, "lrp-uuid", gatewayPort)
+	})
+
+	t.Run("nat on an external subnet with its own lrp names that lrp", func(t *testing.T) {
+		vpc := routedVpc("vpc-f", &fabricv1.VpcDynamicRouting{Enabled: true, ExternalSubnet: "transit"})
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-f-services", true).Return(&ovnnb.LogicalRouterPort{UUID: "services-lrp-uuid"}, nil)
+
+		gatewayPort, err := fc.fakeController.natGatewayPort("vpc-f", "services")
+		require.NoError(t, err)
+		require.Equal(t, "services-lrp-uuid", gatewayPort)
+	})
+
+	t.Run("nat on a pool subnet without an lrp falls back to the bgp next hop", func(t *testing.T) {
+		vpc := routedVpc("vpc-g", &fabricv1.VpcDynamicRouting{Enabled: true, ExternalSubnet: "transit"})
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-g-public-pool", true).Return(nil, nil)
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-g-transit", false).Return(&ovnnb.LogicalRouterPort{UUID: "lrp-uuid"}, nil)
+
+		gatewayPort, err := fc.fakeController.natGatewayPort("vpc-g", "public-pool")
+		require.NoError(t, err)
+		require.Equal(t, "lrp-uuid", gatewayPort)
+	})
+
+	t.Run("attached external subnet waits for its own lrp before selecting a gateway", func(t *testing.T) {
+		vpc := routedVpc("vpc-pending", &fabricv1.VpcDynamicRouting{Enabled: true, ExternalSubnet: "transit"})
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-pending-services", true).Return(nil, nil)
+		gatewayPort, err := fc.fakeController.natGatewayPort(vpc.Name, "services")
+		require.ErrorContains(t, err, "not ready")
+		require.Empty(t, gatewayPort)
+
+		// A retry uses the newly created services LRP, never the transit LRP.
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-pending-services", true).Return(
+			&ovnnb.LogicalRouterPort{UUID: "services-lrp-uuid"}, nil,
+		)
+		gatewayPort, err = fc.fakeController.natGatewayPort(vpc.Name, "services")
+		require.NoError(t, err)
+		require.Equal(t, "services-lrp-uuid", gatewayPort)
+	})
+
+	t.Run("routed vpc without the lrp is retried", func(t *testing.T) {
+		vpc := routedVpc("vpc-b", &fabricv1.VpcDynamicRouting{Enabled: true, ExternalSubnet: "transit"})
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-b-transit", false).Return(nil, errors.New("not found"))
+
+		_, err = fc.fakeController.natGatewayPort("vpc-b", "")
+		require.Error(t, err)
+	})
+
+	t.Run("routed vpc without a named external subnet leaves the choice to northd", func(t *testing.T) {
+		vpc := routedVpc("vpc-c", &fabricv1.VpcDynamicRouting{Enabled: true})
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+
+		gatewayPort, err := fc.fakeController.natGatewayPort("vpc-c", "services")
+		require.NoError(t, err)
+		require.Empty(t, gatewayPort)
+	})
+
+	t.Run("vpc without dynamic routing leaves the choice to northd", func(t *testing.T) {
+		vpc := routedVpc("vpc-d", nil)
+		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc}})
+		require.NoError(t, err)
+
+		gatewayPort, err := fc.fakeController.natGatewayPort("vpc-d", "services")
+		require.NoError(t, err)
+		require.Empty(t, gatewayPort)
+	})
+
+	t.Run("missing vpc is an error", func(t *testing.T) {
+		fc := newFakeController(t)
+		_, err := fc.fakeController.natGatewayPort("vpc-e", "")
+		require.Error(t, err)
+	})
 }
