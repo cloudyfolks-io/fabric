@@ -11,6 +11,8 @@ import (
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
+
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 )
@@ -38,8 +40,9 @@ func secretController(t *testing.T, conf *fabricv1.BgpConf, objects ...runtime.O
 		bgpConfLister: fabriclister.NewBgpConfLister(indexer(conf)),
 		vpcLister:     fabriclister.NewVpcLister(indexer()),
 		ovnEipLister:  fabriclister.NewOvnEipLister(indexer()),
-		lbPoolLister:  fabriclister.NewLoadBalancerPoolLister(indexer()),
 		subnetLister:  fabriclister.NewSubnetLister(indexer()),
+		// no ExternalNetwork announces anything here
+		externalNetworks: &informertest.FakeInformers{},
 	}
 }
 

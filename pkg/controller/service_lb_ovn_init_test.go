@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -41,6 +42,7 @@ func TestInitIPAMHoldsServiceEipsAfterTheClaims(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)
 	c.config.KubeRestConfig = api.Config
 	probed := false
 	claimProbe = func() {

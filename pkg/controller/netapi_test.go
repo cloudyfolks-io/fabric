@@ -92,7 +92,7 @@ func TestRefusedPodHoldsNoAddress(t *testing.T) {
 	require.NoError(t, c.ipam.AddOrUpdateSubnet(subnet.Name, subnet.Spec.CIDRBlock, subnet.Spec.Gateway, subnet.Spec.ExcludeIps))
 
 	_, err = c.reconcileAllocateSubnets(pod, []*fabricNet{{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet}})
-	require.ErrorIs(t, err, netapi.ErrNotBuilt)
+	require.ErrorContains(t, err, "not started")
 	require.Empty(t, c.ipam.GetPodAddress("default/p"))
 }
 

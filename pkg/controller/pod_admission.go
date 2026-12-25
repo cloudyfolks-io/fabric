@@ -368,16 +368,22 @@ func ipPoolName(items []string) (string, bool) {
 // checkPodPool refuses the IPPool of another namespace, and for a restricted pod a pool
 // that is not on the subnet of the interface.
 func (c *Controller) checkPodPool(pod *v1.Pod, subnet, value string, restricted bool) error {
-	name, ok := ipPoolName(splitIPPool(c.ipPoolRecordName(pod, value)))
+	name, ok := ipPoolName(splitIPPool(value))
 	if !ok {
 		return nil
 	}
-	pool, err := c.ippoolLister.Get(name)
+	pool, err := c.ippoolLister.Get(c.ipPoolRecordName(pod, name))
+	// A name that does not resolve may be the record of another namespace.
+	if k8serrors.IsNotFound(err) {
+		pool, err = c.ippoolLister.Get(name)
+	}
 	if err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	owned := pool.Labels[netv1.LabelOwnerUID] != ""
-	if owned && (pool.Labels[netv1.LabelOwnerKind] != ownerKindIPPool || pool.Labels[netv1.LabelOwnerNamespace] != pod.Namespace) {
+	// A record that lists the namespace is shared with it.
+	if owned && !slices.Contains(pool.Spec.Namespaces, pod.Namespace) &&
+		(pool.Labels[netv1.LabelOwnerKind] != ownerKindIPPool || pool.Labels[netv1.LabelOwnerNamespace] != pod.Namespace) {
 		return refuse(netv1.ReasonNotPermitted, "IPPool %s is of another namespace", name)
 	}
 	if (owned || restricted) && pool.Spec.Subnet != subnet {

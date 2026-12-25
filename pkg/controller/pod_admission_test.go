@@ -578,3 +578,19 @@ func TestUpdateAppliesThePermittedGroups(t *testing.T) {
 		})
 	}
 }
+
+// An adopted pool that lists a namespace goes on serving it.
+func TestSharedPoolServesTheNamespacesItLists(t *testing.T) {
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+	shared := ipPool("shared", "b.s.hash", ownerLabels("IPPool", "b", "shared"))
+	shared.Spec.Namespaces = []string{"a"}
+	pools := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, pools.Add(shared))
+	c.ippoolLister = fabriclister.NewIPPoolLister(pools)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "p"}}
+
+	require.NoError(t, c.checkPodPool(pod, "b.s.hash", "shared", false))
+	pod.Namespace = "c"
+	requireRefusal(t, c.checkPodPool(pod, "b.s.hash", "shared", false), netv1.ReasonNotPermitted)
+}

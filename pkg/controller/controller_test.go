@@ -347,12 +347,11 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		DefaultLogicalSwitch: util.DefaultSubnet,
 		NodeSwitch:           "join",
 		FabricClient:         fabricClient,
-		DynamicClient:        dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{ovnEipResource: "OvnEipList"}),
 		KubeClient:           kubeClient,
 		PodNamespace:         metav1.NamespaceSystem,
 		AttachNetClient:      nadClient,
 		DynamicClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-			map[schema.GroupVersionResource]string{vipResource: "VipList"}),
+			map[schema.GroupVersionResource]string{ovnEipResource: "OvnEipList", vipResource: "VipList"}),
 	}
 
 	if err := ctrl.setupIndexers(vpcInformer.Informer(), podInformer.Informer(), endpointSliceInformer.Informer(), ipInformer.Informer()); err != nil {

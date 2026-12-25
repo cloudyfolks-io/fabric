@@ -51,6 +51,7 @@ func TestInitIPAM_RestoresBothFamiliesOfAVip(t *testing.T) {
 		Status:     fabricv1.VipStatus{V4ip: "192.0.2.20", V6ip: "fd00::20", Mac: "00:00:00:00:00:20"},
 	})
 
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)
 	require.NoError(t, c.InitIPAM())
 
 	require.ElementsMatch(t, []string{"192.0.2.20", "fd00::20"}, heldAddresses(c, "vip"))

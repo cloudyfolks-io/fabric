@@ -37,7 +37,7 @@ func vipObjects(t *testing.T, vips ...*fabricv1.Vip) *dynamicfake.FakeDynamicCli
 		objects = append(objects, u)
 	}
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{vipResource: "VipList"}, objects...)
+		map[schema.GroupVersionResource]string{vipResource: "VipList", ovnEipResource: "OvnEipList"}, objects...)
 }
 
 func claimFixture(t *testing.T, subnet *fabricv1.Subnet, vips ...*fabricv1.Vip) *fakeController {
@@ -45,6 +45,7 @@ func claimFixture(t *testing.T, subnet *fabricv1.Subnet, vips ...*fabricv1.Vip) 
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{subnet}})
 	require.NoError(t, err)
 	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil).AnyTimes() // InitIPAM reads the router ports
 	c.config.DynamicClient = vipObjects(t, vips...)
 	for _, vip := range vips {
 		_, err := c.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip.DeepCopy(), metav1.CreateOptions{})
