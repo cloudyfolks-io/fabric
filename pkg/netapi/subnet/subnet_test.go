@@ -529,3 +529,66 @@ func TestAdoptKeepsTheDHCPOptions(t *testing.T) {
 	h.Eventually(t, r, func() bool { return r.Labels[netv1.LabelOwnerName] == "s" })
 	require.Equal(t, options, r.Spec.DHCPv4Options)
 }
+
+// The default Subnet of a namespace is bound to it in the record. Another namespace keeps
+// its binding, and taking the field away removes only the own one.
+func TestDefault(t *testing.T) {
+	h := start(t)
+	first := netapitest.Subnet(h.ns, "first", "n", "10.0.1.0/24")
+	first.Spec.Default = true
+	h.Create(t, first)
+	name := netv1.RecordName(h.ns, "first")
+	h.engine(t, name, 0, 250)
+	h.Eventually(t, first, func() bool { return ready(first) })
+	r := h.record(t, name)
+	h.Eventually(t, r, func() bool { return slices.Equal(r.Spec.Namespaces, []string{h.ns}) })
+
+	nextSecond()
+	second := netapitest.Subnet(h.ns, "second", "n", "10.0.2.0/24")
+	second.Spec.Default = true
+	h.Create(t, second)
+	other := netv1.RecordName(h.ns, "second")
+	h.engine(t, other, 0, 250)
+	h.Eventually(t, second, func() bool {
+		c := meta.FindStatusCondition(second.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonConflict
+	})
+	require.Empty(t, h.record(t, other).Spec.Namespaces)
+
+	// Another writer binds a namespace of its own to the record.
+	require.Eventually(t, func() bool {
+		r := h.record(t, name)
+		r.Spec.Namespaces = []string{h.ns, "other"}
+		return h.Client.Update(context.Background(), r) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	h.update(t, first, func() { first.Spec.Default = false })
+	h.Eventually(t, r, func() bool { return slices.Equal(r.Spec.Namespaces, []string{"other"}) })
+	// The younger one is the default now.
+	younger := h.record(t, other)
+	h.Eventually(t, younger, func() bool { return slices.Equal(younger.Spec.Namespaces, []string{h.ns}) })
+	h.Eventually(t, second, func() bool { return ready(second) })
+
+	h.update(t, second, func() { second.Spec.Default = false })
+	h.Eventually(t, younger, func() bool { return len(younger.Spec.Namespaces) == 0 })
+}
+
+// A binding that no default made stays.
+func TestNotDefaultKeepsTheBindingOfTheRecord(t *testing.T) {
+	h := start(t)
+	s := netapitest.Subnet(h.ns, "s", "n", "10.0.1.0/24")
+	h.Create(t, s)
+	name := netv1.RecordName(h.ns, "s")
+	h.engine(t, name, 0, 250)
+	require.Eventually(t, func() bool {
+		r := h.record(t, name)
+		r.Spec.Namespaces = []string{h.ns}
+		return h.Client.Update(context.Background(), r) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	h.update(t, s, func() { s.Spec.DHCP = &netv1.DHCP{Enabled: true} })
+	r := h.record(t, name)
+	h.Eventually(t, r, func() bool { return r.Spec.EnableDHCP })
+	require.Equal(t, []string{h.ns}, r.Spec.Namespaces)
+}
+
+// nextSecond makes the next object younger: creation times are whole seconds.
+func nextSecond() { time.Sleep(1100 * time.Millisecond) }
