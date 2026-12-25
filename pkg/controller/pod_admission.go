@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/feature/nic"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/request"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -80,11 +82,11 @@ func (c *Controller) subnetRecordName(_ *v1.Pod, value string) (string, error) {
 	return netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName), nil
 }
 
-// securityGroupRecords are the SecurityGroup records that a pod names for a provider,
-// separated by commas. A name may be "<namespace>/<name>" of a public SecurityGroup.
+// securityGroupRecords are the SecurityGroup records that a pod names for the interface of a
+// provider on a Subnet record, separated by commas. A name may be "<namespace>/<name>" of a public SecurityGroup.
 // With an error the names come back as far as they resolve, for who only has to sync
 // the groups.
-func (c *Controller) securityGroupRecords(pod *v1.Pod, provider string) (string, error) {
+func (c *Controller) securityGroupRecords(pod *v1.Pod, provider string, subnet *fabricv1.Subnet) (string, error) {
 	groups := podSecurityGroups(pod, provider)
 	if c.publicAPI.reader == nil && strings.Contains(groups, "/") {
 		return groups, fmt.Errorf("SecurityGroup references %s: the network API is not started", groups)
@@ -95,7 +97,7 @@ func (c *Controller) securityGroupRecords(pod *v1.Pod, provider string) (string,
 	names := strings.Split(groups, ",")
 	var errs []error
 	for i, name := range names {
-		record, err := c.securityGroupRecord(pod.Namespace, name)
+		record, err := c.securityGroupRecord(pod.Namespace, subnet, name)
 		names[i] = record
 		errs = append(errs, err)
 	}
@@ -104,16 +106,16 @@ func (c *Controller) securityGroupRecords(pod *v1.Pod, provider string) (string,
 
 // permittedSecurityGroupRecords are the records of the groups that the pod names and may
 // use. refused says why the others are left out.
-func (c *Controller) permittedSecurityGroupRecords(pod *v1.Pod, provider string) (records string, refused, err error) {
+func (c *Controller) permittedSecurityGroupRecords(pod *v1.Pod, provider string, subnet *fabricv1.Subnet) (records string, refused, err error) {
 	groups := podSecurityGroups(pod, provider)
 	if c.publicAPI.reader == nil || groups == "" {
-		records, err = c.securityGroupRecords(pod, provider)
+		records, err = c.securityGroupRecords(pod, provider, subnet)
 		return records, nil, err
 	}
 	var permitted []string
 	var refusals []error
 	for name := range strings.SplitSeq(groups, ",") {
-		record, err := c.securityGroupRecord(pod.Namespace, name)
+		record, err := c.securityGroupRecord(pod.Namespace, subnet, name)
 		var refusal *netapi.Refusal
 		switch {
 		case err == nil:
@@ -127,11 +129,22 @@ func (c *Controller) permittedSecurityGroupRecords(pod *v1.Pod, provider string)
 	return strings.Join(permitted, ","), errors.Join(refusals...), nil
 }
 
-func (c *Controller) securityGroupRecord(podNamespace, value string) (string, error) {
+// mayUseGroupsOf says whether a pod may name the SecurityGroups of namespace on an
+// interface with this Subnet record: its own, and those of a platform namespace when the pod
+// or the Subnet is of the platform. On a Subnet of the platform only its own namespace counts.
+func (c *Controller) mayUseGroupsOf(podNamespace, namespace string, subnet *fabricv1.Subnet) bool {
+	if namespace == podNamespace {
+		return true
+	}
+	return c.isPlatformNamespace(namespace) && (c.isPlatformNamespace(podNamespace) ||
+		(subnet.Labels[netv1.LabelOwnerKind] == ownerKindSubnet && subnet.Labels[netv1.LabelOwnerNamespace] == namespace))
+}
+
+func (c *Controller) securityGroupRecord(podNamespace string, subnet *fabricv1.Subnet, value string) (string, error) {
 	record := value
 	namespace, name, public := strings.Cut(value, "/")
 	if public {
-		if namespace != podNamespace && (!c.isPlatformNamespace(podNamespace) || !c.isPlatformNamespace(namespace)) {
+		if !c.mayUseGroupsOf(podNamespace, namespace, subnet) {
 			return value, refuse(netv1.ReasonNotPermitted, "SecurityGroup %s is of another namespace", value)
 		}
 		group := &netv1.SecurityGroup{}
@@ -160,8 +173,7 @@ func (c *Controller) securityGroupRecord(podNamespace, value string) (string, er
 		return record, nil
 	}
 	owner := sg.Labels[netv1.LabelOwnerNamespace]
-	if sg.Labels[netv1.LabelOwnerKind] != ownerKindSecurityGroup ||
-		(owner != podNamespace && (!c.isPlatformNamespace(podNamespace) || !c.isPlatformNamespace(owner))) {
+	if sg.Labels[netv1.LabelOwnerKind] != ownerKindSecurityGroup || !c.mayUseGroupsOf(podNamespace, owner, subnet) {
 		return record, refuse(netv1.ReasonNotPermitted, "SecurityGroup %s is of another namespace", value)
 	}
 	return record, nil
@@ -196,7 +208,7 @@ func (c *Controller) admitPodNet(pod *v1.Pod, podNet *fabricNet) (patch map[stri
 		}
 		// Refused here and not at the port, so that the address is given back.
 		if isOvnSubnet(record) {
-			if _, err := c.securityGroupRecords(pod, podNet.ProviderName); err != nil {
+			if _, err := c.securityGroupRecords(pod, podNet.ProviderName, record); err != nil {
 				return nil, err
 			}
 		}
@@ -236,7 +248,7 @@ func (c *Controller) admitPodNet(pod *v1.Pod, podNet *fabricNet) (patch map[stri
 		}
 	}
 
-	groups, err := c.securityGroupRecords(pod, podNet.ProviderName)
+	groups, err := c.securityGroupRecords(pod, podNet.ProviderName, record)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +293,7 @@ func (c *Controller) checkTenantAnnotations(pod *v1.Pod, podNet *fabricNet) erro
 	if v := annotation(util.PortSecurityAnnotationTemplate); v != "" && v != "true" {
 		return forbidden(util.PortSecurityAnnotationTemplate)
 	}
-	if annotation(util.RoutesAnnotationTemplate) != "" {
+	if v := annotation(util.RoutesAnnotationTemplate); v != "" && !c.routesByGatewayOf(record, v) {
 		return forbidden(util.RoutesAnnotationTemplate)
 	}
 	// Both let the port use what is not its own: another address, or unknown unicast.
@@ -312,6 +324,23 @@ func (c *Controller) checkTenantAnnotations(pod *v1.Pod, podNet *fabricNet) erro
 	}
 
 	return c.checkPodMAC(pod, podNet)
+}
+
+// routesByGatewayOf says whether the value of a routes annotation sends nothing anywhere
+// but to the gateway of a Subnet of the platform, which is how a pod reaches the platform.
+func (c *Controller) routesByGatewayOf(subnet *fabricv1.Subnet, value string) bool {
+	if !c.isPlatformNamespace(subnet.Labels[netv1.LabelOwnerNamespace]) {
+		return false
+	}
+	var routes []request.Route
+	if err := json.Unmarshal([]byte(value), &routes); err != nil {
+		return false
+	}
+	gateways := strings.Split(subnet.Spec.Gateway, ",")
+	return !slices.ContainsFunc(routes, func(route request.Route) bool {
+		hop := net.ParseIP(route.Gateway)
+		return hop == nil || !slices.ContainsFunc(gateways, func(gateway string) bool { return hop.Equal(net.ParseIP(gateway)) })
+	})
 }
 
 // isRestricted says whether a pod is held to what its own namespace has on an interface
