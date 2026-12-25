@@ -25,6 +25,7 @@ var resources = []struct{ Kind, Resource string }{
 	{"Network", "networks"},
 	{"Subnet", "subnets"},
 	{"IPPool", "ippools"},
+	{"PrivateIP", "privateips"},
 	{"SecurityGroup", "securitygroups"},
 	{"ElasticIP", "elasticips"},
 	{"InternetGateway", "internetgateways"},

@@ -210,8 +210,12 @@ func (r *reconciler) setParents(name, address string, parents []string) error {
 			}
 		}
 	}
-	if joined := strings.Join(parents, ","); joined != port.Options[parentsKey] {
-		if err := r.deps.NB.SetVirtualLogicalSwitchPortVirtualParents(name, joined); err != nil {
+	// The same parents listed otherwise are left as they are, as an earlier release
+	// listed a virtual machine once for each of its pods.
+	recorded := splitList(port.Options[parentsKey])
+	slices.Sort(recorded)
+	if !slices.Equal(slices.Compact(recorded), parents) {
+		if err := r.deps.NB.SetVirtualLogicalSwitchPortVirtualParents(name, strings.Join(parents, ",")); err != nil {
 			return err
 		}
 	}

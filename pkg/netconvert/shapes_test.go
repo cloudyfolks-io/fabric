@@ -201,7 +201,7 @@ func TestNothingIsLeftOutInSilence(t *testing.T) {
 		engine("OvnDnatRule", "ssh", obj{"ovnEip": "web-ip"}),
 		engine("DNSZone", "internal-zone", obj{"zone": "example.test"}),
 		engine("OvnFip", "lost", obj{"ovnEip": "not-there", "vpc": mainVpc, "v4Ip": "10.1.0.21"}))
-	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Vip reserved"), "10.1.0.50")
+	require.Equal(t, "10.1.0.50", find[*netv1.PrivateIP](t, p, "reserved").Spec.Address)
 	require.Empty(t, blocked(p, "fabric.cloudyfolks.io/Vip internal"), "a converted balancer holds its address")
 	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/OvnDnatRule ssh"))
 	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/DNSZone internal-zone"))

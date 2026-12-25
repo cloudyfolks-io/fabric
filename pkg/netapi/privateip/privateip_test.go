@@ -387,3 +387,23 @@ func TestRestoreAndPortVIPs(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, got)
 }
+
+// The converter writes the addresses before any controller reconciles. A rewrite of port
+// security in between must not take them from the holders.
+func TestPortVIPsOfAConvertedPrivateIP(t *testing.T) {
+	e := newEnv(t)
+	pip := e.create(pod("a"))
+	pip.Status.Addresses = []string{address}
+	require.NoError(t, e.api.Client.Status().Update(context.Background(), pip))
+	holder := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "a"}}
+
+	got, err := privateip.PortVIPs(context.Background(), e.api.Client, holder)
+	require.NoError(t, err)
+	require.Equal(t, map[string][]string{e.pool: {address}}, got)
+
+	netapi.Refuse(&pip.Status.Status, pip.Generation, netv1.ReasonConflict, "taken")
+	require.NoError(t, e.api.Client.Status().Update(context.Background(), pip))
+	got, err = privateip.PortVIPs(context.Background(), e.api.Client, holder)
+	require.NoError(t, err)
+	require.Empty(t, got)
+}

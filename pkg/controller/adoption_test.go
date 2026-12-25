@@ -153,6 +153,14 @@ func adoptionRegion() []obj {
 		switchRecord("adopt-back", tenantTwo+"-main", "10.2.0.0/24", "10.2.0.1", obj{"namespaces": []any{tenantTwo}}),
 		switchRecord("adopt-solo", tenantThree+"-main", "10.3.0.0/24", "10.3.0.1", obj{"namespaces": []any{tenantThree}}),
 		engineRecord("Vip", webSubnet, obj{"subnet": webSubnet, "v4ip": "10.1.0.250", "macAddress": "02:00:00:00:05:01"}),
+		// An address that the virtual machine may move, as an allowed address pair.
+		engineRecord("Vip", pairVip, obj{"subnet": webSubnet, "namespace": tenantOne, "v4ip": pairAddress, "macAddress": "02:00:00:00:05:02"}),
+		// The pod that a migration of the virtual machine left.
+		obj{"apiVersion": "v1", "kind": "Pod", "metadata": obj{
+			"name": "virt-launcher-db-0", "namespace": tenantOne,
+			"annotations":     obj{util.LogicalSwitchAnnotation: webSubnet, util.AAPsAnnotation: pairVip},
+			"ownerReferences": []any{obj{"apiVersion": "kubevirt.io/v1", "kind": "VirtualMachineInstance", "name": "db", "uid": "u"}},
+		}, "status": obj{"phase": "Succeeded"}},
 
 		engineRecord("SecurityGroup", "adopt-sg-web", obj{"ingressRules": []any{
 			obj{"ipVersion": "ipv4", "protocol": "tcp", "priority": 100, "remoteType": "address", "remoteAddress": "0.0.0.0/0", "portRangeMin": 80, "portRangeMax": 80, "policy": "allow"},
@@ -193,8 +201,13 @@ func adoptionRegion() []obj {
 		if w.groups != "" {
 			annotations["fabric.cloudyfolks.io/security_groups"] = w.groups
 		}
+		metadata := obj{"name": w.pod, "namespace": w.namespace, "annotations": annotations}
+		if w.pair != "" {
+			annotations[util.AAPsAnnotation] = pairVip
+			metadata["ownerReferences"] = []any{obj{"apiVersion": "kubevirt.io/v1", "kind": "VirtualMachineInstance", "name": w.vm, "uid": "u"}}
+		}
 		out = append(out,
-			obj{"apiVersion": "v1", "kind": "Pod", "metadata": obj{"name": w.pod, "namespace": w.namespace, "annotations": annotations}},
+			obj{"apiVersion": "v1", "kind": "Pod", "metadata": metadata},
 			engineRecord("IP", ovs.PodNameToPortName(w.owner(), w.namespace, util.OvnProvider), obj{
 				"podName": w.owner(), "namespace": w.namespace, "subnet": w.subnet, "nodeName": "gw",
 				"ipAddress": w.ip, "v4IpAddress": w.ip, "v6IpAddress": "", "macAddress": w.mac, "containerID": "",
@@ -204,10 +217,14 @@ func adoptionRegion() []obj {
 	return out
 }
 
-const servicesClosed = "ip4.src == 10.240.0.0/15 && ip4.dst == 10.240.0.0/15"
+const (
+	servicesClosed = "ip4.src == 10.240.0.0/15 && ip4.dst == 10.240.0.0/15"
+	pairVip        = "adopt-pair"
+	pairAddress    = "10.1.0.240"
+)
 
 type workload struct {
-	pod, namespace, vm, subnet, router, ip, mac, groups string
+	pod, namespace, vm, subnet, router, ip, mac, groups, pair string
 }
 
 func (w workload) owner() string {
@@ -220,7 +237,7 @@ func (w workload) owner() string {
 func adoptionWorkloads() []workload {
 	return []workload{
 		{pod: "web-0", namespace: tenantOne, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.20", mac: "02:00:00:00:07:01", groups: "adopt-sg-web"},
-		{pod: "virt-launcher-db-1", vm: "db", namespace: tenantOne, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.21", mac: "02:00:00:00:07:02", groups: "adopt-sg-db"},
+		{pod: "virt-launcher-db-1", vm: "db", namespace: tenantOne, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.21", mac: "02:00:00:00:07:02", groups: "adopt-sg-db", pair: pairAddress},
 		{pod: "guest-0", namespace: tenantTwo, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.22", mac: "02:00:00:00:07:03"},
 		{pod: "solo-0", namespace: tenantThree, subnet: "adopt-solo", router: tenantThree + "-main", ip: "10.3.0.20", mac: "02:00:00:00:07:09"},
 	}
@@ -252,9 +269,7 @@ func newAdoption(t *testing.T) *adoption {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "region.yaml"), []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 	dump, err := netconvert.ReadDump(dir)
 	require.NoError(t, err)
-	// The source of the health checks is taken over by the controller (ruling N17).
-	accept := netconvert.Overrides{Accept: []string{"fabric.cloudyfolks.io/Vip " + webSubnet, "Vip " + webSubnet, "Vip /" + webSubnet}}
-	plan, err := netconvert.Convert(dump, netconvert.Options{Overrides: accept})
+	plan, err := netconvert.Convert(dump, netconvert.Options{})
 	require.NoError(t, err)
 	require.Empty(t, plan.Report.Blocked, "the region converts")
 	planDir := filepath.Join(t.TempDir(), "plan")
@@ -483,8 +498,12 @@ func (a *adoption) rows(opts *FakeControllerOptions, sgs []*fabricv1.SecurityGro
 	// The ports of the workloads.
 	for _, w := range adoptionWorkloads() {
 		name := ovs.PodNameToPortName(w.owner(), w.namespace, util.OvnProvider)
-		ok(nb.CreateLogicalSwitchPort(w.subnet, name, w.ip, w.mac, w.pod, w.namespace, true, w.groups, "", false, nil, w.router))
+		ok(nb.CreateLogicalSwitchPort(w.subnet, name, w.ip, w.mac, w.owner(), w.namespace, true, w.groups, w.pair, false, nil, w.router))
 	}
+	// The engine listed a virtual machine once for each of its pods.
+	parent := ovs.PodNameToPortName("db", tenantOne, util.OvnProvider)
+	ok(nb.CreateVirtualLogicalSwitchPort(pairVip, webSubnet, pairAddress))
+	ok(nb.SetVirtualLogicalSwitchPortVirtualParents(pairVip, parent+","+parent))
 	// The groups, by the handler of the engine itself.
 	for _, sg := range sgs {
 		_, err := c.config.FabricClient.FabricV1().SecurityGroups().Create(context.Background(), sg.DeepCopy(), metav1.CreateOptions{})
@@ -851,6 +870,7 @@ func TestAdoptionOfARegion(t *testing.T) {
 	a.quiet()
 	for _, line := range a.notReady() {
 		t.Log("not ready: ", line)
+		assert.NotContains(t, line, "PrivateIP ")
 	}
 	// The compiler writes the rules of a group anew, in one transaction: every old one
 	// stays in what it says. New are the drop of each group, which the engine keeps on a

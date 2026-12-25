@@ -87,7 +87,7 @@ func Convert(dump *Dump, opts Options) (*Plan, error) {
 		c.providerNetworks, c.bgpConfigurations, c.externalNetworks,
 		c.identities, c.networkObjects, c.subnetObjects, c.ipPools,
 		func() error { return c.securityGroups(opts.ConvertGroups) },
-		c.elasticIPs, c.internetGateways, c.loadBalancers, c.peerings, c.leftovers,
+		c.elasticIPs, c.internetGateways, c.loadBalancers, c.privateIPs, c.peerings, c.leftovers,
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {

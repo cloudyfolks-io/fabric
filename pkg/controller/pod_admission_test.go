@@ -794,3 +794,20 @@ func TestForwardingPortIsHeldToItsMACOnly(t *testing.T) {
 		})
 	}
 }
+
+// A finished virt-launcher pod has the name of the port of the running one.
+func TestUpdateOfAFinishedPodLeavesThePort(t *testing.T) {
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+	pod := f.tenantPod(t, map[string]string{
+		util.AllocatedAnnotation:              "true",
+		util.IPAddressAnnotation:              "10.1.0.2",
+		util.MacAddressAnnotation:             "00:00:00:00:00:01",
+		"fabric.cloudyfolks.io/port_security": "true",
+	})
+	pod.Spec.RestartPolicy = corev1.RestartPolicyNever
+	pod.Status.Phase = corev1.PodSucceeded
+
+	// The mock of the northbound database expects no call.
+	require.NoError(t, c.handleUpdatePodSecurity("a/p"))
+}

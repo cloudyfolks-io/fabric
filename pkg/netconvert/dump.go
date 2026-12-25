@@ -65,13 +65,20 @@ func (d *Dump) list(group, kind string) []*unstructured.Unstructured {
 	return out
 }
 
+func decodeInto(o *unstructured.Unstructured, into any) error {
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(o.Object, into); err != nil {
+		return fmt.Errorf("%s %s: %w", o.GetKind(), o.GetName(), err)
+	}
+	return nil
+}
+
 // decode reads the objects of a kind into T.
 func decode[T any](d *Dump, group, kind string) ([]T, error) {
 	objects := d.list(group, kind)
 	out := make([]T, len(objects))
 	for i, o := range objects {
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(o.Object, &out[i]); err != nil {
-			return nil, fmt.Errorf("%s %s: %w", kind, o.GetName(), err)
+		if err := decodeInto(o, &out[i]); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

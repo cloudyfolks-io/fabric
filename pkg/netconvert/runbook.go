@@ -20,7 +20,9 @@ const steps = `
 3. Upgrade the CRDs. Keep the CRDs of the old kinds and their objects: check that the
    installer does not remove a CRD that left its chart.
 4. Set ` + "`dry-run: \"true\"`" + ` in the ConfigMap kube-system/fabric-network-config.
-5. Apply this plan: ` + "`netconvert apply -plan DIR -dry-run`" + `, then without -dry-run.
+5. Apply this plan: ` + "`netconvert apply -plan DIR -dry-run`" + `, then without -dry-run. Use a
+   kubeconfig of the group system:masters: the objects carry the names of their records,
+   which nobody else may set.
 6. Start the new fabric-controller. It is in dry run and writes no row. Read its log: it
    must not announce that it would delete or replace a row, a route or a record. It
    announces LoadBalancer rows that it would add, as expected: the old rows are shared
@@ -31,7 +33,9 @@ const steps = `
 8. Delete the headless Services of the old load balancer rules, when they are still there.
    Check the balancers again.
 9. Update the daemons on the nodes.
-10. Only when all is well: ` + "`netconvert cleanup`" + ` lists what it removes,
+10. Only when all is well. Cleanup also removes the Vips that are named like their Subnet:
+    first check that each such Subnet record with health checks has the annotation
+    ` + "`fabric.cloudyfolks.io/health_check_source`" + `. ` + "`netconvert cleanup`" + ` lists what it removes,
     ` + "`netconvert cleanup -confirm`" + ` removes the finalizers and the CRDs of the old kinds.
 
 ## Rollback

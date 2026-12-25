@@ -50,8 +50,10 @@ func PortVIPs(ctx context.Context, c client.Reader, pod *corev1.Pod) (map[string
 	out := map[string][]string{}
 	for i := range list.Items {
 		pip := &list.Items[i]
-		// Not by generation: an edit of the holders must not take the address from those who stay.
-		if !pip.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(pip.Status.Conditions, netv1.ConditionAccepted) || !holds(pip, pod) {
+		// Not by generation: an edit of the holders must not take the address from those who
+		// stay. Not only once accepted: the converter writes the addresses of what runs
+		// before the controller looks at them.
+		if !pip.DeletionTimestamp.IsZero() || meta.IsStatusConditionFalse(pip.Status.Conditions, netv1.ConditionAccepted) || !holds(pip, pod) {
 			continue
 		}
 		pool, err := poolOf(ctx, c, pip)
@@ -66,11 +68,12 @@ func PortVIPs(ctx context.Context, c client.Reader, pod *corev1.Pod) (map[string
 }
 
 // Programmed returns the addresses whose virtual port has the port of a pod as a parent. It
-// says what a pod holds while its PrivateIPs cannot be read, or nothing may change.
-func Programmed(nb ovs.NbClient, pool, port string) ([]string, error) {
+// says what a pod holds while its PrivateIPs cannot be read, or nothing may change. isVip
+// names the ports that an earlier release made, which no PrivateIP has taken yet.
+func Programmed(nb ovs.NbClient, pool, port string, isVip func(string) bool) ([]string, error) {
 	ports, err := nb.ListLogicalSwitchPorts(false, map[string]string{switchKey: pool}, func(lsp *ovnnb.LogicalSwitchPort) bool {
 		_, ok := ownerOf(lsp)
-		return ok && lsp.Type == "virtual" && slices.Contains(splitList(lsp.Options[parentsKey]), port)
+		return lsp.Type == "virtual" && (ok || isVip(lsp.Name)) && slices.Contains(splitList(lsp.Options[parentsKey]), port)
 	})
 	var out []string
 	for _, lsp := range ports {
