@@ -320,31 +320,31 @@ Subnet by itself, once no health check refers to the Subnet.
 The controller does not remove the finalizers of a `Vip`. To delete one, remove
 its finalizers by hand. The controller then releases its address.
 
+A controller of v1.2.x does not read the annotation. After a rollback it probes
+from the `Vip` of the Subnet, and creates one with another address when there is
+none.
+
 ## Allowed address pairs by Vip name
 
 The controller ignores the pod annotation `fabric.cloudyfolks.io/aaps`, and it
 does not update `virtual-parents` of the switch port of a `Vip`. A `Vip` with a
-`selector` no longer follows its pods. On a pod with port security, the next
-port security update removes the address of the `Vip` from the allowed
-addresses, and the traffic of that address stops.
+`selector` no longer follows its pods. A `PrivateIP` with holders replaces this.
 
-Before the upgrade, list what depends on this:
+`netconvert` makes a `PrivateIP` of each `Vip` which is not named like its
+Subnet, with the address and MAC of the `Vip`. Its holders are the virtual
+machines and pods whose living pods name the `Vip`. Read `Skipped` in the plan:
 
-```bash
-kubectl get pods -A -o json | jq -r '.items[]
-  | select(.metadata.annotations["fabric.cloudyfolks.io/aaps"])
-  | "\(.metadata.namespace)/\(.metadata.name) \(.metadata.annotations["fabric.cloudyfolks.io/aaps"])"'
-kubectl get vips -o json | jq -r '.items[] | select(.spec.selector) | .metadata.name'
-```
+- A stopped virtual machine runs no pod, so it is no holder.
+- A pod which does not match the `selector` of the `Vip`, or names a `Vip`
+  without `spec.namespace`, is no holder.
 
-In the same window, move each address to a `PrivateIP` that names its holders.
-To keep port security open for an address, put it in the pod annotation
-`ovn.cloudyfolks.io/port_vips` (for another provider,
-`<provider>.cloudyfolks.io/port_vips`) before the upgrade.
+Add to `spec.holders` each of them which needs the address.
 
-A controller of v1.2.x does not read the annotation. After a rollback it probes
-from the `Vip` of the Subnet, and creates one with another address when there is
-none.
+Follow the order of the runbook in the plan. While the controller is in dry run,
+a port security update keeps the address on the pods which are virtual parents
+of the `Vip` port. After that, the holders of the `PrivateIP` decide. Without the
+`PrivateIP` objects, the next port security update removes the address from a pod
+with port security, and the traffic of that address stops.
 
 ## Load balancer frontend ownership
 
