@@ -2,6 +2,7 @@ package sweep
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/feature/portforward"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
@@ -147,4 +149,16 @@ func TestSweepSparesAVlanInUse(t *testing.T) {
 	require.NoError(t, x.sweeper.sweep(ctx))
 	require.True(t, exists(t, x.api.Client, used))
 	require.False(t, exists(t, x.api.Client, unused))
+}
+
+func TestSweepRemovesForwardsOfAGoneElasticIP(t *testing.T) {
+	x := newFixture(t)
+	owner := netapi.Owner{Kind: "ElasticIP", Namespace: x.api.Namespace(t), Name: "gone", UID: "uid"}
+	require.NoError(t, portforward.Sync(x.f.OVN, owner, "router", netip.MustParseAddr("203.0.113.9"),
+		[]portforward.Rule{{Protocol: netv1.ProtocolTCP, Port: 22, Backend: netip.MustParseAddr("10.0.0.5")}}, nil))
+
+	require.NoError(t, x.sweeper.sweep(ctx))
+	lbs, err := x.f.OVN.ListLoadBalancers(nil)
+	require.NoError(t, err)
+	require.Empty(t, lbs)
 }

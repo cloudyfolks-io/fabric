@@ -70,7 +70,28 @@ func (s *sweeper) Start(ctx context.Context) error {
 // sweep removes rows first and then records. An object counts as gone when none of its
 // kind has its name: the controller of an object that was made again takes its rows over.
 func (s *sweeper) sweep(ctx context.Context) error {
-	return errors.Join(s.sweepRows(ctx), s.sweepRecords(ctx))
+	return errors.Join(s.sweepRows(ctx), s.sweepWriters(ctx), s.sweepRecords(ctx))
+}
+
+// sweepWriters runs the sweeper of every other writer of owned rows.
+func (s *sweeper) sweepWriters(ctx context.Context) error {
+	if s.deps.Config().DryRun {
+		return nil
+	}
+	var failed []error
+	gone := func(owner netapi.Owner) bool {
+		yes, err := s.gone(ctx, owner)
+		if err != nil {
+			failed = append(failed, err)
+		}
+		return yes && err == nil
+	}
+	for writer, sweep := range netapi.Sweepers() {
+		if err := sweep(ctx, s.deps.NB, gone); err != nil {
+			failed = append(failed, fmt.Errorf("sweep the rows of %s: %w", writer, err))
+		}
+	}
+	return errors.Join(failed...)
 }
 
 func (s *sweeper) sweepRows(ctx context.Context) error {
