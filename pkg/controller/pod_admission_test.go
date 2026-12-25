@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -618,4 +619,48 @@ func TestAdmissionRequiresPortSecurity(t *testing.T) {
 	patch, err = f.admit("a", f.record, nil)
 	require.NoError(t, err)
 	require.NotContains(t, patch, key)
+}
+
+// Whoever may patch a pod writes its annotations: after the allocation a restricted pod
+// takes its address, MAC and subnet from its IP record.
+func TestPortTakesTheRecordedAddress(t *testing.T) {
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+	c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("test-sync-sg-ports", nil)
+	ips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, ips.Add(&fabricv1.IP{
+		ObjectMeta: metav1.ObjectMeta{Name: "p.a"},
+		Spec: fabricv1.IPSpec{
+			Namespace: "a", PodName: "p", Subnet: f.record.Name,
+			IPAddress: "10.1.0.2", MacAddress: "00:00:00:00:00:01",
+		},
+	}))
+	c.ipsLister = fabriclister.NewIPLister(ips)
+	require.NoError(t, f.fakeInformers.subnetInformer.Informer().GetStore().Add(subnetRecord("b.s.hash", ownerLabels("Subnet", "b", "s"))))
+	f.tenantPod(t, map[string]string{
+		util.AllocatedAnnotation:              "true",
+		util.LogicalSwitchAnnotation:          "b.s.hash",
+		util.IPAddressAnnotation:              "10.1.0.9",
+		util.MacAddressAnnotation:             "00:00:00:00:00:09",
+		"fabric.cloudyfolks.io/port_security": "true",
+	})
+	f.mockOvnClient.EXPECT().SetLogicalSwitchPortSecurity(true, "p.a", "00:00:00:00:00:01", "10.1.0.2", "").Return(nil)
+	f.mockOvnClient.EXPECT().GetLogicalSwitchPort("p.a", false).Return(&ovnnb.LogicalSwitchPort{Name: "p.a", ExternalIDs: map[string]string{}}, nil)
+	f.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("p.a", map[string]string{"security_groups": ""}).Return(nil)
+
+	require.NoError(t, c.handleUpdatePodSecurity("a/p"))
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "p", Annotations: map[string]string{
+		util.LogicalSwitchAnnotation: "b.s.hash", util.IPAddressAnnotation: "10.1.0.9",
+	}}}
+	// The network API is not started when the addresses are restored at start-up.
+	c.publicAPI = publicAPI{}
+	podNet := &fabricNet{ProviderName: util.OvnProvider, Subnet: subnetRecord("b.s.hash", nil), Type: providerTypeOriginal}
+	recorded, err := c.recordedPod(pod, []*fabricNet{podNet})
+	require.NoError(t, err)
+	require.Equal(t, "10.1.0.2", recorded.Annotations[util.IPAddressAnnotation])
+	require.Equal(t, "00:00:00:00:00:01", recorded.Annotations[util.MacAddressAnnotation])
+	require.Equal(t, f.record.Name, recorded.Annotations[util.LogicalSwitchAnnotation])
+	require.Equal(t, f.record.Name, podNet.Subnet.Name)
+	require.Equal(t, "10.1.0.9", pod.Annotations[util.IPAddressAnnotation], "the object of the cache stays")
 }

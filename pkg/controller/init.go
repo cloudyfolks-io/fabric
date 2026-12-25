@@ -463,6 +463,11 @@ func (c *Controller) InitIPAM() error {
 			continue
 		}
 
+		// The records of restricted pods win: createOrUpdateIPCR would else write back
+		// what somebody patched into the annotations.
+		if pod, err = c.recordedPod(pod, podNets); err != nil {
+			return err
+		}
 		podType := getPodType(pod)
 		podName := c.getNameByPod(pod)
 		key := cache.NewObjectName(pod.Namespace, podName).String()

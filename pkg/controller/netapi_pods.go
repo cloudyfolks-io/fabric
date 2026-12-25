@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -14,9 +16,66 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
+
+// recordedPod is the pod with the address, MAC, switch and router of the IP records of
+// its restricted interfaces in place of its annotations, which whoever may patch the pod
+// writes. It puts the subnets of the records on the podNets.
+func (c *Controller) recordedPod(pod *v1.Pod, podNets []*fabricNet) (*v1.Pod, error) {
+	out := pod
+	for _, podNet := range podNets {
+		portName := ovs.PodNameToPortName(c.getNameByPod(pod), pod.Namespace, podNet.ProviderName)
+		record, err := c.ipsLister.Get(portName)
+		if k8serrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("IP record %s: %w", portName, err)
+		}
+		// A port name can be read two ways, because pod names have dots.
+		if record.Spec.Namespace != pod.Namespace || record.Spec.PodName != c.getNameByPod(pod) {
+			continue
+		}
+		subnet, err := c.subnetsLister.Get(record.Spec.Subnet)
+		if k8serrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("subnet %s: %w", record.Spec.Subnet, err)
+		}
+		if !isOvnSubnet(subnet) {
+			continue
+		}
+		// At start-up the network API cannot say who is restricted: every pod on a public
+		// Subnet then takes its record, which is never older than its annotations.
+		restricted := subnet.Labels[netv1.LabelOwnerUID] != ""
+		if c.publicAPI.reader != nil {
+			if restricted, err = c.isRestricted(pod.Namespace, subnet); err != nil {
+				return nil, err
+			}
+		}
+		if !restricted {
+			continue
+		}
+		if out == pod {
+			out = pod.DeepCopy()
+		}
+		for template, value := range map[string]string{
+			util.IPAddressAnnotationTemplate:     record.Spec.IPAddress,
+			util.MacAddressAnnotationTemplate:    record.Spec.MacAddress,
+			util.LogicalSwitchAnnotationTemplate: subnet.Name,
+			util.LogicalRouterAnnotationTemplate: subnet.Spec.Vpc,
+		} {
+			out.Annotations[fmt.Sprintf(template, podNet.ProviderName)] = value
+		}
+		podNet.Subnet = subnet
+	}
+	return out, nil
+}
 
 // watchPodPolicies writes the pods again when a public object changes what their
 // ports take: the bandwidth of a Subnet, or the static routes of a Network.

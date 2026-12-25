@@ -515,6 +515,13 @@ func (c *Controller) handleAddOrUpdatePod(key string) (err error) {
 		}
 	}
 
+	// What was just allocated is in the annotations, and the lister may not have it yet.
+	earlier := slices.DeleteFunc(slices.Clone(podNets), func(n *fabricNet) bool { return slices.Contains(needAllocatePodNets, n) })
+	if pod, err = c.recordedPod(pod, earlier); err != nil {
+		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=recordedPod error=%v", err)
+		return err
+	}
+
 	if err = c.reconcilePodDHCPOptions(pod, podNets); err != nil {
 		c.recorder.Eventf(pod, v1.EventTypeWarning, "PodNetworkUpdateFailed", "stage=reconcilePodDHCPOptions error=%v", err)
 		return err
@@ -1406,6 +1413,9 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		return err
 	}
 
+	if pod, err = c.recordedPod(pod, podNets); err != nil {
+		return err
+	}
 	if err = c.reconcilePodRates(pod, podNets); err != nil {
 		return err
 	}
