@@ -21,6 +21,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/all"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/routerports"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // publicAPI is what the pod handlers need of the public network API.
@@ -34,6 +35,27 @@ func (c *Controller) networkClientConfig() *rest.Config {
 	cfg := rest.CopyConfig(c.config.KubeRestConfig)
 	cfg.ContentType, cfg.AcceptContentTypes = "", ""
 	return cfg
+}
+
+// networkAddresses shares the addresses of the OvnEips and Vips that public objects take
+// over. The OvnEips of router and switch ports are never taken over.
+func (c *Controller) networkAddresses(reader client.Reader) netapi.Addresses {
+	return addresses.New(c.ipam, addresses.Replaces(func(holder string) bool {
+		if eip, err := c.ovnEipsLister.Get(holder); err == nil {
+			return eip.Spec.Type != util.OvnEipTypeLRP && eip.Spec.Type != util.OvnEipTypeLSP
+		}
+		_, err := c.virtualIpsLister.Get(holder)
+		return err == nil
+	}, reader, netapi.Restorers()...))
+}
+
+// networkProgrammer writes the NAT and load balancer rows of public objects.
+func (c *Controller) networkProgrammer(config func() netapi.Config) netapi.Programmer {
+	options := []program.Option{program.WithGatewayPort(c.natGatewayPort)}
+	if monitors, ok := c.OVNSbClient.(program.Monitors); ok {
+		options = append(options, program.WithMonitors(monitors))
+	}
+	return program.New(c.OVNNbClient, config, options...)
 }
 
 // restoreNetworkClaims takes the addresses that public objects hold into IPAM.
@@ -51,7 +73,7 @@ func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create the client of the network API: %w", err)
 	}
-	return addresses.Restore(ctx, reader, addresses.New(c.ipam), restorers)
+	return addresses.Restore(ctx, reader, c.networkAddresses(reader), restorers)
 }
 
 // startNetworkAPI runs the controllers of the public network API. Without a
@@ -87,8 +109,8 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 
 	added, err := all.Setup(mgr, &netapi.Deps{
 		NB:        c.OVNNbClient,
-		Program:   program.New(c.OVNNbClient, config),
-		Addresses: addresses.New(c.ipam),
+		Program:   c.networkProgrammer(config),
+		Addresses: c.networkAddresses(reader),
 		Router:    routerports.New(c.OVNNbClient, c.ipam),
 		Config:    config,
 		Recorder:  c.recorder,
