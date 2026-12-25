@@ -233,6 +233,12 @@ func (c *Controller) formatSubnet(subnet *fabricv1.Subnet) (*fabricv1.Subnet, er
 		newSubnet.Spec.EnableLb = nil
 	}
 
+	if newSubnet.Spec.Transit {
+		newSubnet.Spec.EnableLb = new(false)
+		// No router answers on a transit switch, so a pod would wait for its gateway forever.
+		newSubnet.Spec.DisableGatewayCheck = true
+	}
+
 	if newSubnet.Spec.U2OInterconnectionIP != "" && !newSubnet.Spec.U2OInterconnection {
 		newSubnet.Spec.U2OInterconnectionIP = ""
 	}
@@ -766,8 +772,8 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		return err
 	}
 
-	needRouter := subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway ||
-		(subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection)
+	needRouter := !subnet.Spec.Transit && (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway ||
+		(subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection))
 
 	randomAllocateGW := !subnet.Spec.LogicalGateway && vpc.Spec.EnableExternal && subnet.Name == c.config.ExternalGatewaySwitch
 
@@ -867,6 +873,38 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		return err
 	}
 
+	// The ACLs of a transit switch belong to who uses it.
+	if subnet.Spec.Transit {
+		if err := c.patchSubnetStatus(subnet, "SetTransitSwitchSuccess", ""); err != nil {
+			klog.Error(err)
+			return err
+		}
+	} else if err := c.reconcileSubnetACLs(subnet); err != nil {
+		return err
+	}
+
+	c.updateVpcStatusQueue.Add(subnet.Spec.Vpc)
+
+	ippools, err := c.ippoolLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list ippools: %v", err)
+		return err
+	}
+
+	for _, p := range ippools {
+		if p.Spec.Subnet == subnet.Name {
+			c.addOrUpdateIPPoolQueue.Add(p.Name)
+		}
+	}
+
+	c.enqueueDNSZonesForVpc(subnet.Spec.Vpc)
+
+	return nil
+}
+
+// reconcileSubnetACLs writes the ACLs that private and acls of the subnet ask for.
+func (c *Controller) reconcileSubnetACLs(subnet *fabricv1.Subnet) error {
+	var err error
 	if subnet.Spec.Private {
 		if privErr := c.OVNNbClient.SetLogicalSwitchPrivate(subnet.Name, subnet.Spec.CIDRBlock, c.config.NodeSwitchCIDR, subnet.Spec.AllowSubnets); privErr != nil {
 			klog.Error(privErr)
@@ -905,22 +943,6 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		}
 		return aclErr
 	}
-
-	c.updateVpcStatusQueue.Add(subnet.Spec.Vpc)
-
-	ippools, err := c.ippoolLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list ippools: %v", err)
-		return err
-	}
-
-	for _, p := range ippools {
-		if p.Spec.Subnet == subnet.Name {
-			c.addOrUpdateIPPoolQueue.Add(p.Name)
-		}
-	}
-
-	c.enqueueDNSZonesForVpc(subnet.Spec.Vpc)
 
 	return nil
 }
@@ -1102,6 +1124,26 @@ func (c *Controller) reconcileSubnet(subnet *fabricv1.Subnet) error {
 		return err
 	}
 
+	// A transit switch is on no router, so there is nothing to route.
+	if !subnet.Spec.Transit {
+		if err := c.reconcileSubnetRoutes(subnet); err != nil {
+			return err
+		}
+	}
+
+	if err := c.reconcileVlan(subnet); err != nil {
+		klog.Errorf("reconcile vlan for subnet %s failed, %v", subnet.Name, err)
+		return err
+	}
+
+	if err := c.reconcileVips(subnet); err != nil {
+		klog.Errorf("reconcile vips for subnet %s failed, %v", subnet.Name, err)
+		return err
+	}
+	return nil
+}
+
+func (c *Controller) reconcileSubnetRoutes(subnet *fabricv1.Subnet) error {
 	if err := c.reconcileRouteTableForSubnet(subnet); err != nil {
 		klog.Errorf("reconcile route table for subnet %s failed, %v", subnet.Name, err)
 		return err
@@ -1122,16 +1164,6 @@ func (c *Controller) reconcileSubnet(subnet *fabricv1.Subnet) error {
 			klog.Errorf("sync u2o overlay cidrs for subnet %s failed: %v", subnet.Name, err)
 			return err
 		}
-	}
-
-	if err := c.reconcileVlan(subnet); err != nil {
-		klog.Errorf("reconcile vlan for subnet %s failed, %v", subnet.Name, err)
-		return err
-	}
-
-	if err := c.reconcileVips(subnet); err != nil {
-		klog.Errorf("reconcile vips for subnet %s failed, %v", subnet.Name, err)
-		return err
 	}
 	return nil
 }

@@ -116,7 +116,11 @@ kubectl delete --ignore-not-found crd \
   ovn-eips.fabric.cloudyfolks.io \
   subnets.fabric.cloudyfolks.io \
   vpcs.fabric.cloudyfolks.io \
-  ips.fabric.cloudyfolks.io
+  ips.fabric.cloudyfolks.io \
+  routepolicies.gateway.network.cloudyfolks.io
+
+# The chart marks the Gateway API CRDs that it installed; others stay.
+kubectl delete --ignore-not-found crd -l gateway.network.cloudyfolks.io/installed-by=fabric
 
 # Remove annotations/labels in namespaces and nodes
 kubectl annotate node --all fabric.cloudyfolks.io/cidr-

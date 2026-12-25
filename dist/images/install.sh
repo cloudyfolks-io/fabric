@@ -6887,6 +6887,12 @@ spec:
               routeTable:
                 description: Route table associated with the subnet.
                 type: string
+              transit:
+                description: |-
+                  A transit switch: it gets no router port, no cluster load balancers and no Subnet
+                  ACLs. Whoever uses it attaches the routers. Set it when the subnet is created: turning
+                  it on later leaves the routes and ACLs of before.
+                type: boolean
               u2oFeatures:
                 description: Feature configurations for underlay to overlay interconnection.
                 properties:

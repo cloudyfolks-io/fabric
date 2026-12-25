@@ -97,6 +97,17 @@ spec:
           annotations:
             summary: 'OVSDB p95 request latency above 100ms on {{`{{ $labels.instance }}`}} ({{`{{ $labels.db }}`}}/{{`{{ $labels.method }}`}})'
             description: 'The p95 latency of OVSDB client requests for job {{`{{ $labels.job }}`}}, instance {{`{{ $labels.instance }}`}}, db {{`{{ $labels.db }}`}}, method {{`{{ $labels.method }}`}} has exceeded 100ms for more than 10 minutes.'
+    {{- if (.Values.gateway).enabled }}
+    - name: fabric.gateway
+      rules:
+        - alert: FabricGatewayConfigRejected
+          expr: increase(fabric_gateway_config_rejected_total{reason="nack"}[15m]) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: Envoy refused the configuration of the gateway
+            description: 'Running Envoys keep what they had. An Envoy that starts now gets only the refused version and serves nothing of that type. The log of fabric-controller names the reason.'
+    {{- end }}
     {{- with .Values.prometheusRule.additionalGroups }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
