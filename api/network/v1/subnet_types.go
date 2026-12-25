@@ -26,6 +26,10 @@ type SubnetSpec struct {
 	// +kubebuilder:validation:XValidation:rule="isIP(self)",message="gateway must be an IP address"
 	// +optional
 	Gateway string `json:"gateway,omitempty"`
+	// Pods of the namespace of the Subnet that name no Subnet attach to it. A namespace
+	// has one: the oldest, a younger one is refused.
+	// +optional
+	Default bool `json:"default,omitempty"`
 	// Addresses that are never allocated: "a" or "a..b".
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MaxLength=92

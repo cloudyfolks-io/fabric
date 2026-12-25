@@ -15,13 +15,23 @@ type NetworkPeeringSpec struct {
 	// The other Network.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="peerRef is immutable"
 	PeerRef ObjectRef `json:"peerRef"`
-	// Remote ranges to import. Empty means all.
+	// Remote ranges to import. Empty means all the ranges of the peer. A range outside of
+	// them is imported only when it is named here and the NetworkPeering of the peer
+	// exports a range that contains it.
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="self.all(c, isCIDR(c) && string(cidr(c).masked()) == c)",message="routes must be canonical CIDRs"
 	// +listType=set
 	// +optional
 	Routes []string `json:"routes,omitempty"`
+	// What the peer may reach through this Network beyond its own ranges. Empty means
+	// nothing. A default route makes the peer leave through this Network.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=43
+	// +kubebuilder:validation:XValidation:rule="self.all(c, isCIDR(c) && string(cidr(c).masked()) == c)",message="exports must be canonical CIDRs"
+	// +listType=set
+	// +optional
+	Exports []string `json:"exports,omitempty"`
 }
 
 // NetworkPeeringStatus is the observed state of a NetworkPeering.
