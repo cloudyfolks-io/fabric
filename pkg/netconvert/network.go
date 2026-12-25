@@ -111,9 +111,11 @@ func (c *converter) peerRoute(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (l
 // a transit network and the routes of peerings come from other objects.
 func (c *converter) staticRoutes(vpc *fabricv1.Vpc, cidrs []string) []netv1.StaticRoute {
 	var out []netv1.StaticRoute
+	// The Network controller writes the default route through a transit network, and through
+	// an external network that the router is on itself.
 	gateways := map[string]bool{}
-	for _, external := range c.external {
-		if external.Spec.Purpose == netv1.PurposeTransit {
+	for record, external := range c.external {
+		if external.Spec.Purpose == netv1.PurposeTransit || slices.Contains(vpc.Spec.ExtraExternalSubnets, record) {
 			for _, gateway := range external.Spec.Gateways {
 				gateways[gateway] = true
 			}
