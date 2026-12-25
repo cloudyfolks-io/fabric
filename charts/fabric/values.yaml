@@ -453,7 +453,7 @@ apiNad:
 # @section -- Gateway configuration
 # @default -- "{}"
 gateway:
-  # -- Run the gateway and Envoy. Kubernetes 1.30 or newer is needed.
+  # -- Run Envoy. No process serves its configuration yet. Kubernetes 1.30 or newer is needed.
   # @section -- Gateway configuration
   enabled: false
   # installCRDs overrides whether the chart installs the Gateway API CRDs. Unset: helm install and

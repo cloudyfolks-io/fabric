@@ -318,7 +318,7 @@ rules:
     verbs:
       - get
 {{- if (.Values.gateway).enabled }}
-  # The gateway controller, which runs in fabric-controller.
+  # The rights of the gateway controller. No process runs it yet.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gatewayclasses", "gateways", "listenersets", "httproutes", "referencegrants", "backendtlspolicies"]
     verbs: ["get", "list", "watch"]

@@ -1,8 +1,9 @@
 // Package controller runs the gateway: it reads the objects, translates them and serves Envoy.
 //
-// It runs inside fabric-controller, on its leader, and does nothing until the Gateway API
-// CRDs are served and the namespace of Envoy exists, which the chart makes when the
-// gateway is enabled.
+// It belongs to a process of its own, apart from fabric-controller, which is not built yet:
+// nothing calls Setup outside the tests. It does nothing until the Gateway API CRDs are
+// served and the namespace of Envoy exists, which the chart makes when the gateway is
+// enabled.
 package controller
 
 import (
