@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
 	"os"
 	"slices"
@@ -16,9 +15,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/dynamic"
 	kubeinformers "k8s.io/client-go/informers"
 	listerv1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
@@ -39,10 +41,6 @@ type Controller struct {
 	bgpConfSynced cache.InformerSynced
 	vpcLister     fabriclister.VpcLister
 	vpcSynced     cache.InformerSynced
-	ovnEipLister  fabriclister.OvnEipLister
-	ovnEipSynced  cache.InformerSynced
-	subnetLister  fabriclister.SubnetLister
-	subnetSynced  cache.InformerSynced
 	nodeLister    listerv1.NodeLister
 	nodeSynced    cache.InformerSynced
 	podLister     listerv1.PodLister
@@ -51,6 +49,9 @@ type Controller struct {
 	informerFactory       kubeinformers.SharedInformerFactory
 	podInformerFactory    kubeinformers.SharedInformerFactory
 	fabricInformerFactory fabricinformer.SharedInformerFactory
+
+	// dynamicClient reads objects that have no Go type.
+	dynamicClient dynamic.Interface
 
 	// externalNetworks serves the networks whose addresses FRR may announce.
 	externalNetworks ctrlcache.Cache
@@ -85,8 +86,6 @@ func NewController(config *Configuration) (*Controller, error) {
 
 	bgpConfInformer := fabricInformerFactory.Fabric().V1().BgpConves()
 	vpcInformer := fabricInformerFactory.Fabric().V1().Vpcs()
-	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
-	subnetInformer := fabricInformerFactory.Fabric().V1().Subnets()
 	nodeInformer := informerFactory.Core().V1().Nodes()
 	podInformer := podInformerFactory.Core().V1().Pods()
 
@@ -97,10 +96,6 @@ func NewController(config *Configuration) (*Controller, error) {
 		bgpConfSynced:         bgpConfInformer.Informer().HasSynced,
 		vpcLister:             vpcInformer.Lister(),
 		vpcSynced:             vpcInformer.Informer().HasSynced,
-		ovnEipLister:          ovnEipInformer.Lister(),
-		ovnEipSynced:          ovnEipInformer.Informer().HasSynced,
-		subnetLister:          subnetInformer.Lister(),
-		subnetSynced:          subnetInformer.Informer().HasSynced,
 		nodeLister:            nodeInformer.Lister(),
 		nodeSynced:            nodeInformer.Informer().HasSynced,
 		podLister:             podInformer.Lister(),
@@ -119,14 +114,21 @@ func NewController(config *Configuration) (*Controller, error) {
 	for _, informer := range []cache.SharedIndexInformer{
 		bgpConfInformer.Informer(),
 		vpcInformer.Informer(),
-		ovnEipInformer.Informer(),
-		subnetInformer.Informer(),
 		nodeInformer.Informer(),
 	} {
 		if _, err := informer.AddEventHandler(handler); err != nil {
 			return nil, err
 		}
 	}
+
+	// custom resources have no protobuf
+	restConfig := rest.CopyConfig(config.KubeRestConfig)
+	restConfig.ContentType, restConfig.AcceptContentTypes = "", ""
+	dynamicClient, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		return nil, fmt.Errorf("create the dynamic client: %w", err)
+	}
+	c.dynamicClient = dynamicClient
 
 	externalNetworks, err := newExternalNetworkCache(config.KubeRestConfig)
 	if err != nil {
@@ -149,7 +151,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	c.podInformerFactory.Start(ctx.Done())
 	c.fabricInformerFactory.Start(ctx.Done())
 
-	if !cache.WaitForCacheSync(ctx.Done(), c.bgpConfSynced, c.vpcSynced, c.ovnEipSynced, c.subnetSynced, c.nodeSynced, c.podSynced) {
+	if !cache.WaitForCacheSync(ctx.Done(), c.bgpConfSynced, c.vpcSynced, c.nodeSynced, c.podSynced) {
 		return errors.New("failed to wait for caches to sync")
 	}
 	if err := c.watchExternalNetworks(ctx); err != nil {
@@ -515,11 +517,10 @@ func (c *Controller) collectVpcAdvertisements() ([]VpcAdvertisement, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to list vpcs: %w", err)
 	}
-	eips, err := c.ovnEipLister.List(labels.Everything())
-	if err != nil {
-		return nil, fmt.Errorf("failed to list ovn-eips: %w", err)
+	if vpcs, err = c.withOldExternalPorts(vpcs); err != nil {
+		return nil, err
 	}
-	return vpcAdvertisements(vpcs, eips, netDevicePresent), nil
+	return vpcAdvertisements(vpcs, netDevicePresent), nil
 }
 
 func netDevicePresent(name string) bool {
@@ -534,7 +535,7 @@ func vrfDeviceName(dr *fabricv1.VpcDynamicRouting) string {
 	return fmt.Sprintf("ovnvrf%d", dr.VrfID)
 }
 
-func vpcAdvertisements(vpcs []*fabricv1.Vpc, eips []*fabricv1.OvnEip, devicePresent func(string) bool) []VpcAdvertisement {
+func vpcAdvertisements(vpcs []*fabricv1.Vpc, devicePresent func(string) bool) []VpcAdvertisement {
 	result := make([]VpcAdvertisement, 0, len(vpcs))
 	for _, vpc := range vpcs {
 		dr := vpc.Spec.DynamicRouting
@@ -549,7 +550,7 @@ func vpcAdvertisements(vpcs []*fabricv1.Vpc, eips []*fabricv1.OvnEip, devicePres
 			klog.Warningf("vpc %s: vrf device %s owns table %d and FRR table-direct does not follow routes of a vrf table, set maintainVrf to false, skipping advertisement", vpc.Name, device, dr.VrfID)
 			continue
 		}
-		lrpIP, err := lrpAddress(eips, vpc)
+		lrpIP, err := lrpAddress(vpc)
 		if err != nil {
 			klog.Warningf("vpc %s: %v, skipping advertisement", vpc.Name, err)
 			continue
@@ -564,34 +565,11 @@ func vpcAdvertisements(vpcs []*fabricv1.Vpc, eips []*fabricv1.OvnEip, devicePres
 }
 
 func (c *Controller) collectHostRouteEntries() ([]string, error) {
-	eips, err := c.ovnEipLister.List(labels.Everything())
-	if err != nil {
-		return nil, fmt.Errorf("failed to list ovn-eips: %w", err)
-	}
 	networks := &netv1.ExternalNetworkList{}
 	if err := c.externalNetworks.List(context.Background(), networks); err != nil {
 		return nil, fmt.Errorf("failed to list external networks: %w", err)
 	}
-	cidrBlocks := bgpExternalNetworkCIDRs(networks.Items)
-	for _, name := range advertisedSubnetNames(eips) {
-		subnet, err := c.subnetLister.Get(name)
-		if err != nil {
-			klog.Warningf("subnet %s not found, skipping its host routes in the advertise filter", name)
-			continue
-		}
-		cidrBlocks = append(cidrBlocks, subnet.Spec.CIDRBlock)
-	}
-	return hostRouteEntries(cidrBlocks), nil
-}
-
-func advertisedSubnetNames(eips []*fabricv1.OvnEip) []string {
-	names := make(map[string]struct{})
-	for _, eip := range eips {
-		if eip.Spec.Type == util.OvnEipTypeNAT && eip.Spec.ExternalSubnet != "" {
-			names[eip.Spec.ExternalSubnet] = struct{}{}
-		}
-	}
-	return slices.Sorted(maps.Keys(names))
+	return hostRouteEntries(bgpExternalNetworkCIDRs(networks.Items)), nil
 }
 
 func hostRouteEntries(cidrBlocks []string) []string {
@@ -618,8 +596,8 @@ func mergeAdvertiseEntries(base, extra []string) []string {
 	return merged
 }
 
-func lrpAddress(eips []*fabricv1.OvnEip, vpc *fabricv1.Vpc) (string, error) {
-	addresses := externalLrpAddresses(eips, vpc)
+func lrpAddress(vpc *fabricv1.Vpc) (string, error) {
+	addresses := externalLrpAddresses(vpc)
 	if subnet := vpc.Spec.DynamicRouting.ExternalSubnet; subnet != "" {
 		if address := addresses[subnet]; address != "" {
 			return address, nil
@@ -646,18 +624,53 @@ func lrpAddress(eips []*fabricv1.OvnEip, vpc *fabricv1.Vpc) (string, error) {
 // externalLrpAddresses returns the IPv4 address of the router ports of the VPC by
 // external subnet. A port that the status of the VPC does not have yet has the OvnEip of
 // an earlier release: the agent must not withdraw its routes during an upgrade.
-func externalLrpAddresses(eips []*fabricv1.OvnEip, vpc *fabricv1.Vpc) map[string]string {
+
+// externalLrpAddresses returns the IPv4 address of the router ports of the VPC by
+// external subnet.
+func externalLrpAddresses(vpc *fabricv1.Vpc) map[string]string {
 	addresses := map[string]string{}
-	for _, eip := range eips {
-		subnet := eip.Spec.ExternalSubnet
-		if eip.Spec.Type == util.OvnEipTypeLRP && subnet != "" && eip.Name == vpc.Name+"-"+subnet && eip.Status.V4Ip != "" {
-			addresses[subnet] = eip.Status.V4Ip
-		}
-	}
 	for _, port := range vpc.Status.ExternalPorts {
 		if address, _ := util.SplitStringIP(port.IP); address != "" {
 			addresses[port.Subnet] = address
 		}
 	}
 	return addresses
+}
+
+// An OvnEip of type lrp kept the address of a router port before the status of the Vpc
+// did. It is read without its Go type.
+var ovnEipResource = fabricv1.SchemeGroupVersion.WithResource("ovn-eips")
+
+// withOldExternalPorts adds the ports that the status of a VPC does not have yet from the
+// OvnEips of an earlier release: the agent must not withdraw its routes during an
+// upgrade. A VPC that it changes is a copy.
+func (c *Controller) withOldExternalPorts(vpcs []*fabricv1.Vpc) ([]*fabricv1.Vpc, error) {
+	if !slices.ContainsFunc(vpcs, func(v *fabricv1.Vpc) bool { return v.Spec.DynamicRouting.IsEnabled() }) {
+		return vpcs, nil
+	}
+	eips, err := c.dynamicClient.Resource(ovnEipResource).List(context.Background(), metav1.ListOptions{})
+	if k8serrors.IsNotFound(err) {
+		return vpcs, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to list ovn-eips: %w", err)
+	}
+	result := slices.Clone(vpcs)
+	for i, vpc := range vpcs {
+		if !vpc.Spec.DynamicRouting.IsEnabled() {
+			continue
+		}
+		stored := externalLrpAddresses(vpc)
+		changed := vpc.DeepCopy()
+		for _, eip := range eips.Items {
+			subnet, _, _ := unstructured.NestedString(eip.Object, "spec", "externalSubnet")
+			kind, _, _ := unstructured.NestedString(eip.Object, "spec", "type")
+			ip, _, _ := unstructured.NestedString(eip.Object, "status", "v4Ip")
+			if kind == util.OvnEipTypeLRP && subnet != "" && ip != "" && eip.GetName() == vpc.Name+"-"+subnet && stored[subnet] == "" {
+				changed.Status.ExternalPorts = append(changed.Status.ExternalPorts, fabricv1.VpcExternalPort{Subnet: subnet, IP: ip})
+			}
+		}
+		result[i] = changed
+	}
+	return result, nil
 }
