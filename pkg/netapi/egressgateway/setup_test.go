@@ -84,7 +84,8 @@ func (f *fixture) networks(t *testing.T) {
 	t.Helper()
 	for _, n := range []*netv1.ExternalNetwork{f.external, f.via} {
 		f.api.Create(t, n)
-		n.Status.OVNName = n.Name
+		// The record of an adopted ExternalNetwork has a name of its own.
+		n.Status.OVNName = n.Name + ".rec"
 		require.NoError(t, f.api.Client.Status().Update(context.Background(), n))
 	}
 }
@@ -150,11 +151,11 @@ func TestEgressGatewayProgramsTheRouter(t *testing.T) {
 	owner, ok := f.Router.Router(f.router)
 	require.True(t, ok)
 	require.Equal(t, f.owner(), owner)
-	require.True(t, f.Router.Attached(f.router, f.external.Name))
-	require.True(t, f.Router.Attached(f.router, f.via.Name))
+	require.True(t, f.Router.Attached(f.router, f.external.Status.OVNName))
+	require.True(t, f.Router.Attached(f.router, f.via.Status.OVNName))
 	for _, a := range f.addresses {
 		require.Equal(t, f.router, f.Router.AnnouncedBy(a))
-		held, ok := f.Addresses.Held(f.external.Name, f.claimKey(a.String()))
+		held, ok := f.Addresses.Held(f.external.Status.OVNName, f.claimKey(a.String()))
 		require.True(t, ok)
 		require.Equal(t, []string{a.String()}, held.Addresses)
 	}
@@ -162,7 +163,7 @@ func TestEgressGatewayProgramsTheRouter(t *testing.T) {
 	rows, ok := f.Program.Of(f.owner())
 	require.True(t, ok)
 	require.Len(t, rows.NATs, 4)
-	require.Equal(t, netapi.NAT{Router: f.router, Type: "snat", ExternalIP: "192.0.2.11", LogicalIP: "100.66.1.64/26", ExternalNetwork: f.external.Name}, rows.NATs[1])
+	require.Equal(t, netapi.NAT{Router: f.router, Type: "snat", ExternalIP: "192.0.2.11", LogicalIP: "100.66.1.64/26", ExternalNetwork: f.external.Status.OVNName}, rows.NATs[1])
 
 	ids := f.owner().ExternalIDs(netapi.WriterEgress)
 	routes, err := f.OVN.ListLogicalRouterStaticRoutes(f.router, nil, nil, "", ids)
@@ -179,7 +180,7 @@ func TestEgressGatewayProgramsTheRouter(t *testing.T) {
 	f.gateway.Spec.Addresses = []string{"192.0.2.10"}
 	require.NoError(t, f.api.Client.Update(context.Background(), f.gateway))
 	require.Eventually(t, func() bool {
-		_, held := f.Addresses.Held(f.external.Name, f.claimKey("192.0.2.11"))
+		_, held := f.Addresses.Held(f.external.Status.OVNName, f.claimKey("192.0.2.11"))
 		rows, _ := f.Program.Of(f.owner())
 		return !held && len(rows.NATs) == 4 && rows.NATs[1].ExternalIP == "192.0.2.10"
 	}, waitFor, tick)
@@ -192,9 +193,9 @@ func TestEgressGatewayProgramsTheRouter(t *testing.T) {
 	require.False(t, programmed)
 	_, exists := f.Router.Router(f.router)
 	require.False(t, exists)
-	require.False(t, f.Router.Attached(f.router, f.external.Name))
-	require.False(t, f.Router.Attached(f.router, f.via.Name))
-	_, held := f.Addresses.Held(f.external.Name, f.claimKey("192.0.2.10"))
+	require.False(t, f.Router.Attached(f.router, f.external.Status.OVNName))
+	require.False(t, f.Router.Attached(f.router, f.via.Status.OVNName))
+	_, held := f.Addresses.Held(f.external.Status.OVNName, f.claimKey("192.0.2.10"))
 	require.False(t, held)
 }
 
@@ -206,7 +207,7 @@ func TestEgressGatewayRefuses(t *testing.T) {
 		"address-outside": {func(_ *testing.T, f *fixture) { f.gateway.Spec.Addresses = []string{"198.51.100.1"} }, netv1.ReasonAddressInUse},
 		"address-gateway": {func(_ *testing.T, f *fixture) { f.gateway.Spec.Addresses = []string{"192.0.2.1"} }, netv1.ReasonAddressReserved},
 		"address-held": {func(t *testing.T, f *fixture) {
-			_, err := f.Addresses.Claim(context.Background(), netapi.Claim{Pool: f.external.Name, Key: "ElasticIP/a/b", Addresses: []string{"192.0.2.11"}})
+			_, err := f.Addresses.Claim(context.Background(), netapi.Claim{Pool: f.external.Status.OVNName, Key: "ElasticIP/a/b", Addresses: []string{"192.0.2.11"}})
 			require.NoError(t, err)
 		}, netv1.ReasonAddressInUse},
 		"via-not-shared": {func(_ *testing.T, f *fixture) { f.gateway.Spec.ViaRef.Name = f.external.Name }, netv1.ReasonNoSharedServices},
@@ -226,7 +227,7 @@ func TestEgressGatewayRefuses(t *testing.T) {
 			require.False(t, programmed)
 			_, exists := f.Router.Router(f.router)
 			require.False(t, exists)
-			_, held := f.Addresses.Held(f.external.Name, f.claimKey("192.0.2.10"))
+			_, held := f.Addresses.Held(f.external.Status.OVNName, f.claimKey("192.0.2.10"))
 			require.False(t, held, "a refused gateway holds no address")
 		})
 	}
@@ -246,7 +247,7 @@ func TestEgressGatewayDryRun(t *testing.T) {
 	require.False(t, exists)
 	_, programmed := f.Program.Of(f.owner())
 	require.False(t, programmed)
-	_, held := f.Addresses.Held(f.external.Name, f.claimKey("192.0.2.10"))
+	_, held := f.Addresses.Held(f.external.Status.OVNName, f.claimKey("192.0.2.10"))
 	require.False(t, held)
 }
 
@@ -308,7 +309,7 @@ func TestEgressGatewayClaimsAreRestored(t *testing.T) {
 		claims = append(claims, got...)
 	}
 	for _, a := range []string{"192.0.2.10", "192.0.2.11"} {
-		require.Contains(t, claims, netapi.Claim{Pool: f.external.Name, Key: f.claimKey(a), Addresses: []string{a}})
+		require.Contains(t, claims, netapi.Claim{Pool: f.external.Status.OVNName, Key: f.claimKey(a), Addresses: []string{a}})
 	}
 }
 
@@ -319,7 +320,7 @@ func (f *fixture) restored(t *testing.T) []string {
 	require.NoError(t, netaddresses.Restore(context.Background(), f.api.Client, a, netapi.Restorers()))
 	var held []string
 	for _, address := range []string{"192.0.2.10", "192.0.2.11"} {
-		if _, ok := a.Held(f.external.Name, f.claimKey(address)); ok {
+		if _, ok := a.Held(f.external.Status.OVNName, f.claimKey(address)); ok {
 			held = append(held, address)
 		}
 	}
@@ -336,7 +337,7 @@ func (f *fixture) setAddresses(t *testing.T, addresses ...string) {
 }
 
 func (f *fixture) held(address string) bool {
-	_, ok := f.Addresses.Held(f.external.Name, f.claimKey(address))
+	_, ok := f.Addresses.Held(f.external.Status.OVNName, f.claimKey(address))
 	return ok
 }
 
@@ -390,7 +391,7 @@ func TestEgressGatewayKeepsADroppedAddressWhileTheNATUsesIt(t *testing.T) {
 func TestEgressGatewayTriesARefusedAddressAgain(t *testing.T) {
 	f := newFixture(t, "retry")
 	f.networks(t)
-	_, err := f.Addresses.Claim(context.Background(), netapi.Claim{Pool: f.external.Name, Key: "ElasticIP/a/b", Addresses: []string{"192.0.2.11"}})
+	_, err := f.Addresses.Claim(context.Background(), netapi.Claim{Pool: f.external.Status.OVNName, Key: "ElasticIP/a/b", Addresses: []string{"192.0.2.11"}})
 	require.NoError(t, err)
 	retry := *egressgateway.ClaimRetry
 	*egressgateway.ClaimRetry = 200 * time.Millisecond
@@ -401,7 +402,7 @@ func TestEgressGatewayTriesARefusedAddressAgain(t *testing.T) {
 	f.condition(t, netv1.ConditionAccepted, metav1.ConditionFalse, netv1.ReasonAddressInUse)
 
 	// No watched object changes.
-	f.Addresses.Release(f.external.Name, "ElasticIP/a/b")
+	f.Addresses.Release(f.external.Status.OVNName, "ElasticIP/a/b")
 	f.condition(t, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady)
 }
 

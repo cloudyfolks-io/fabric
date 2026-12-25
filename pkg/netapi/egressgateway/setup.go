@@ -2,6 +2,7 @@
 package egressgateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -69,7 +70,9 @@ func (r *reconciler) all(ctx context.Context, _ client.Object) []reconcile.Reque
 // plan is a spec with its references resolved.
 type plan struct {
 	// The record of the ExternalNetwork, which is the pool. Empty until it is made.
-	pool       string
+	pool string
+	// port and via are the records that the router has its two ports on.
+	port, via  string
 	nextHop    netip.Addr
 	identities netip.Prefix
 	blocks     []egress.Block
@@ -104,9 +107,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return refuse(err)
 	}
-	if p.pool == "" {
+	if p.pool == "" || p.port == "" || p.via == "" {
 		netapi.Accept(status, gateway.Generation)
-		netapi.NotReady(status, gateway.Generation, netv1.ReasonPending, "ExternalNetwork "+gateway.Spec.ExternalNetworkRef.Name+" is not programmed yet")
+		netapi.NotReady(status, gateway.Generation, netv1.ReasonPending, "ExternalNetwork "+gateway.Spec.ExternalNetworkRef.Name+" or what it needs is not programmed yet")
 		return ctrl.Result{}, publish()
 	}
 	if r.deps.Config().DryRun {
@@ -204,7 +207,7 @@ func (r *reconciler) plan(ctx context.Context, g *netv1.EgressGateway) (plan, er
 			return plan{}, err
 		}
 	}
-	p := plan{pool: external.Status.OVNName}
+	p := plan{pool: external.Status.OVNName, port: carrier.Status.OVNName, via: via.Status.OVNName}
 	i := slices.IndexFunc(carrier.Spec.Gateways, func(v string) bool {
 		a, err := netip.ParseAddr(v)
 		return err == nil && a.Is4()
@@ -268,13 +271,13 @@ func (r *reconciler) release(claims ...netapi.Claim) {
 
 // program makes the router, its two legs and its rows.
 func (r *reconciler) program(ctx context.Context, g *netv1.EgressGateway, owner netapi.Owner, p plan) error {
-	router, external := routerPrefix+g.Name, g.Spec.ExternalNetworkRef.Name
+	router, external := routerPrefix+g.Name, p.port
 	if err := r.deps.Router.EnsureRouter(router, owner); err != nil {
 		return fmt.Errorf("create router %s: %w", router, err)
 	}
-	_, shared, err := r.deps.Router.AttachExternal(router, g.Spec.ViaRef.Name)
+	_, shared, err := r.deps.Router.AttachExternal(router, p.via)
 	if err != nil {
-		return fmt.Errorf("attach router %s to %s: %w", router, g.Spec.ViaRef.Name, err)
+		return fmt.Errorf("attach router %s to %s: %w", router, p.via, err)
 	}
 	i := slices.IndexFunc(shared, netip.Addr.Is4)
 	if i < 0 {
@@ -358,7 +361,11 @@ func (r *reconciler) remove(ctx context.Context, g *netv1.EgressGateway, owner n
 		if err := r.deps.Program.Remove(ctx, owner); err != nil {
 			return ctrl.Result{}, fmt.Errorf("remove the NAT of router %s: %w", router, err)
 		}
-		for _, network := range []string{g.Spec.ExternalNetworkRef.Name, g.Spec.ViaRef.Name} {
+		for _, name := range []string{g.Spec.ExternalNetworkRef.Name, g.Spec.ViaRef.Name} {
+			network, err := r.portRecord(ctx, name)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
 			if err := r.deps.Router.DetachExternal(router, network); err != nil {
 				return ctrl.Result{}, fmt.Errorf("detach router %s from %s: %w", router, network, err)
 			}
@@ -372,6 +379,19 @@ func (r *reconciler) remove(ctx context.Context, g *netv1.EgressGateway, owner n
 	}
 	controllerutil.RemoveFinalizer(g, netv1.Finalizer)
 	return ctrl.Result{}, r.client.Update(ctx, g)
+}
+
+// portRecord is the record that the router has its port on for an ExternalNetwork. A port
+// that is left goes with the router.
+func (r *reconciler) portRecord(ctx context.Context, name string) (string, error) {
+	n := &netv1.ExternalNetwork{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: name}, n); err != nil {
+		return name, client.IgnoreNotFound(err)
+	}
+	if ref := n.Spec.BGPTransitRef; n.Spec.Announce == netv1.AnnounceBGP && ref != nil {
+		return r.portRecord(ctx, ref.Name)
+	}
+	return cmp.Or(n.Status.OVNName, name), nil
 }
 
 // releaseAll gives back every address of a gateway whose rows are gone.
