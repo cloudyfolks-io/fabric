@@ -35,11 +35,6 @@ import (
 
 const kind = "Subnet"
 
-// annotationDefault says on a record that the binding of the namespace of its Subnet is
-// that of spec.default, so that it goes with the field. A binding that somebody else made
-// stays.
-const annotationDefault = "network.cloudyfolks.io/default-binding"
-
 // optionalFields of the record are removed when the Subnet does not ask for them, also
 // when another writer set them before the record was taken over.
 var optionalFields = []string{"enableDHCP", "dhcpV4Options", "dhcpV6Options", "mtu"}
@@ -269,7 +264,7 @@ func bind(desired, existing *fabricv1.Subnet, namespace string, bound bool) (unb
 	var have []string
 	marked := false
 	if existing != nil {
-		have, marked = existing.Spec.Namespaces, existing.Annotations[annotationDefault] == "true"
+		have, marked = existing.Spec.Namespaces, existing.Annotations[netapi.AnnotationDefaultBinding] == "true"
 	}
 	switch {
 	case bound:
@@ -282,7 +277,7 @@ func bind(desired, existing *fabricv1.Subnet, namespace string, bound bool) (unb
 	default:
 		return false
 	}
-	desired.Annotations = map[string]string{annotationDefault: strconv.FormatBool(bound)}
+	desired.Annotations = map[string]string{netapi.AnnotationDefaultBinding: strconv.FormatBool(bound)}
 	return len(desired.Spec.Namespaces) == 0 && len(have) != 0
 }
 

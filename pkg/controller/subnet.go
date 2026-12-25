@@ -26,6 +26,7 @@ import (
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -445,7 +446,7 @@ func (c *Controller) validateVpcBySubnet(subnet *fabricv1.Subnet) (*fabricv1.Vpc
 
 	if !vpc.Status.Default {
 		for _, ns := range subnet.Spec.Namespaces {
-			if !slices.Contains(vpc.Spec.Namespaces, ns) {
+			if !slices.Contains(vpc.Spec.Namespaces, ns) && !netapi.DefaultBinding(subnet, ns) {
 				err = fmt.Errorf("namespace '%s' is out of range to custom vpc '%s'", ns, vpc.Name)
 				klog.Error(err)
 				return vpc, err

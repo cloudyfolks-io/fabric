@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	ovnv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -44,7 +45,7 @@ func (v *ValidatingHook) SubnetCreateHook(ctx context.Context, req admission.Req
 
 		if o.Spec.Vpc == item.Name && item.Status.Standby && !item.Status.Default {
 			for _, ns := range o.Spec.Namespaces {
-				if !slices.Contains(item.Spec.Namespaces, ns) {
+				if !slices.Contains(item.Spec.Namespaces, ns) && !netapi.DefaultBinding(&o, ns) {
 					err := fmt.Errorf("namespace '%s' is out of range to custom vpc '%s'", ns, item.Name)
 					return ctrlwebhook.Errored(http.StatusBadRequest, err)
 				}

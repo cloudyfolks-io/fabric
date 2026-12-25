@@ -89,3 +89,15 @@ func DefaultRouteThroughPeering(vpc *fabricv1.Vpc) bool {
 		})
 	})
 }
+
+// AnnotationDefaultBinding says on a Subnet record that the binding of the namespace of its
+// Subnet is that of spec.default, so that it goes with the field. A binding that somebody
+// else made stays.
+const AnnotationDefaultBinding = "network.cloudyfolks.io/default-binding"
+
+// DefaultBinding says whether the record binds the namespace by spec.default of its Subnet.
+// Such a binding needs no entry in spec.namespaces of the Vpc record: the Subnet may be on
+// the Network already, and it binds only its own namespace.
+func DefaultBinding(record *fabricv1.Subnet, namespace string) bool {
+	return record.Annotations[AnnotationDefaultBinding] == "true" && record.Labels[netv1.LabelOwnerNamespace] == namespace
+}

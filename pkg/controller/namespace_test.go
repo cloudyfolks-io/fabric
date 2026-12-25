@@ -12,7 +12,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/keymutex"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -106,4 +108,43 @@ func Test_deletedIPPoolLeavesNamespace(t *testing.T) {
 			require.Equal(t, tt.want, got.Annotations[util.IPPoolAnnotation])
 		})
 	}
+}
+
+// spec.default of a public Subnet binds its namespace on a Network that nothing converted,
+// whose Vpc record lists no namespace. The engine takes that binding, first.
+func Test_defaultBindingOfAPublicSubnet(t *testing.T) {
+	const ns, router = "project", "project.net"
+	record := func(name, cidr string, marked bool) *fabricv1.Subnet {
+		s := &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{netv1.LabelOwnerNamespace: ns}},
+			Spec:       fabricv1.SubnetSpec{Vpc: router, CIDRBlock: cidr, Namespaces: []string{ns}},
+		}
+		if marked {
+			s.Annotations = map[string]string{netapi.AnnotationDefaultBinding: "true"}
+		}
+		return s
+	}
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}, Status: fabricv1.VpcStatus{Standby: true}}
+	controller, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs:       []*fabricv1.Vpc{vpc},
+		Subnets:    []*fabricv1.Subnet{record("first", "10.0.1.0/24", false), record("second", "10.0.2.0/24", true)},
+		Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: ns}}},
+	})
+	require.NoError(t, err)
+	ctrl := controller.fakeController
+
+	_, err = ctrl.validateVpcBySubnet(record("second", "10.0.2.0/24", true))
+	require.NoError(t, err)
+	_, err = ctrl.validateVpcBySubnet(record("first", "10.0.1.0/24", false))
+	require.ErrorContains(t, err, "out of range", "a binding that no default made needs the Vpc to list it")
+	other := record("second", "10.0.2.0/24", true)
+	other.Spec.Namespaces = append(other.Spec.Namespaces, "else")
+	_, err = ctrl.validateVpcBySubnet(other)
+	require.ErrorContains(t, err, "'else' is out of range")
+
+	require.NoError(t, ctrl.handleAddNamespace(ns))
+	got, err := ctrl.config.KubeClient.CoreV1().Namespaces().Get(context.Background(), ns, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "second,first", got.Annotations[util.LogicalSwitchAnnotation])
+	require.Equal(t, "10.0.2.0/24;10.0.1.0/24", got.Annotations[util.CidrAnnotation])
 }

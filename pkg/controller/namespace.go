@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -163,6 +164,15 @@ func (c *Controller) handleAddNamespace(key string) error {
 					lss = append([]string{s.Name}, lss...)
 				}
 			}
+		}
+	}
+
+	// spec.default of a public Subnet wins over what the records bind else, so it goes first.
+	for _, s := range subnets {
+		if i := slices.Index(lss, s.Name); i > 0 && netapi.DefaultBinding(s, key) {
+			lss = slices.Insert(slices.Delete(lss, i, i+1), 0, s.Name)
+			cidrs = slices.Insert(slices.Delete(cidrs, i, i+1), 0, s.Spec.CIDRBlock)
+			excludeIps = slices.Insert(slices.Delete(excludeIps, i, i+1), 0, strings.Join(s.Spec.ExcludeIps, ","))
 		}
 	}
 
