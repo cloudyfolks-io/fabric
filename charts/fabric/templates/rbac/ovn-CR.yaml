@@ -25,8 +25,6 @@ rules:
     resources:
       - vpcs
       - vpcs/status
-      - loadbalancer-pools
-      - loadbalancer-pools/status
       - subnets
       - subnets/status
       - ippools
@@ -40,20 +38,6 @@ rules:
       - provider-networks/status
       - security-groups
       - security-groups/status
-      - ovn-eips
-      - ovn-fips
-      - ovn-snat-rules
-      - ovn-eips/status
-      - ovn-fips/status
-      - ovn-snat-rules/status
-      - ovn-dnat-rules
-      - ovn-dnat-rules/status
-      - switch-lb-rules
-      - switch-lb-rules/status
-      - router-lb-rules
-      - router-lb-rules/status
-      - loadbalancers
-      - loadbalancers/status
       - dns-zones
       - dns-zones/status
       - bgp-confs
@@ -65,6 +49,15 @@ rules:
       - update
       - patch
       - watch
+      - delete
+  # the router ports of an earlier release, until netconvert has removed them
+  - apiGroups:
+      - "fabric.cloudyfolks.io"
+    resources:
+      - ovn-eips
+    verbs:
+      - get
+      - list
       - delete
   - apiGroups:
       - ""

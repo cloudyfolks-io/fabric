@@ -74,52 +74,12 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.IPPoolStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("IPSpec"):
 		return &fabricv1.IPSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancer"):
-		return &fabricv1.LoadBalancerApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerFrontend"):
-		return &fabricv1.LoadBalancerFrontendApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerPool"):
-		return &fabricv1.LoadBalancerPoolApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerPoolSpec"):
-		return &fabricv1.LoadBalancerPoolSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerPoolStatus"):
-		return &fabricv1.LoadBalancerPoolStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerPort"):
-		return &fabricv1.LoadBalancerPortApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerSpec"):
-		return &fabricv1.LoadBalancerSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("LoadBalancerStatus"):
-		return &fabricv1.LoadBalancerStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NatOutGoingPolicyMatch"):
 		return &fabricv1.NatOutGoingPolicyMatchApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NatOutgoingPolicyRule"):
 		return &fabricv1.NatOutgoingPolicyRuleApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("NatOutgoingPolicyRuleStatus"):
 		return &fabricv1.NatOutgoingPolicyRuleStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnDnatRule"):
-		return &fabricv1.OvnDnatRuleApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnDnatRuleSpec"):
-		return &fabricv1.OvnDnatRuleSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnDnatRuleStatus"):
-		return &fabricv1.OvnDnatRuleStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnEip"):
-		return &fabricv1.OvnEipApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnEipSpec"):
-		return &fabricv1.OvnEipSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnEipStatus"):
-		return &fabricv1.OvnEipStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnFip"):
-		return &fabricv1.OvnFipApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnFipSpec"):
-		return &fabricv1.OvnFipSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnFipStatus"):
-		return &fabricv1.OvnFipStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnSnatRule"):
-		return &fabricv1.OvnSnatRuleApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnSnatRuleSpec"):
-		return &fabricv1.OvnSnatRuleSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("OvnSnatRuleStatus"):
-		return &fabricv1.OvnSnatRuleStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("PolicyRoute"):
 		return &fabricv1.PolicyRouteApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("ProviderNetwork"):
@@ -130,14 +90,6 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.ProviderNetworkSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("ProviderNetworkStatus"):
 		return &fabricv1.ProviderNetworkStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RouterLBRule"):
-		return &fabricv1.RouterLBRuleApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RouterLBRulePort"):
-		return &fabricv1.RouterLBRulePortApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RouterLBRuleSpec"):
-		return &fabricv1.RouterLBRuleSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("RouterLBRuleStatus"):
-		return &fabricv1.RouterLBRuleStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("SecurityGroup"):
 		return &fabricv1.SecurityGroupApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("SecurityGroupRule"):
@@ -154,14 +106,6 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &fabricv1.SubnetSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("SubnetStatus"):
 		return &fabricv1.SubnetStatusApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("SwitchLBRule"):
-		return &fabricv1.SwitchLBRuleApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("SwitchLBRulePort"):
-		return &fabricv1.SwitchLBRulePortApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("SwitchLBRuleSpec"):
-		return &fabricv1.SwitchLBRuleSpecApplyConfiguration{}
-	case v1.SchemeGroupVersion.WithKind("SwitchLBRuleStatus"):
-		return &fabricv1.SwitchLBRuleStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("U2OFeatures"):
 		return &fabricv1.U2OFeaturesApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("Vip"):

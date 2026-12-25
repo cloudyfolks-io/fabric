@@ -45,7 +45,7 @@ func createLegacyLrpEip(t *testing.T, c *Controller, name, address, mac string) 
 	t.Helper()
 	eip := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": fabricv1.SchemeGroupVersion.String(),
-		"kind":       util.KindOvnEip,
+		"kind":       "OvnEip",
 		"metadata":   map[string]any{"name": name, "labels": map[string]any{util.OvnEipTypeLabel: util.OvnEipTypeLRP}},
 		"spec":       map[string]any{"externalSubnet": "public", "v4Ip": address, "macAddress": mac, "type": util.OvnEipTypeLRP},
 	}}

@@ -44,36 +44,8 @@ func (c *FakeFabricV1) IPPools() v1.IPPoolInterface {
 	return newFakeIPPools(c)
 }
 
-func (c *FakeFabricV1) LoadBalancers() v1.LoadBalancerInterface {
-	return newFakeLoadBalancers(c)
-}
-
-func (c *FakeFabricV1) LoadBalancerPools() v1.LoadBalancerPoolInterface {
-	return newFakeLoadBalancerPools(c)
-}
-
-func (c *FakeFabricV1) OvnDnatRules() v1.OvnDnatRuleInterface {
-	return newFakeOvnDnatRules(c)
-}
-
-func (c *FakeFabricV1) OvnEips() v1.OvnEipInterface {
-	return newFakeOvnEips(c)
-}
-
-func (c *FakeFabricV1) OvnFips() v1.OvnFipInterface {
-	return newFakeOvnFips(c)
-}
-
-func (c *FakeFabricV1) OvnSnatRules() v1.OvnSnatRuleInterface {
-	return newFakeOvnSnatRules(c)
-}
-
 func (c *FakeFabricV1) ProviderNetworks() v1.ProviderNetworkInterface {
 	return newFakeProviderNetworks(c)
-}
-
-func (c *FakeFabricV1) RouterLBRules() v1.RouterLBRuleInterface {
-	return newFakeRouterLBRules(c)
 }
 
 func (c *FakeFabricV1) SecurityGroups() v1.SecurityGroupInterface {
@@ -82,10 +54,6 @@ func (c *FakeFabricV1) SecurityGroups() v1.SecurityGroupInterface {
 
 func (c *FakeFabricV1) Subnets() v1.SubnetInterface {
 	return newFakeSubnets(c)
-}
-
-func (c *FakeFabricV1) SwitchLBRules() v1.SwitchLBRuleInterface {
-	return newFakeSwitchLBRules(c)
 }
 
 func (c *FakeFabricV1) Vips() v1.VipInterface {

@@ -32,17 +32,9 @@ type FabricV1Interface interface {
 	DNSZonesGetter
 	IPsGetter
 	IPPoolsGetter
-	LoadBalancersGetter
-	LoadBalancerPoolsGetter
-	OvnDnatRulesGetter
-	OvnEipsGetter
-	OvnFipsGetter
-	OvnSnatRulesGetter
 	ProviderNetworksGetter
-	RouterLBRulesGetter
 	SecurityGroupsGetter
 	SubnetsGetter
-	SwitchLBRulesGetter
 	VipsGetter
 	VlansGetter
 	VpcsGetter
@@ -69,36 +61,8 @@ func (c *FabricV1Client) IPPools() IPPoolInterface {
 	return newIPPools(c)
 }
 
-func (c *FabricV1Client) LoadBalancers() LoadBalancerInterface {
-	return newLoadBalancers(c)
-}
-
-func (c *FabricV1Client) LoadBalancerPools() LoadBalancerPoolInterface {
-	return newLoadBalancerPools(c)
-}
-
-func (c *FabricV1Client) OvnDnatRules() OvnDnatRuleInterface {
-	return newOvnDnatRules(c)
-}
-
-func (c *FabricV1Client) OvnEips() OvnEipInterface {
-	return newOvnEips(c)
-}
-
-func (c *FabricV1Client) OvnFips() OvnFipInterface {
-	return newOvnFips(c)
-}
-
-func (c *FabricV1Client) OvnSnatRules() OvnSnatRuleInterface {
-	return newOvnSnatRules(c)
-}
-
 func (c *FabricV1Client) ProviderNetworks() ProviderNetworkInterface {
 	return newProviderNetworks(c)
-}
-
-func (c *FabricV1Client) RouterLBRules() RouterLBRuleInterface {
-	return newRouterLBRules(c)
 }
 
 func (c *FabricV1Client) SecurityGroups() SecurityGroupInterface {
@@ -107,10 +71,6 @@ func (c *FabricV1Client) SecurityGroups() SecurityGroupInterface {
 
 func (c *FabricV1Client) Subnets() SubnetInterface {
 	return newSubnets(c)
-}
-
-func (c *FabricV1Client) SwitchLBRules() SwitchLBRuleInterface {
-	return newSwitchLBRules(c)
 }
 
 func (c *FabricV1Client) Vips() VipInterface {

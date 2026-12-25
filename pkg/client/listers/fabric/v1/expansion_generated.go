@@ -34,37 +34,9 @@ type IPListerExpansion interface{}
 // IPPoolLister.
 type IPPoolListerExpansion interface{}
 
-// LoadBalancerListerExpansion allows custom methods to be added to
-// LoadBalancerLister.
-type LoadBalancerListerExpansion interface{}
-
-// LoadBalancerPoolListerExpansion allows custom methods to be added to
-// LoadBalancerPoolLister.
-type LoadBalancerPoolListerExpansion interface{}
-
-// OvnDnatRuleListerExpansion allows custom methods to be added to
-// OvnDnatRuleLister.
-type OvnDnatRuleListerExpansion interface{}
-
-// OvnEipListerExpansion allows custom methods to be added to
-// OvnEipLister.
-type OvnEipListerExpansion interface{}
-
-// OvnFipListerExpansion allows custom methods to be added to
-// OvnFipLister.
-type OvnFipListerExpansion interface{}
-
-// OvnSnatRuleListerExpansion allows custom methods to be added to
-// OvnSnatRuleLister.
-type OvnSnatRuleListerExpansion interface{}
-
 // ProviderNetworkListerExpansion allows custom methods to be added to
 // ProviderNetworkLister.
 type ProviderNetworkListerExpansion interface{}
-
-// RouterLBRuleListerExpansion allows custom methods to be added to
-// RouterLBRuleLister.
-type RouterLBRuleListerExpansion interface{}
 
 // SecurityGroupListerExpansion allows custom methods to be added to
 // SecurityGroupLister.
@@ -73,10 +45,6 @@ type SecurityGroupListerExpansion interface{}
 // SubnetListerExpansion allows custom methods to be added to
 // SubnetLister.
 type SubnetListerExpansion interface{}
-
-// SwitchLBRuleListerExpansion allows custom methods to be added to
-// SwitchLBRuleLister.
-type SwitchLBRuleListerExpansion interface{}
 
 // VipListerExpansion allows custom methods to be added to
 // VipLister.

@@ -32,28 +32,12 @@ type Interface interface {
 	IPs() IPInformer
 	// IPPools returns a IPPoolInformer.
 	IPPools() IPPoolInformer
-	// LoadBalancers returns a LoadBalancerInformer.
-	LoadBalancers() LoadBalancerInformer
-	// LoadBalancerPools returns a LoadBalancerPoolInformer.
-	LoadBalancerPools() LoadBalancerPoolInformer
-	// OvnDnatRules returns a OvnDnatRuleInformer.
-	OvnDnatRules() OvnDnatRuleInformer
-	// OvnEips returns a OvnEipInformer.
-	OvnEips() OvnEipInformer
-	// OvnFips returns a OvnFipInformer.
-	OvnFips() OvnFipInformer
-	// OvnSnatRules returns a OvnSnatRuleInformer.
-	OvnSnatRules() OvnSnatRuleInformer
 	// ProviderNetworks returns a ProviderNetworkInformer.
 	ProviderNetworks() ProviderNetworkInformer
-	// RouterLBRules returns a RouterLBRuleInformer.
-	RouterLBRules() RouterLBRuleInformer
 	// SecurityGroups returns a SecurityGroupInformer.
 	SecurityGroups() SecurityGroupInformer
 	// Subnets returns a SubnetInformer.
 	Subnets() SubnetInformer
-	// SwitchLBRules returns a SwitchLBRuleInformer.
-	SwitchLBRules() SwitchLBRuleInformer
 	// Vips returns a VipInformer.
 	Vips() VipInformer
 	// Vlans returns a VlanInformer.
@@ -93,44 +77,9 @@ func (v *version) IPPools() IPPoolInformer {
 	return &iPPoolInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
-// LoadBalancers returns a LoadBalancerInformer.
-func (v *version) LoadBalancers() LoadBalancerInformer {
-	return &loadBalancerInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// LoadBalancerPools returns a LoadBalancerPoolInformer.
-func (v *version) LoadBalancerPools() LoadBalancerPoolInformer {
-	return &loadBalancerPoolInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// OvnDnatRules returns a OvnDnatRuleInformer.
-func (v *version) OvnDnatRules() OvnDnatRuleInformer {
-	return &ovnDnatRuleInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// OvnEips returns a OvnEipInformer.
-func (v *version) OvnEips() OvnEipInformer {
-	return &ovnEipInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// OvnFips returns a OvnFipInformer.
-func (v *version) OvnFips() OvnFipInformer {
-	return &ovnFipInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// OvnSnatRules returns a OvnSnatRuleInformer.
-func (v *version) OvnSnatRules() OvnSnatRuleInformer {
-	return &ovnSnatRuleInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
 // ProviderNetworks returns a ProviderNetworkInformer.
 func (v *version) ProviderNetworks() ProviderNetworkInformer {
 	return &providerNetworkInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// RouterLBRules returns a RouterLBRuleInformer.
-func (v *version) RouterLBRules() RouterLBRuleInformer {
-	return &routerLBRuleInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // SecurityGroups returns a SecurityGroupInformer.
@@ -141,11 +90,6 @@ func (v *version) SecurityGroups() SecurityGroupInformer {
 // Subnets returns a SubnetInformer.
 func (v *version) Subnets() SubnetInformer {
 	return &subnetInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
-}
-
-// SwitchLBRules returns a SwitchLBRuleInformer.
-func (v *version) SwitchLBRules() SwitchLBRuleInformer {
-	return &switchLBRuleInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // Vips returns a VipInformer.

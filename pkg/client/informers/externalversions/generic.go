@@ -61,28 +61,12 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().IPs().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("ippools"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().IPPools().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("loadbalancers"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().LoadBalancers().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("loadbalancer-pools"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().LoadBalancerPools().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("ovn-dnat-rules"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().OvnDnatRules().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("ovn-eips"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().OvnEips().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("ovn-fips"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().OvnFips().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("ovn-snat-rules"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().OvnSnatRules().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("provider-networks"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().ProviderNetworks().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("router-lb-rules"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().RouterLBRules().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("security-groups"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().SecurityGroups().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("subnets"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().Subnets().Informer()}, nil
-	case v1.SchemeGroupVersion.WithResource("switch-lb-rules"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().SwitchLBRules().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("vips"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Fabric().V1().Vips().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("vlans"):

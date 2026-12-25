@@ -654,12 +654,7 @@ diagnose(){
   kubectl get crd security-groups.fabric.cloudyfolks.io
   kubectl get crd vips.fabric.cloudyfolks.io
   kubectl get crd dns-zones.fabric.cloudyfolks.io
-  kubectl get crd switch-lb-rules.fabric.cloudyfolks.io
   kubectl get crd ippools.fabric.cloudyfolks.io
-  kubectl get crd ovn-eips.fabric.cloudyfolks.io
-  kubectl get crd ovn-fips.fabric.cloudyfolks.io
-  kubectl get crd ovn-dnat-rules.fabric.cloudyfolks.io
-  kubectl get crd ovn-snat-rules.fabric.cloudyfolks.io
 
   set +eu
   if ! kubectl get svc kube-dns -n kube-system ; then
