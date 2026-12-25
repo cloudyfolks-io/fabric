@@ -61,6 +61,7 @@ func TestHandleTransitSubnet(t *testing.T) {
 	require.Empty(t, ls.Ports, "router port")
 	require.Empty(t, ls.LoadBalancer, "cluster load balancers")
 	require.Len(t, ls.ACLs, 1, "the ACL of the owner of the switch")
+	require.Equal(t, "true", ls.OtherConfig[util.TransitSwitchKey])
 	lrps, err := nb.ListLogicalRouterPorts(nil, nil)
 	require.NoError(t, err)
 	require.Empty(t, lrps)

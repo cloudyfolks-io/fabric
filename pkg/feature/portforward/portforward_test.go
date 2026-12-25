@@ -319,3 +319,14 @@ func TestDelete(t *testing.T) {
 	require.NoError(t, Delete(nb, owner))
 	assert.Equal(t, writes, nb.writes)
 }
+
+// The one Network on a transit switch puts no load balancer on it.
+func TestSyncLeavesATransitSwitch(t *testing.T) {
+	nb := newNB(t, "r1")
+	subnet(t, nb, "r1", "s1", "10.0.0.1/24")
+	subnet(t, nb, "r1", "transit", "100.112.255.1/16")
+	require.NoError(t, nb.LogicalSwitchUpdateOtherConfig("transit", ovsdb.MutateOperationInsert, map[string]string{util.TransitSwitchKey: "true"}))
+
+	require.NoError(t, Sync(nb, owner, "r1", outside4, []Rule{tcp(80, 80, pod4)}, nil))
+	assert.Equal(t, []string{"s1"}, onSwitches(t, nb, rows(t, nb, "r1")["portforward/ns/web/tcp"].UUID))
+}

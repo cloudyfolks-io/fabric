@@ -13,3 +13,7 @@ const (
 
 // RouterPortKey marks a router port that RouterPorts attached. Its value is the external subnet.
 const RouterPortKey = "fabric.cloudyfolks.io/router_port"
+
+// TransitSwitchKey is set to "true" in the other_config of a transit switch. It tells the
+// writers of load balancers to keep theirs off it.
+const TransitSwitchKey = "fabric.cloudyfolks.io/transit"

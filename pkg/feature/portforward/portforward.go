@@ -293,6 +293,10 @@ func internalSwitches(db database, router *ovnnb.LogicalRouter) (map[string]bool
 	}
 	out := map[string]bool{}
 	for _, ls := range switches {
+		// The gateway takes no load balancer of a Network, also while only one is on it.
+		if ls.OtherConfig[util.TransitSwitchKey] == "true" {
+			continue
+		}
 		routed, outside := false, false
 		for _, p := range lsps {
 			if !slices.Contains(ls.Ports, p.UUID) {

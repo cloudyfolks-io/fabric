@@ -875,6 +875,10 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 
 	// The ACLs of a transit switch belong to who uses it.
 	if subnet.Spec.Transit {
+		if err := c.OVNNbClient.LogicalSwitchUpdateOtherConfig(subnet.Name, ovsdb.MutateOperationInsert, map[string]string{util.TransitSwitchKey: "true"}); err != nil {
+			klog.Error(err)
+			return err
+		}
 		if err := c.patchSubnetStatus(subnet, "SetTransitSwitchSuccess", ""); err != nil {
 			klog.Error(err)
 			return err
