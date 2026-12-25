@@ -247,6 +247,8 @@ func TestEnqueueUpdatePodOnlyQueuesRelevantAnnotationChanges(t *testing.T) {
 		{name: "unchanged", wantQueue: false},
 		{name: "unrelated annotation", annotation: "example.com/unrelated", value: "changed", wantQueue: false},
 		{name: "default bandwidth", annotation: util.IngressRateAnnotation, value: "11", wantQueue: true},
+		{name: "effective bandwidth of the controller", annotation: "fabric.cloudyfolks.io/effective_ingress_rate", value: "5", wantQueue: true},
+		{name: "multus effective bandwidth", annotation: "net1.default.fabric.cloudyfolks.io/effective_egress_rate", value: "5", wantQueue: true},
 		{name: "default mirror", annotation: util.MirrorControlAnnotation, value: "false", wantQueue: true},
 		{name: "default netem", annotation: util.NetemQosLatencyAnnotation, value: "6", wantQueue: true},
 		{name: "default IP", annotation: util.IPAddressAnnotation, value: "10.0.0.3", wantQueue: true},
@@ -576,4 +578,24 @@ func TestGetPolicyRouting(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHandleUpdatePodAppliesTheEffectiveRateOverTheRequest(t *testing.T) {
+	calls := stubPodQoSFunctions(t, "", "", nil)
+	var rates [][]string
+	setInterfaceBandwidth = func(_, _, _, ingress, egress, _, _ string) error {
+		rates = append(rates, []string{ingress, egress})
+		return nil
+	}
+	pod := newPodQoSTestPod("default/net1")
+	pod.Annotations[util.IngressRateAnnotation] = "500"
+	pod.Annotations["fabric.cloudyfolks.io/effective_ingress_rate"] = "100"
+	pod.Annotations["fabric.cloudyfolks.io/effective_egress_rate"] = "50"
+	pod.Annotations["net1.default.fabric.cloudyfolks.io/egress_rate"] = "7"
+	controller, _ := newPodQoSTestController(t, pod)
+
+	require.NoError(t, controller.handleUpdatePod("default/pod"))
+	// The interface of OVS is crosswise: what the pod receives is what OVS sends.
+	require.Equal(t, [][]string{{"50", "100"}, {"7", ""}}, rates)
+	require.NotNil(t, calls)
 }

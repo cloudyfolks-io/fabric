@@ -870,8 +870,8 @@ func (c *Controller) handleUpdatePod(key string) error {
 	}
 
 	ifaceID := ovs.PodNameToPortName(podName, pod.Namespace, util.OvnProvider)
-	ovsIngress := pod.Annotations[util.EgressRateAnnotation]
-	ovsEgress := pod.Annotations[util.IngressRateAnnotation]
+	ovsIngress := util.PodRate(pod.Annotations, util.OvnProvider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
+	ovsEgress := util.PodRate(pod.Annotations, util.OvnProvider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
 	ovsIngressBurst := pod.Annotations[util.EgressBurstAnnotation]
 	ovsEgressBurst := pod.Annotations[util.IngressBurstAnnotation]
 	err = setInterfaceBandwidth(podName, pod.Namespace, ifaceID, ovsIngress, ovsEgress, ovsIngressBurst, ovsEgressBurst)
@@ -912,8 +912,8 @@ func (c *Controller) handleUpdatePod(key string) error {
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] == "true" {
 			ifaceID = ovs.PodNameToPortName(multiNetPodName, pod.Namespace, provider)
 			err = setInterfaceBandwidth(multiNetPodName, pod.Namespace, ifaceID,
-				pod.Annotations[fmt.Sprintf(util.EgressRateAnnotationTemplate, provider)],
-				pod.Annotations[fmt.Sprintf(util.IngressRateAnnotationTemplate, provider)],
+				util.PodRate(pod.Annotations, provider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate),
+				util.PodRate(pod.Annotations, provider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate),
 				pod.Annotations[fmt.Sprintf(util.EgressBurstAnnotationTemplate, provider)],
 				pod.Annotations[fmt.Sprintf(util.IngressBurstAnnotationTemplate, provider)])
 			if err != nil {
