@@ -422,6 +422,15 @@ func (r *reconciler) vrfID(ctx context.Context, network *netv1.Network, record *
 	if id != 0 {
 		return id, nil
 	}
+	var speakers netv1.BGPConfigurationList
+	if err := reader.List(ctx, &speakers); err != nil {
+		return 0, err
+	}
+	for _, speaker := range speakers.Items {
+		for _, table := range speaker.Spec.RedistributeTables {
+			used[uint32(table)] = true // #nosec G115 -- the CRD bounds it
+		}
+	}
 	return r.vrf(cfg.VRFFirst, cfg.VRFLast, used)
 }
 

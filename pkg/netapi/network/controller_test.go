@@ -191,6 +191,12 @@ func TestNetworkRoutesByBGPAndPinsTheVRF(t *testing.T) {
 	h.api.Create(t, public)
 	t.Cleanup(func() { require.NoError(t, h.api.Client.Delete(context.Background(), public)) })
 
+	// The FRR agent redistributes this table, so no VRF may have it.
+	speaker := netapitest.BGPConfiguration(h.ns+"-speaker", "100.65.0.1")
+	speaker.Spec.RedistributeTables = []int64{2001}
+	h.api.Create(t, speaker)
+	t.Cleanup(func() { require.NoError(t, h.api.Client.Delete(context.Background(), speaker)) })
+
 	network := netapitest.Network(h.ns, "n", "10.0.0.0/16")
 	network.Spec.ExternalNetworkRefs = []netv1.LocalRef{{Name: public.Name}}
 	h.api.Create(t, network)
@@ -199,7 +205,7 @@ func TestNetworkRoutesByBGPAndPinsTheVRF(t *testing.T) {
 	require.Equal(t, []string{transit.Name}, vpc.Spec.ExtraExternalSubnets)
 	require.True(t, vpc.Spec.EnableBfd)
 	id := vpc.Spec.DynamicRouting.VrfID
-	require.Greater(t, id, uint32(2000), "2000 is reserved")
+	require.Greater(t, id, uint32(2001), "2000 is reserved and 2001 redistributed")
 	h.api.Eventually(t, network, func() bool { return network.Status.VRFID == int32(id) })
 
 	second := netapitest.Network(h.ns, "second", "10.0.0.0/16")
