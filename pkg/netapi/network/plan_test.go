@@ -170,3 +170,20 @@ func TestChangedFieldsIgnoresTheFormOfTheWriter(t *testing.T) {
 	wanted.EnableBfd = true
 	require.Equal(t, []string{"enableBfd"}, changedFields(record, wanted))
 }
+
+func TestPlanRouterLeavesByTheDefaultRouteOfAContributor(t *testing.T) {
+	// The router is on the transit network and also has a public address in use; it still
+	// leaves through the peering.
+	current := fabricv1.VpcSpec{
+		EnableExternal: true, EnableBfd: true, ExtraExternalSubnets: []string{"provider-transit"},
+		StaticRoutes: []*fabricv1.StaticRoute{dst("0.0.0.0/0", "169.254.0.1")},
+	}
+	in := routerInput{
+		current: current, wanted: []carrier{public}, switches: switches,
+		parts: []netapi.RouterParts{{
+			Peerings:     []fabricv1.VpcPeering{{RemoteVpc: "hub", LocalConnectIP: "169.254.0.2/30"}},
+			StaticRoutes: []fabricv1.StaticRoute{{CIDR: "0.0.0.0/0", NextHopIP: "169.254.0.1"}},
+		}},
+	}
+	require.Equal(t, []*fabricv1.StaticRoute{dst("0.0.0.0/0", "169.254.0.1")}, planRouter(in).StaticRoutes)
+}

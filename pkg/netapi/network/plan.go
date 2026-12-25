@@ -115,7 +115,9 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	})
 	if out.EnableExternal {
 		for _, route := range defaultRoutes(in, subnets, implicit, bgp) {
-			routes.add(route)
+			if !throughPeering(in.parts, route.CIDR) {
+				routes.add(route)
+			}
 		}
 	}
 	for _, route := range in.spec.StaticRoutes {
@@ -139,6 +141,16 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	}
 	out.StaticRoutes, out.PolicyRoutes, out.VpcPeerings = routes.items, policies.items, peerings.items
 	return out
+}
+
+// throughPeering says whether the Network leaves for the range through a peering, which is
+// then its way out.
+func throughPeering(parts []netapi.RouterParts, cidr string) bool {
+	return slices.ContainsFunc(parts, func(p netapi.RouterParts) bool {
+		return len(p.Peerings) != 0 && slices.ContainsFunc(p.StaticRoutes, func(r fabricv1.StaticRoute) bool {
+			return r.CIDR == cidr && r.RouteTable == "" && r.Policy != fabricv1.PolicySrc
+		})
+	})
 }
 
 // defaultRoutes keeps the next hop of the record while it is on an attached switch.
