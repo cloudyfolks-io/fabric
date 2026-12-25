@@ -21,6 +21,7 @@ const steps = `
    installer does not remove a CRD that left its chart.
 4. Set ` + "`dry-run: \"true\"`" + ` in the ConfigMap kube-system/fabric-network-config.
 5. Apply this plan: ` + "`netconvert apply -plan DIR -dry-run`" + `, then without -dry-run.
+   Use a kubeconfig of the group system:masters: only it may name the record of an object.
 6. Start the new fabric-controller. It is in dry run and writes no row. Read its log: it
    must not announce that it would delete or replace a row, a route or a record. It
    announces LoadBalancer rows that it would add, as expected: the old rows are shared
