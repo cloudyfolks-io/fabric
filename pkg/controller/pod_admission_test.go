@@ -665,6 +665,95 @@ func TestPortTakesTheRecordedAddress(t *testing.T) {
 	require.Equal(t, "10.1.0.9", pod.Annotations[util.IPAddressAnnotation], "the object of the cache stays")
 }
 
+// Pointing the switch annotation elsewhere does not get a forged rate past the maximum,
+// with or without the allocated annotation.
+func TestPatchedSwitchKeepsTheRatesOfTheRecord(t *testing.T) {
+	for _, logicalSwitch := range []string{"nothing", util.DefaultSubnet, ""} {
+		t.Run(logicalSwitch, func(t *testing.T) {
+			f := newAdmissionFixture(t)
+			c := f.fakeController.fakeController
+			checkNIC = nic.Check
+			c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("test-sync-sg-ports", nil)
+			f.subnet(t, func(s *netv1.Subnet) { s.Spec.Bandwidth = &netv1.Bandwidth{Max: netv1.Rates{Egress: 20}} })
+			require.NoError(t, f.fakeInformers.subnetInformer.Informer().GetStore().Add(subnetRecord(util.DefaultSubnet, nil)))
+			ips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, ips.Add(&fabricv1.IP{
+				ObjectMeta: metav1.ObjectMeta{Name: "p.a"},
+				Spec: fabricv1.IPSpec{
+					Namespace: "a", PodName: "p", Subnet: f.record.Name,
+					IPAddress: "10.1.0.2", MacAddress: "00:00:00:00:00:01",
+				},
+			}))
+			c.ipsLister = fabriclister.NewIPLister(ips)
+			pod := f.tenantPod(t, map[string]string{
+				util.LogicalSwitchAnnotation:                  logicalSwitch,
+				util.IPAddressAnnotation:                      "10.1.0.2",
+				util.MacAddressAnnotation:                     "00:00:00:00:00:01",
+				"fabric.cloudyfolks.io/port_security":         "true",
+				"fabric.cloudyfolks.io/effective_egress_rate": "100000",
+			})
+			_, err := c.config.KubeClient.CoreV1().Pods("a").Create(t.Context(), pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortSecurity(true, "p.a", "00:00:00:00:00:01", "10.1.0.2", "").Return(nil)
+			f.mockOvnClient.EXPECT().GetLogicalSwitchPort("p.a", false).Return(&ovnnb.LogicalSwitchPort{Name: "p.a", ExternalIDs: map[string]string{}}, nil)
+			f.mockOvnClient.EXPECT().SetLogicalSwitchPortExternalIDs("p.a", map[string]string{"security_groups": ""}).Return(nil)
+
+			require.NoError(t, c.handleUpdatePodSecurity("a/p"))
+
+			got, err := c.config.KubeClient.CoreV1().Pods("a").Get(t.Context(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, "20", got.Annotations["fabric.cloudyfolks.io/effective_egress_rate"])
+		})
+	}
+}
+
+// At start-up the address of a restricted pod stays taken, whatever its annotations say.
+func TestStartUpRestoresTheRecordedAddressOfAPatchedPod(t *testing.T) {
+	for name, annotations := range map[string]map[string]string{
+		"switch nowhere":      {util.AllocatedAnnotation: "true", util.LogicalSwitchAnnotation: "nothing"},
+		"no annotations left": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+				Subnets: []*fabricv1.Subnet{subnetRecord("a.s.hash", ownerLabels("Subnet", "a", "s"))},
+				Pods:    []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "p", Annotations: annotations}}},
+				IPs: []*fabricv1.IP{{
+					ObjectMeta: metav1.ObjectMeta{Name: "p.a"},
+					Spec: fabricv1.IPSpec{
+						Namespace: "a", PodName: "p", Subnet: "a.s.hash",
+						IPAddress: "10.1.0.2", MacAddress: "00:00:00:00:00:01",
+					},
+				}},
+			})
+			require.NoError(t, err)
+			c := fc.fakeController
+			fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+
+			require.NoError(t, c.InitIPAM())
+			require.Equal(t, []string{"10.1.0.2"}, heldAddresses(c, "a/p"))
+		})
+	}
+}
+
+// The router of the cluster takes no routes from its Network, so no port forwards for one.
+func TestNoPortForwardsForTheClusterNetwork(t *testing.T) {
+	f := newAdmissionFixture(t)
+	c := f.fakeController.fakeController
+	writer := c.publicAPI.reader.(client.Client)
+	require.NoError(t, writer.Create(t.Context(), &netv1.Network{
+		ObjectMeta: metav1.ObjectMeta{Namespace: netapi.ClusterNetwork.Namespace, Name: netapi.ClusterNetwork.Name},
+		Spec:       netv1.NetworkSpec{StaticRoutes: []netv1.StaticRoute{{CIDR: "192.168.0.0/24", NextHop: "100.72.0.2"}}},
+	}))
+	require.NoError(t, writer.Create(t.Context(), &netv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "m"},
+		Spec:       netv1.SubnetSpec{NetworkRef: netv1.ObjectRef{Name: netapi.ClusterNetwork.Name}},
+	}))
+
+	forwarding, err := c.forwards("kube-system", subnetRecord("kube-system.m.hash", ownerLabels("Subnet", "kube-system", "m")), "100.72.0.2")
+	require.NoError(t, err)
+	require.False(t, forwarding)
+}
+
 // A VPN or firewall VM that a static route of its own Network names sends from addresses
 // that are not its own.
 func TestForwardingPortIsHeldToItsMACOnly(t *testing.T) {

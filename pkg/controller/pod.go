@@ -307,6 +307,11 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		return
 	}
 
+	// Before the subnets are read from the annotations, which may name none any more.
+	if isPodAlive(newPod) && attachmentAnnotationsChanged(oldPod, newPod) {
+		c.updatePodSecurityQueue.Add(cache.MetaObjectToName(newPod).String())
+	}
+
 	podNets, err := c.getPodFabricNets(newPod)
 	if err != nil {
 		klog.Errorf("failed to get newPod nets %v", err)
@@ -407,8 +412,7 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		newSg := newPod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, podNet.ProviderName)]
 		oldVips := oldPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
 		newVips := newPod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
-		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips ||
-			rateAnnotationsChanged(oldPod, newPod, podNet.Subnet, podNet.ProviderName) {
+		if oldSecurity != newSecurity || oldSg != newSg || oldVips != newVips {
 			c.updatePodSecurityQueue.Add(key)
 			break
 		}
@@ -1416,6 +1420,9 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 	}
 	podName := c.getNameByPod(pod)
 
+	if pod, err = c.recordedAttachments(pod); err != nil {
+		return err
+	}
 	podNets, err := c.getPodFabricNets(pod)
 	if err != nil {
 		klog.Errorf("failed to pod nets %v", err)

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -8,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 )
 
 func TestPublicObjectChangesReachTheAttachedPods(t *testing.T) {
@@ -64,4 +66,54 @@ func TestPublicObjectChangesReachTheAttachedPods(t *testing.T) {
 	require.ElementsMatch(t, []string{"a/on", "a/other"}, queued())
 	c.publicNetworkChanged(routed, nil)
 	require.ElementsMatch(t, []string{"a/on", "a/other"}, queued())
+}
+
+// A patched switch annotation does not take a pod out of its Subnet.
+func TestSubnetChangesReachAPodThatNamesAnotherSwitch(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Pods: []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "p", Annotations: map[string]string{
+			"fabric.cloudyfolks.io/logical_switch": "nothing",
+		}}}},
+		IPs: []*fabricv1.IP{{
+			ObjectMeta: metav1.ObjectMeta{Name: "p.a"},
+			Spec:       fabricv1.IPSpec{Namespace: "a", PodName: "p", Subnet: "a.s.hash"},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.updatePodSecurityQueue = newTypedRateLimitingQueue[string]("test-update-pod-security", nil)
+	t.Cleanup(c.updatePodSecurityQueue.ShutDown)
+
+	subnet := &netv1.Subnet{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "s"}, Status: netv1.SubnetStatus{OVNName: "a.s.hash"}}
+	limited := subnet.DeepCopy()
+	limited.Spec.Bandwidth = &netv1.Bandwidth{Max: netv1.Rates{Egress: 50}}
+	c.publicSubnetChanged(subnet, limited)
+	require.Equal(t, 1, c.updatePodSecurityQueue.Len())
+}
+
+func TestPodUpdateQueuesEveryChangeOfSwitchAndRates(t *testing.T) {
+	fc, err := newFakeControllerWithOptions(t, nil)
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.updatePodSecurityQueue = newTypedRateLimitingQueue[string]("test-update-pod-security", nil)
+	t.Cleanup(c.updatePodSecurityQueue.ShutDown)
+
+	pod := func(version string, annotations map[string]string) *corev1.Pod {
+		all := map[string]string{"fabric.cloudyfolks.io/logical_switch": "nothing"}
+		maps.Copy(all, annotations)
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "p", ResourceVersion: version, Annotations: all}}
+	}
+	for _, annotations := range []map[string]string{
+		{"fabric.cloudyfolks.io/logical_switch": "gone"},
+		{"fabric.cloudyfolks.io/ingress_rate": "100000"},
+		{"fabric.cloudyfolks.io/effective_egress_rate": "100000"},
+		{"net.a.fabric.cloudyfolks.io/effective_ingress_rate": "100000"},
+	} {
+		for _, pair := range [][2]*corev1.Pod{{pod("1", nil), pod("2", annotations)}, {pod("1", annotations), pod("2", nil)}} {
+			c.enqueueUpdatePod(pair[0], pair[1])
+			require.Equal(t, 1, c.updatePodSecurityQueue.Len(), annotations)
+			key, _ := c.updatePodSecurityQueue.Get()
+			c.updatePodSecurityQueue.Done(key)
+		}
+	}
 }
