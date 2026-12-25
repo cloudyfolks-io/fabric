@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -51,6 +52,19 @@ func (c *Controller) recordedPod(pod *v1.Pod, podNets []*fabricNet) (*v1.Pod, er
 		if !isOvnSubnet(subnet) {
 			continue
 		}
+		recorded := map[string]string{
+			util.IPAddressAnnotationTemplate:     record.Spec.IPAddress,
+			util.MacAddressAnnotationTemplate:    record.Spec.MacAddress,
+			util.LogicalSwitchAnnotationTemplate: subnet.Name,
+			util.LogicalRouterAnnotationTemplate: subnet.Spec.Vpc,
+		}
+		// Nothing to ask anybody while the annotations say what the record says.
+		if podNet.Subnet.Name == subnet.Name && !slices.ContainsFunc(slices.Collect(maps.Keys(recorded)), func(template string) bool {
+			value := pod.Annotations[fmt.Sprintf(template, podNet.ProviderName)]
+			return value != recorded[template] && (value != "" || template != util.LogicalRouterAnnotationTemplate)
+		}) {
+			continue
+		}
 		// At start-up the network API cannot say who is restricted: every pod on a public
 		// Subnet then takes its record, which is never older than its annotations.
 		restricted := subnet.Labels[netv1.LabelOwnerUID] != ""
@@ -65,12 +79,7 @@ func (c *Controller) recordedPod(pod *v1.Pod, podNets []*fabricNet) (*v1.Pod, er
 		if out == pod {
 			out = pod.DeepCopy()
 		}
-		for template, value := range map[string]string{
-			util.IPAddressAnnotationTemplate:     record.Spec.IPAddress,
-			util.MacAddressAnnotationTemplate:    record.Spec.MacAddress,
-			util.LogicalSwitchAnnotationTemplate: subnet.Name,
-			util.LogicalRouterAnnotationTemplate: subnet.Spec.Vpc,
-		} {
+		for template, value := range recorded {
 			out.Annotations[fmt.Sprintf(template, podNet.ProviderName)] = value
 		}
 		podNet.Subnet = subnet
