@@ -193,8 +193,7 @@ var _ = framework.SerialDescribe("[group:network] a project of a platform", func
 		} {
 			pod := projectClassPod(first, name, projectWorkloadSubnet, projectWorkloadGateway, platformRoutes, "")
 			change(pod.Annotations)
-			_, err := f.ClientSet.CoreV1().Pods(first).Create(ctx, pod, metav1.CreateOptions{})
-			framework.ExpectNoError(err)
+			projectPod(ctx, f, pod)
 			admissionWaitRefused(f, first, name)
 		}
 	})
@@ -336,9 +335,9 @@ func projectClassPod(namespace, name, management, gateway string, destinations [
 		framework.AgnhostImage, nil, []string{"netexec", "--http-port", strconv.Itoa(podPort)})
 }
 
-// projectStart creates the pod and waits until it runs. It is deleted before the objects
-// that it uses.
-func projectStart(ctx context.Context, f *framework.Framework, pod *corev1.Pod) *corev1.Pod {
+// projectPod creates the pod. It is deleted before the objects that it uses: a Subnet
+// waits for every pod that has an address of it, a refused one too.
+func projectPod(ctx context.Context, f *framework.Framework, pod *corev1.Pod) {
 	ginkgo.GinkgoHelper()
 
 	pods := f.ClientSet.CoreV1().Pods(pod.Namespace)
@@ -351,6 +350,14 @@ func projectStart(ctx context.Context, f *framework.Framework, pod *corev1.Pod) 
 			return k8serrors.IsNotFound(err), client.IgnoreNotFound(err)
 		}, "pod "+pod.Name+" to be gone")
 	})
+}
+
+// projectStart is projectPod that waits until the pod runs.
+func projectStart(ctx context.Context, f *framework.Framework, pod *corev1.Pod) *corev1.Pod {
+	ginkgo.GinkgoHelper()
+
+	projectPod(ctx, f, pod)
+	pods := f.ClientSet.CoreV1().Pods(pod.Namespace)
 	framework.WaitUntil(2*time.Second, 2*time.Minute, func(ctx context.Context) (bool, error) {
 		current, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
 		if err != nil {
