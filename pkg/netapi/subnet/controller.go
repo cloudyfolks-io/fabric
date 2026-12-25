@@ -247,7 +247,7 @@ func (r *reconciler) network(ctx context.Context, subnet *netv1.Subnet) (*netv1.
 		}
 		return nil, err
 	}
-	permitted, err := netapi.Permitted(ctx, r.client, network.Namespace, network.Spec.AllowedNamespaces, subnet.Namespace)
+	permitted, err := netapi.MayJoinNetwork(ctx, r.client, r.deps.Config(), network, subnet.Namespace)
 	if err != nil {
 		return nil, err
 	}

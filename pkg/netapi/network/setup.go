@@ -7,6 +7,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -20,6 +21,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // Setup adds the controller to the manager.
@@ -59,6 +61,13 @@ func add(mgr manager.Manager, r *reconciler) error {
 	if err != nil {
 		return err
 	}
+	// The first request makes the cluster Network.
+	if err := c.Watch(source.Func(func(_ context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+		queue.Add(reconcile.Request{NamespacedName: netapi.ClusterNetwork})
+		return nil
+	})); err != nil {
+		return err
+	}
 	// Contributors may register after this controller, so their triggers are watched when
 	// the manager starts.
 	return mgr.Add(manager.RunnableFunc(func(context.Context) error {
@@ -81,6 +90,9 @@ var externalChanged = predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool
 }}
 
 func recordOwner(_ context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetName() == util.DefaultVpc {
+		return []reconcile.Request{{NamespacedName: netapi.ClusterNetwork}}
+	}
 	labels := obj.GetLabels()
 	if labels[netv1.LabelOwnerKind] != recordKindNetwork {
 		return nil
@@ -129,5 +141,7 @@ func (r *reconciler) requestsOfPod(ctx context.Context, obj client.Object) []rec
 	if len(routers) == 0 {
 		return nil
 	}
+	// The router of the cluster takes nothing from where a pod is.
+	delete(routers, util.DefaultVpc)
 	return r.requests(ctx, func(n *netv1.Network) bool { return routers[n.Status.OVNName] })
 }

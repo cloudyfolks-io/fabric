@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,7 +56,13 @@ type problem = netapi.Refusal
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	network := &netv1.Network{}
 	if err := r.client.Get(ctx, req.NamespacedName, network); err != nil {
+		if k8serrors.IsNotFound(err) && req.NamespacedName == netapi.ClusterNetwork {
+			return r.createClusterNetwork(ctx)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if req.NamespacedName == netapi.ClusterNetwork {
+		return r.clusterNetwork(ctx, network)
 	}
 	cfg := r.deps.Config()
 	if !network.DeletionTimestamp.IsZero() {
@@ -585,7 +592,7 @@ func (r *reconciler) permittedSubnets(ctx context.Context, network *netv1.Networ
 		if networkOf(&s) != client.ObjectKeyFromObject(network) {
 			continue
 		}
-		permitted, err := netapi.Permitted(ctx, r.client, network.Namespace, network.Spec.AllowedNamespaces, s.Namespace)
+		permitted, err := netapi.MayJoinNetwork(ctx, r.client, r.deps.Config(), network, s.Namespace)
 		if err != nil {
 			return nil, err
 		}

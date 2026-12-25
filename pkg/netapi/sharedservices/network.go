@@ -34,6 +34,10 @@ func (r *networkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.client.Get(ctx, req.NamespacedName, n); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// The router of the cluster is attached by the ExternalNetwork, without an identity.
+	if req.NamespacedName == netapi.ClusterNetwork {
+		return ctrl.Result{}, nil
+	}
 	list, err := listExternals(ctx, r.client)
 	if err != nil {
 		return ctrl.Result{}, err
