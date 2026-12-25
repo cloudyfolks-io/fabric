@@ -40,15 +40,15 @@ var _ = framework.Describe("[group:gateway] route policy", func() {
 
 		ginkgo.By("Running a backend that serves HTTP and HTTPS, and two clients")
 		ca, cert, key := policyCertificates("backend.test")
-		create(c, &corev1.Secret{
+		policyCreate(c, &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "backend"},
 			Data:       map[string][]byte{"tls.crt": cert, "tls.key": key},
 		})
-		create(c, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "backend-ca"}, Data: map[string]string{"ca.crt": string(ca)}})
+		policyCreate(c, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "backend-ca"}, Data: map[string]string{"ca.crt": string(ca)}})
 		policyBackend(f, "plain", []string{"netexec", "--http-port", "8080"}, "")
 		policyBackend(f, "tls", []string{"netexec", "--http-port", "8443", "--tls-cert-file", "/tls/tls.crt", "--tls-private-key-file", "/tls/tls.key"}, "backend")
 		for name, port := range map[string]int32{"plain": 8080, "tls": 8443} {
-			create(c, &corev1.Service{
+			policyCreate(c, &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
 				Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": name}, Ports: []corev1.ServicePort{{Port: port}}},
 			})
@@ -58,9 +58,9 @@ var _ = framework.Describe("[group:gateway] route policy", func() {
 
 		ginkgo.By("Creating a Gateway with routes and their policies")
 		class := &gwv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: ns}, Spec: gwv1.GatewayClassSpec{ControllerName: gatewayapi.ControllerName}}
-		create(c, class)
+		policyCreate(c, class)
 		ginkgo.DeferCleanup(func() { framework.ExpectNoError(client.IgnoreNotFound(c.Delete(context.Background(), class))) })
-		create(c, &gwv1.Gateway{
+		policyCreate(c, &gwv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "gw"},
 			Spec: gwv1.GatewaySpec{
 				GatewayClassName: gwv1.ObjectName(ns),
@@ -71,7 +71,7 @@ var _ = framework.Describe("[group:gateway] route policy", func() {
 			service string
 			port    gwv1.PortNumber
 		}{"limited": {"plain", 8080}, "guarded": {"plain", 8080}, "secure": {"tls", 8443}} {
-			create(c, &gwv1.HTTPRoute{
+			policyCreate(c, &gwv1.HTTPRoute{
 				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
 				Spec: gwv1.HTTPRouteSpec{
 					CommonRouteSpec: gwv1.CommonRouteSpec{ParentRefs: []gwv1.ParentReference{{Name: "gw"}}},
@@ -82,12 +82,12 @@ var _ = framework.Describe("[group:gateway] route policy", func() {
 				},
 			})
 		}
-		create(c, policyOf(ns, "limited", gatewayv1.RoutePolicySpec{RateLimit: &gatewayv1.RateLimit{RequestsPerSecond: 1, Burst: 3}}))
-		create(c, policyOf(ns, "guarded", gatewayv1.RoutePolicySpec{
+		policyCreate(c, policyOf(ns, "limited", gatewayv1.RoutePolicySpec{RateLimit: &gatewayv1.RateLimit{RequestsPerSecond: 1, Burst: 3}}))
+		policyCreate(c, policyOf(ns, "guarded", gatewayv1.RoutePolicySpec{
 			AllowedSourceCIDRs: []string{one.Status.PodIP + "/32"},
 			DeniedPathRegexes:  []string{"^/(?i:admin)"},
 		}))
-		create(c, &gwv1.BackendTLSPolicy{
+		policyCreate(c, &gwv1.BackendTLSPolicy{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "tls"},
 			Spec: gwv1.BackendTLSPolicySpec{
 				TargetRefs: []gwv1.LocalPolicyTargetReferenceWithSectionName{{
@@ -142,7 +142,7 @@ var _ = framework.Describe("[group:gateway] route policy", func() {
 		framework.ExpectEqual(status(one, "limited.test", "/hostname"), 200)
 
 		ginkgo.By("Answering 500 for a route whose policy cannot be applied")
-		create(c, policyOf(ns, "secure", gatewayv1.RoutePolicySpec{DeniedPathRegexes: []string{"("}}))
+		policyCreate(c, policyOf(ns, "secure", gatewayv1.RoutePolicySpec{DeniedPathRegexes: []string{"("}}))
 		answers(one, "secure.test", "/hostname", 500)
 	})
 })
@@ -161,7 +161,7 @@ func policyClient() client.Client {
 	return c
 }
 
-func create(c client.Client, object client.Object) {
+func policyCreate(c client.Client, object client.Object) {
 	ginkgo.GinkgoHelper()
 
 	framework.ExpectNoError(c.Create(context.Background(), object), "creating %T %s", object, object.GetName())
