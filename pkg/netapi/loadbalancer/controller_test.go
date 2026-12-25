@@ -74,6 +74,11 @@ func (e *env) updateStatus(t *testing.T, obj client.Object, change func()) {
 	}, publicWait, publicTick)
 }
 
+// unbuiltInternal stands for an internal frontend in the tests that have none.
+func unbuiltInternal(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error) {
+	return nil, "", netapi.NotBuilt("internal frontend of this test")
+}
+
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	api := netapitest.Start(t)

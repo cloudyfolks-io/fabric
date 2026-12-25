@@ -67,14 +67,6 @@ type parts struct {
 	watch func(*builder.Builder)
 }
 
-func unbuiltTargets(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer, netv1.Listener) (string, []netapi.Backend, map[string]string, error) {
-	return "", nil, nil, netapi.NotBuilt("netapi/loadbalancer targets")
-}
-
-func unbuiltInternal(context.Context, client.Client, *netapi.Deps, *netv1.LoadBalancer) ([]string, string, error) {
-	return nil, "", netapi.NotBuilt("netapi/loadbalancer internal frontend")
-}
-
 // pending says why a balancer that is accepted is not programmed yet. Its rows stay.
 type pending struct {
 	reason, message string

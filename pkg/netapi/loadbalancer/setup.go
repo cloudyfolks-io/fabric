@@ -9,5 +9,5 @@ import (
 
 // Setup adds the controller to the manager.
 func Setup(mgr manager.Manager, d *netapi.Deps) error {
-	return add(mgr, d, parts{targets: unbuiltTargets, internal: unbuiltInternal})
+	return add(mgr, d, parts{targets: resolveTargets, internal: internalFrontend, release: releaseInternal, watch: watchTargets(mgr.GetClient())})
 }
