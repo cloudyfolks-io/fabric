@@ -889,4 +889,19 @@ func TestAdoptionOfARegion(t *testing.T) {
 	a.run()
 	a.quiet()
 	require.Empty(t, kept(t, after, a.rowsOfOVN(true)), "a restart writes nothing")
+
+	// A project that is made beside the adopted ones: its Network and Subnet have one name.
+	ctx := context.Background()
+	require.NoError(t, a.api.Client.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "adopt-new"}}))
+	network := &netv1.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "adopt-new", Name: "default"}, Spec: netv1.NetworkSpec{CIDRs: []string{"10.60.0.0/16"}}}
+	subnet := &netv1.Subnet{ObjectMeta: network.ObjectMeta, Spec: netv1.SubnetSpec{NetworkRef: netv1.ObjectRef{Name: "default"}, CIDRs: []string{"10.60.0.0/24"}}}
+	require.NoError(t, a.api.Client.Create(ctx, network))
+	require.NoError(t, a.api.Client.Create(ctx, subnet))
+	a.quiet()
+	require.NoError(t, a.api.Client.Get(ctx, client.ObjectKeyFromObject(network), network))
+	require.NoError(t, a.api.Client.Get(ctx, client.ObjectKeyFromObject(subnet), subnet))
+	require.NotEmpty(t, network.Status.OVNName)
+	require.NotEmpty(t, subnet.Status.OVNName)
+	require.NotEqual(t, network.Status.OVNName, subnet.Status.OVNName)
+	kept(t, after, a.rowsOfOVN(true))
 }
