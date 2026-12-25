@@ -76,6 +76,18 @@ func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	return addresses.Restore(ctx, reader, c.networkAddresses(reader), restorers)
 }
 
+// networkDeps are what the controllers of the public network API work with.
+func (c *Controller) networkDeps(reader client.Reader, config func() netapi.Config) *netapi.Deps {
+	return &netapi.Deps{
+		NB:        c.OVNNbClient,
+		Program:   c.networkProgrammer(config),
+		Addresses: c.networkAddresses(reader),
+		Router:    routerports.New(c.OVNNbClient, routerPortEngine{c}),
+		Config:    config,
+		Recorder:  c.recorder,
+	}
+}
+
 // startNetworkAPI runs the controllers of the public network API. Without a
 // controller that is built it starts nothing.
 func (c *Controller) startNetworkAPI(ctx context.Context) error {
@@ -107,14 +119,7 @@ func (c *Controller) startNetworkAPI(ctx context.Context) error {
 	config := networkConfig(ctx, configCache)
 	c.publicAPI = publicAPI{reader: reader, config: config}
 
-	added, err := all.Setup(mgr, &netapi.Deps{
-		NB:        c.OVNNbClient,
-		Program:   c.networkProgrammer(config),
-		Addresses: c.networkAddresses(reader),
-		Router:    routerports.New(c.OVNNbClient, routerPortEngine{c}),
-		Config:    config,
-		Recorder:  c.recorder,
-	})
+	added, err := all.Setup(mgr, c.networkDeps(reader, config))
 	if err != nil || added == 0 {
 		return err
 	}
