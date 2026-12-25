@@ -31,7 +31,9 @@ const steps = `
 8. Delete the headless Services of the old load balancer rules, when they are still there.
    Check the balancers again.
 9. Update the daemons on the nodes.
-10. Only when all is well: ` + "`netconvert cleanup`" + ` lists what it removes,
+10. Only when all is well. Cleanup also removes the Vips that are named like their Subnet:
+    first check that each such Subnet record with health checks has the annotation
+    ` + "`fabric.cloudyfolks.io/health_check_source`" + `. ` + "`netconvert cleanup`" + ` lists what it removes,
     ` + "`netconvert cleanup -confirm`" + ` removes the finalizers and the CRDs of the old kinds.
 
 ## Rollback

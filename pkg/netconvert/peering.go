@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 )
@@ -106,16 +104,6 @@ func (c *converter) leftovers() error {
 	for _, o := range c.dump.deleted {
 		if o.GroupVersionKind().Group == group && o.GetKind() != "IP" {
 			c.skip(ref(o.GetKind(), o.GetName()), "it is being deleted and is not converted")
-		}
-	}
-	for _, vip := range c.dump.list(group, "Vip") {
-		subnet, _, _ := unstructured.NestedString(vip.Object, "spec", "subnet")
-		address, _, _ := unstructured.NestedString(vip.Object, "spec", "v4ip")
-		if address == "" {
-			address, _, _ = unstructured.NestedString(vip.Object, "status", "v4ip")
-		}
-		if record := c.subnets[subnet]; record == nil || !c.balanced[record.Spec.Vpc+"/"+address] {
-			c.block(ref("Vip", vip.GetName()), "no public object keeps its address %s reserved; cleanup removes the Vip and frees it", address)
 		}
 	}
 	for _, rule := range c.dump.list(group, "OvnDnatRule") {
