@@ -320,6 +320,10 @@ func (r *reconciler) targetNATs(ctx context.Context, eip *netv1.ElasticIP, netwo
 		}
 		return nil, err
 	}
+	// The answers would leave through the peering, past the NAT.
+	if netapi.DefaultRouteThroughPeering(router) {
+		return nil, refusal(netv1.ReasonConflict, "the Network of the target leaves through a NetworkPeering")
+	}
 	// With dynamic routing one place announces the address, so the NAT is not distributed.
 	centralized := router.Spec.DynamicRouting.IsEnabled()
 	var out []netapi.NAT

@@ -11,10 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/internetgateway"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
@@ -532,4 +534,48 @@ func TestBgpPool(t *testing.T) {
 	g := w.gateway("main", "nat")
 	w.ready(g)
 	w.rows(g, w.snat("192.0.2.10", "10.1.0.0/16"))
+}
+
+func (w *world) peering(name, network, peer string, routes ...string) *netv1.NetworkPeering {
+	w.t.Helper()
+	p := netapitest.NetworkPeering(w.ns, name, network, w.ns, peer)
+	w.api.Create(w.t, p)
+	p.Status.Phase, p.Status.Routes = netv1.PeeringActive, routes
+	w.status(p)
+	return p
+}
+
+// A peer that takes the default route through the Network leaves by its gateway.
+func TestTranslatesAPeerThatLeavesThroughTheNetwork(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	w.network("10.1.0.0/16")
+	w.elasticIP("nat", "192.0.2.10")
+	g := w.gateway("main", "nat")
+	w.ready(g)
+
+	w.peering("to-a", "net", "a", "10.2.0.0/16")
+	w.peering("to-c", "net", "c", "10.4.0.0/16")
+	w.peering("from-a", "a", "net", "10.1.0.0/16")
+	w.peering("from-c", "c", "net", "0.0.0.0/0", "10.1.0.0/16")
+	w.rows(g, w.snat("192.0.2.10", "10.1.0.0/16"), w.snat("192.0.2.10", "10.4.0.0/16"))
+}
+
+func TestRefusedOnANetworkThatLeavesThroughAPeering(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	record := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: w.router},
+		Spec: fabricv1.VpcSpec{
+			VpcPeerings:  []*fabricv1.VpcPeering{{RemoteVpc: "hub", LocalConnectIP: "100.96.0.2/30"}},
+			StaticRoutes: []*fabricv1.StaticRoute{{CIDR: "0.0.0.0/0", NextHopIP: "100.96.0.1", Policy: fabricv1.PolicyDst}},
+		},
+	}
+	w.api.Create(t, record)
+	w.network("10.1.0.0/16")
+	w.elasticIP("nat", "192.0.2.10")
+	g := w.gateway("main", "nat")
+	w.condition(g, netv1.ConditionAccepted, netv1.ReasonConflict)
+	_, ok := w.f.Program.Of(owner(g))
+	require.False(t, ok)
 }

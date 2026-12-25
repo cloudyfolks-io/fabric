@@ -1,6 +1,7 @@
 package internetgateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
@@ -184,6 +186,13 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 		return refused(netv1.ReasonConflict, "the ElasticIP %s has a target, which takes all of its traffic", eipName), nil
 	}
 
+	through, err := r.leavesThroughPeering(ctx, network)
+	if err != nil {
+		return plan{}, err
+	}
+	if through {
+		return refused(netv1.ReasonConflict, "the Network %s leaves through a NetworkPeering", networkName), nil
+	}
 	cidrs, left, err := r.ranges(ctx, gateway, network, winners)
 	switch {
 	case err != nil:
@@ -247,6 +256,49 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 	return p, nil
 }
 
+func (r *reconciler) leavesThroughPeering(ctx context.Context, network *netv1.Network) (bool, error) {
+	if network.Status.OVNName == "" {
+		return false, nil
+	}
+	record := &fabricv1.Vpc{}
+	ok, err := r.get(ctx, "", network.Status.OVNName, record)
+	return ok && netapi.DefaultRouteThroughPeering(record), err
+}
+
+// takers are the ranges of the peers that leave through the Network: they took its
+// default route, so what the Network routes back to them leaves by its gateway.
+func (r *reconciler) takers(ctx context.Context, network *netv1.Network) ([]string, error) {
+	var peerings netv1.NetworkPeeringList
+	if err := r.client.List(ctx, &peerings); err != nil {
+		return nil, err
+	}
+	key := client.ObjectKeyFromObject(network)
+	ends := func(p *netv1.NetworkPeering) (local, remote types.NamespacedName) {
+		return types.NamespacedName{Namespace: p.Namespace, Name: p.Spec.NetworkRef.Name},
+			types.NamespacedName{Namespace: cmp.Or(p.Spec.PeerRef.Namespace, p.Namespace), Name: p.Spec.PeerRef.Name}
+	}
+	leaving := map[types.NamespacedName]bool{}
+	for i := range peerings.Items {
+		if local, remote := ends(&peerings.Items[i]); remote == key && slices.Contains(peerings.Items[i].Status.Routes, "0.0.0.0/0") {
+			leaving[local] = true
+		}
+	}
+	var out []string
+	for i := range peerings.Items {
+		local, remote := ends(&peerings.Items[i])
+		if local != key || !leaving[remote] {
+			continue
+		}
+		for _, route := range peerings.Items[i].Status.Routes {
+			if route != "0.0.0.0/0" && isIPv4(route) {
+				out = append(out, route)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
 // forwardsElsewhere says whether port forwards of the ElasticIP are served on another
 // router: two routers would answer for one address.
 func (r *reconciler) forwardsElsewhere(eip *netv1.ElasticIP, router string) (bool, error) {
@@ -265,7 +317,8 @@ func (r *reconciler) forwardsElsewhere(eip *netv1.ElasticIP, router string) (boo
 	return slices.ContainsFunc(lbs, func(lb ovnnb.LoadBalancer) bool { return !slices.Contains(lr.LoadBalancer, lb.UUID) }), nil
 }
 
-// ranges are the IPv4 ranges that leave by the gateway. The refusal is about the Subnets of
+// ranges are the IPv4 ranges that leave by the gateway, for one of the whole Network also
+// those of the peers that leave through it. The refusal is about the Subnets of
 // spec.subnetRefs that give none.
 func (r *reconciler) ranges(ctx context.Context, gateway *netv1.InternetGateway, network *netv1.Network, winners []netv1.InternetGateway) ([]string, *netapi.Refusal, error) {
 	if len(gateway.Spec.SubnetRefs) == 0 {
@@ -297,7 +350,11 @@ func (r *reconciler) ranges(ctx context.Context, gateway *netv1.InternetGateway,
 		if !slices.ContainsFunc(network.Spec.CIDRs, isIPv4) {
 			return nil, &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "the Network " + network.Name + " has no IPv4 range"}, nil
 		}
-		return out, nil, nil
+		takers, err := r.takers(ctx, network)
+		if err != nil {
+			return nil, nil, err
+		}
+		return append(out, takers...), nil, nil
 	}
 
 	var out []string
