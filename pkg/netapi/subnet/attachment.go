@@ -14,6 +14,9 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
+// fieldOwner is the field manager of the NetworkAttachmentDefinitions.
+const fieldOwner = "fabric-netapi"
+
 const daemonSocket = "/run/openvswitch/fabric-daemon.sock"
 
 func providerOf(s *netv1.Subnet) string {
@@ -56,7 +59,7 @@ func (r *reconciler) applyAttachment(ctx context.Context, owner netapi.Owner, s 
 		netv1.LabelOwnerName:      owner.Name,
 		netv1.LabelOwnerUID:       string(owner.UID),
 	})
-	return r.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(netapi.FieldOwner), client.ForceOwnership)
+	return r.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(fieldOwner), client.ForceOwnership)
 }
 
 func (r *reconciler) deleteAttachment(ctx context.Context, owner netapi.Owner, s *netv1.Subnet) error {

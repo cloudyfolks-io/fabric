@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -40,6 +41,20 @@ var engineFields = map[string][]string{
 // owner is compared by name, because an object restored from a backup has another UID. A
 // stale read ends in a conflict or in AlreadyExists, never in a write.
 func ApplyRecord(ctx context.Context, c client.Client, owner Owner, obj client.Object) error {
+	return applyRecord(ctx, c, owner, obj, nil)
+}
+
+// ApplyRecordFields writes a record of owner that others write too, as ApplyRecord does,
+// but keeps every field of the spec that obj leaves empty, unless owned names it.
+func ApplyRecordFields(ctx context.Context, c client.Client, owner Owner, obj client.Object, owned ...string) error {
+	if owned == nil {
+		owned = []string{}
+	}
+	return applyRecord(ctx, c, owner, obj, owned)
+}
+
+// applyRecord writes the whole spec when owned is nil.
+func applyRecord(ctx context.Context, c client.Client, owner Owner, obj client.Object, owned []string) error {
 	gvk, err := apiutil.GVKForObject(obj, c.Scheme())
 	if err != nil {
 		return err
@@ -75,6 +90,11 @@ func ApplyRecord(ctx context.Context, c client.Client, owner Owner, obj client.O
 	if found {
 		next = current.DeepCopy()
 		old, _ := current.Object["spec"].(map[string]any)
+		if owned != nil {
+			if spec, err = keepUnowned(obj, old, spec, owned); err != nil {
+				return fmt.Errorf("convert record %s %s: %w", gvk.Kind, obj.GetName(), err)
+			}
+		}
 		for _, field := range engineFields[gvk.Kind] {
 			if value, ok := old[field]; ok && (spec[field] == nil || spec[field] == "") {
 				spec[field] = value
@@ -107,6 +127,29 @@ func ApplyRecord(ctx context.Context, c client.Client, owner Owner, obj client.O
 		return nil
 	}
 	return c.Update(ctx, next)
+}
+
+// keepUnowned returns the spec old with the owned fields of spec and with those that spec
+// sets. A field without omitempty is set when it differs from the one of an empty record.
+func keepUnowned(obj client.Object, old, spec map[string]any, owned []string) (map[string]any, error) {
+	empty, err := runtime.DefaultUnstructuredConverter.ToUnstructured(reflect.New(reflect.TypeOf(obj).Elem()).Interface())
+	if err != nil {
+		return nil, err
+	}
+	emptySpec, _ := empty["spec"].(map[string]any)
+	out := maps.Clone(old)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for _, field := range owned {
+		delete(out, field)
+	}
+	for field, value := range spec {
+		if slices.Contains(owned, field) || !equality.Semantic.DeepEqual(value, emptySpec[field]) {
+			out[field] = value
+		}
+	}
+	return out, nil
 }
 
 // keepGatewayExcluded adds the gateway to excludeIps, as the engine does. Without it the

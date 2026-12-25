@@ -232,24 +232,7 @@ func (r *reconciler) wantedRecords(ctx context.Context, zone *netv1.DNSZone, at 
 }
 
 func (r *reconciler) apply(ctx context.Context, owner netapi.Owner, record *fabricv1.DNSZone) error {
-	empty := len(record.Spec.Records) == 0
-	if err := netapi.ApplyRecord(ctx, r.client, owner, record); err != nil {
-		return err
-	}
-	if !empty {
-		return nil
-	}
-	// Apply leaves a list that it does not send to the other writers of an adopted record.
-	current := &fabricv1.DNSZone{}
-	if err := r.client.Get(ctx, client.ObjectKeyFromObject(record), current); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if len(current.Spec.Records) == 0 {
-		return nil
-	}
-	before := current.DeepCopy()
-	current.Spec.Records = nil
-	return r.client.Patch(ctx, current, client.MergeFrom(before))
+	return netapi.ApplyRecord(ctx, r.client, owner, record)
 }
 
 // changes counts the records whose content differs from what is wanted.

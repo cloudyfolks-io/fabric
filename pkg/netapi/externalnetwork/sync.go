@@ -66,7 +66,7 @@ func (r *reconciler) sync(ctx context.Context, en *netv1.ExternalNetwork, dryRun
 
 	for _, record := range records {
 		if dryRun {
-			change, err := providernetwork.Changes(ctx, r.reader, record)
+			change, err := providernetwork.Changes(ctx, r.reader, record, ownedFields(record)...)
 			if err != nil {
 				return err
 			}
@@ -76,7 +76,7 @@ func (r *reconciler) sync(ctx context.Context, en *netv1.ExternalNetwork, dryRun
 			}
 			continue
 		}
-		if err := netapi.ApplyRecord(ctx, r.client, owner, record); err != nil {
+		if err := netapi.ApplyRecordFields(ctx, r.client, owner, record, ownedFields(record)...); err != nil {
 			if errors.Is(err, netapi.ErrRecordTaken) {
 				return refuse(netv1.ReasonConflict, "%s", err)
 			}
@@ -124,6 +124,14 @@ func (r *reconciler) check(ctx context.Context, en *netv1.ExternalNetwork, range
 		}
 	}
 	return nil
+}
+
+// ownedFields are those of a record that the ExternalNetwork empties when it says nothing.
+func ownedFields(record client.Object) []string {
+	if _, ok := record.(*fabricv1.Vlan); ok {
+		return []string{"id", "provider"}
+	}
+	return []string{"vlan", "excludeIps"}
 }
 
 func isDefault(en *netv1.ExternalNetwork) bool {

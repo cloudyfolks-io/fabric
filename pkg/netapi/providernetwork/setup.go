@@ -113,8 +113,18 @@ func (r *reconciler) sync(ctx context.Context, pn *netv1.ProviderNetwork, dryRun
 	}
 
 	desired := record(pn, name)
+	// A record without an owner is what runs: it is taken over only when nothing of it changes.
+	if current.UID != "" && current.Labels[netv1.LabelOwnerUID] == "" {
+		change, err := Changes(ctx, r.reader, desired, ownedFields...)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if change != "" {
+			return reconcile.Result{}, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: "taking over the record would " + change}
+		}
+	}
 	if dryRun {
-		change, err := Changes(ctx, r.reader, desired)
+		change, err := Changes(ctx, r.reader, desired, ownedFields...)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
@@ -161,6 +171,12 @@ func (r *reconciler) status(ctx context.Context, pn *netv1.ProviderNetwork, curr
 		netapi.NotReady(&pn.Status.Status, pn.Generation, netv1.ReasonPending, "no node has reported yet")
 	}
 	return nil
+}
+
+// ownedFields are the whole spec of the record: the object states all of it.
+var ownedFields = []string{
+	"defaultInterface", "customInterfaces", "nodeSelector", "excludeNodes", "exchangeLinkName",
+	"autoCreateVlanSubinterfaces", "preserveVlanInterfaces", "vlanInterfaces",
 }
 
 func record(pn *netv1.ProviderNetwork, name string) *fabricv1.ProviderNetwork {

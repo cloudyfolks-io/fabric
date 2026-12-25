@@ -2,7 +2,6 @@ package network
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -435,29 +434,16 @@ func recordedVRF(record *fabricv1.Vpc) uint32 {
 
 func (r *reconciler) apply(ctx context.Context, network *netv1.Network, name string, wanted fabricv1.VpcSpec) (*fabricv1.Vpc, error) {
 	record := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: *wanted.DeepCopy()}
-	if err := netapi.ApplyRecord(ctx, r.client, ownerOf(network), record); err != nil {
+	owned := make([]string, len(ownedFields))
+	for i, f := range ownedFields {
+		owned[i] = f.name
+	}
+	// The namespaces, the default subnet and the BFD port of the record are not of the Network.
+	if err := netapi.ApplyRecordFields(ctx, r.client, ownerOf(network), record, owned...); err != nil {
 		return nil, err
 	}
 	applied := &fabricv1.Vpc{}
-	if err := r.live.Get(ctx, types.NamespacedName{Name: name}, applied); err != nil {
-		return nil, err
-	}
-	// Apply leaves a field that an earlier writer of an adopted record set too.
-	stale := map[string]any{}
-	set := changedFields(fabricv1.VpcSpec{}, wanted)
-	for _, field := range changedFields(applied.Spec, wanted) {
-		if !slices.Contains(set, field) {
-			stale[field] = nil
-		}
-	}
-	if len(stale) == 0 {
-		return applied, nil
-	}
-	patch, err := json.Marshal(map[string]any{"spec": stale})
-	if err != nil {
-		return nil, err
-	}
-	return applied, r.client.Patch(ctx, applied, client.RawPatch(types.MergePatchType, patch), client.FieldOwner(netapi.FieldOwner))
+	return applied, r.live.Get(ctx, types.NamespacedName{Name: name}, applied)
 }
 
 // observe reads the router ports and says what the engine has not done yet.

@@ -164,21 +164,9 @@ func (r *reconciler) selected(ctx context.Context, selector map[string]string, e
 	return out, nil
 }
 
-// write makes the spec of the record exactly want. ApplyRecord claims the record, and the
-// update removes what another writer set in an adopted one.
+// write makes the spec of the record exactly want.
 func (r *reconciler) write(ctx context.Context, owner netapi.Owner, name string, want fabricv1.BgpConfSpec) error {
-	if err := netapi.ApplyRecord(ctx, r.client, owner, &fabricv1.BgpConf{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: *want.DeepCopy()}); err != nil {
-		return err
-	}
-	record := &fabricv1.BgpConf{}
-	if err := r.reader.Get(ctx, client.ObjectKey{Name: name}, record); err != nil {
-		return err
-	}
-	if equality.Semantic.DeepEqual(record.Spec, want) {
-		return nil
-	}
-	record.Spec = want
-	return r.client.Update(ctx, record)
+	return netapi.ApplyRecord(ctx, r.client, owner, &fabricv1.BgpConf{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: *want.DeepCopy()})
 }
 
 func recordSpec(obj *netv1.BGPConfiguration) fabricv1.BgpConfSpec {

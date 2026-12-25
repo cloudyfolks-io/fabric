@@ -2,7 +2,6 @@ package subnet
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -416,37 +415,11 @@ func pending(existing, desired *fabricv1.Subnet) ([]string, error) {
 }
 
 func (r *reconciler) applyRecord(ctx context.Context, owner netapi.Owner, desired *fabricv1.Subnet) error {
-	want, err := specFields(desired)
-	if err != nil {
-		return err
+	err := netapi.ApplyRecordFields(ctx, r.client, owner, desired.DeepCopy(), optionalFields...)
+	if errors.Is(err, netapi.ErrRecordTaken) {
+		return &netapi.Refusal{Reason: netv1.ReasonConflict, Message: err.Error()}
 	}
-	if err := netapi.ApplyRecord(ctx, r.client, owner, desired.DeepCopy()); err != nil {
-		if errors.Is(err, netapi.ErrRecordTaken) {
-			return &netapi.Refusal{Reason: netv1.ReasonConflict, Message: err.Error()}
-		}
-		return err
-	}
-	record, err := r.record(ctx, desired.Name)
-	if err != nil || record == nil {
-		return err
-	}
-	have, err := specFields(record)
-	if err != nil {
-		return err
-	}
-	fields := stale(have, want)
-	if len(fields) == 0 {
-		return nil
-	}
-	nulls := map[string]any{}
-	for _, field := range fields {
-		nulls[field] = nil
-	}
-	patch, err := json.Marshal(map[string]any{"spec": nulls})
-	if err != nil {
-		return err
-	}
-	return r.client.Patch(ctx, record, client.RawPatch(types.MergePatchType, patch))
+	return err
 }
 
 func recordMessage(record *fabricv1.Subnet) string {

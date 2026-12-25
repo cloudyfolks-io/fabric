@@ -14,8 +14,8 @@ import (
 )
 
 // Changes says what applying the record would change in its spec, empty for nothing. It is
-// what a dry run reports.
-func Changes(ctx context.Context, reader client.Reader, desired client.Object) (string, error) {
+// what a dry run reports. owned names the fields that an empty value of desired empties.
+func Changes(ctx context.Context, reader client.Reader, desired client.Object, owned ...string) (string, error) {
 	typ := reflect.TypeOf(desired).Elem()
 	current := reflect.New(typ).Interface().(client.Object)
 	err := reader.Get(ctx, client.ObjectKeyFromObject(desired), current)
@@ -36,8 +36,14 @@ func Changes(ctx context.Context, reader client.Reader, desired client.Object) (
 	wanted, have, empty := specs[0], specs[1], specs[2]
 	var fields []string
 	for field, value := range wanted {
-		// A field that the caller leaves empty is not applied.
 		if !equality.Semantic.DeepEqual(empty[field], value) && !equality.Semantic.DeepEqual(have[field], value) {
+			fields = append(fields, field)
+		}
+	}
+	// Of a field that the caller leaves empty, only an owned one is emptied.
+	for _, field := range owned {
+		set := have[field] != nil && !equality.Semantic.DeepEqual(have[field], empty[field])
+		if set && (wanted[field] == nil || equality.Semantic.DeepEqual(wanted[field], empty[field])) {
 			fields = append(fields, field)
 		}
 	}

@@ -87,7 +87,19 @@ func TestAdoption(t *testing.T) {
 	wrong := netapitest.ProviderNetwork("pn-wrong")
 	api.Create(t, pn, wrong)
 
+	// The object states the whole spec, so one that leaves out an excluded node is refused.
+	api.Eventually(t, pn, func() bool { return hasReason(pn, netv1.ConditionAccepted, netv1.ReasonConflict) })
 	rec := record("pn-adopt")
+	require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(rec), rec))
+	require.Empty(t, rec.Labels)
+	require.Equal(t, []string{"node3"}, rec.Spec.ExcludeNodes)
+	require.Eventually(t, func() bool {
+		if api.Client.Get(ctx, client.ObjectKeyFromObject(pn), pn) != nil {
+			return false
+		}
+		pn.Spec.ExcludeNodes = []string{"node3"}
+		return api.Client.Update(ctx, pn) == nil
+	}, wait, tick)
 	api.Eventually(t, rec, func() bool { return rec.Labels[netv1.LabelOwnerName] == "pn-adopt" })
 	require.Equal(t, []string{"node3"}, rec.Spec.ExcludeNodes)
 	api.Eventually(t, wrong, func() bool { return hasReason(wrong, netv1.ConditionAccepted, netv1.ReasonConflict) })

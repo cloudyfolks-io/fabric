@@ -97,6 +97,27 @@ func TestRecords(t *testing.T) {
 		require.Equal(t, []string{"10.3.0.1", "10.3.0.5"}, got.Spec.ExcludeIps)
 	})
 
+	t.Run("keeps what others write in a record with owned fields", func(t *testing.T) {
+		record := func(mtu uint32) *fabricv1.Subnet {
+			return &fabricv1.Subnet{
+				ObjectMeta: metav1.ObjectMeta{Name: "records-shared"},
+				Spec:       fabricv1.SubnetSpec{CIDRBlock: "10.4.0.0/24", Gateway: "10.4.0.1", Mtu: mtu},
+			}
+		}
+		old := record(1400)
+		old.Spec.Namespaces, old.Spec.NatOutgoing = []string{"a"}, true
+		require.NoError(t, api.Client.Create(ctx, old))
+		t.Cleanup(func() { require.NoError(t, netapi.DeleteRecord(ctx, api.Client, owner, record(0))) })
+
+		require.NoError(t, netapi.ApplyRecordFields(ctx, api.Client, owner, record(0), "mtu"))
+		got := record(0)
+		require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(got), got))
+		require.Zero(t, got.Spec.Mtu, "an owned field that is left empty")
+		require.Equal(t, []string{"a"}, got.Spec.Namespaces)
+		require.True(t, got.Spec.NatOutgoing)
+		require.Equal(t, "u1", got.Labels[netv1.LabelOwnerUID])
+	})
+
 	t.Run("never takes a record over on a stale read", func(t *testing.T) {
 		record := func() *fabricv1.Vpc {
 			return &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "records-stale"}}

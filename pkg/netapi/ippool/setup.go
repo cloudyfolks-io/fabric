@@ -176,10 +176,11 @@ func (r *reconciler) program(ctx context.Context, pool *netv1.IPPool, owner neta
 	}
 
 	if !dryRun {
-		err := netapi.ApplyRecord(ctx, r.client, owner, &fabricv1.IPPool{
+		// The namespaces and the address set of an adopted record stay.
+		err := netapi.ApplyRecordFields(ctx, r.client, owner, &fabricv1.IPPool{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
 			Spec:       fabricv1.IPPoolSpec{Subnet: subnet, IPs: pool.Spec.IPs},
-		})
+		}, "ips")
 		if errors.Is(err, netapi.ErrRecordTaken) {
 			netapi.Refuse(status, generation, netv1.ReasonConflict, err.Error())
 			return reconcile.Result{RequeueAfter: retryAfter}, nil

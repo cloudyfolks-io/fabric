@@ -214,7 +214,8 @@ func (r *reconciler) program(ctx context.Context, group *netv1.SecurityGroup, dr
 	}
 
 	owner := ownerOf(group)
-	err = netapi.ApplyRecord(ctx, r.client, owner, &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: name}})
+	// The rules of an adopted record stay until the compiled ones are in place.
+	err = netapi.ApplyRecordFields(ctx, r.client, owner, &fabricv1.SecurityGroup{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	if errors.Is(err, netapi.ErrRecordTaken) {
 		netapi.Refuse(status, generation, netv1.ReasonConflict, err.Error())
 		return reconcile.Result{RequeueAfter: recheck}, nil
