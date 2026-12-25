@@ -1,8 +1,8 @@
 // Package securitygroup keeps each SecurityGroup.
 //
 // The compiler of pkg/feature/secgroup writes the ACLs of the port group. The record of
-// the engine has no rules: it makes the engine keep the ports of the port group and the
-// addresses of its address sets.
+// the engine makes the engine keep the ports of the port group and the addresses of its
+// address sets. A record of an earlier release keeps its rules, which the engine ignores.
 package securitygroup
 
 import (
@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -259,19 +258,14 @@ func (r *reconciler) program(ctx context.Context, group *netv1.SecurityGroup, dr
 	return reconcile.Result{}, nil
 }
 
-// syncedByEngine takes the rules of an earlier release out of the record, which the engine
-// would program beside the compiled ones, and says whether the engine is done with it.
+// syncedByEngine says whether the engine is done with the record. Rules of an earlier
+// release stay in it: the engine writes no ACL for an owned record, and without them a way
+// back to that release would lose them.
 func (r *reconciler) syncedByEngine(ctx context.Context, name string) (bool, error) {
 	record := &fabricv1.SecurityGroup{}
 	if err := r.client.Get(ctx, types.NamespacedName{Name: name}, record); err != nil {
 		// The cache may not have a new record yet. Its event comes.
 		return false, client.IgnoreNotFound(err)
-	}
-	if !equality.Semantic.DeepEqual(record.Spec, fabricv1.SecurityGroupSpec{}) {
-		record.Spec = fabricv1.SecurityGroupSpec{}
-		if err := r.client.Update(ctx, record); err != nil {
-			return false, fmt.Errorf("remove the rules of record %s: %w", name, err)
-		}
 	}
 	s := record.Status
 	return s.ObservedGeneration == record.Generation && s.IngressLastSyncSuccess && s.EgressLastSyncSuccess &&

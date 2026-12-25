@@ -131,6 +131,11 @@ func (c *converter) elasticIPs() error {
 		eip := c.eips[name]
 		object := ref("OvnEip", name)
 		if !c.publicEip(eip) {
+			// Cleanup would free an address that nothing else takes over.
+			external := c.external[eip.Spec.ExternalSubnet]
+			if eip.Spec.Type == util.OvnEipTypeNAT && (external == nil || external.Spec.Purpose == netv1.PurposeTransit) {
+				c.block(object, "no ExternalNetwork for addresses holds it: its Subnet %s is not converted as one", eip.Spec.ExternalSubnet)
+			}
 			continue
 		}
 		if eip.Labels[util.LoadBalancerServiceLabel] != "" {
@@ -215,7 +220,23 @@ func (c *converter) target(fip oldFip, namespace string) *netv1.WorkloadRef {
 		c.block(object, "its address is in the namespace %s and the public address in %s", subnet.Namespace, namespace)
 		return nil
 	}
-	return &netv1.WorkloadRef{Kind: "Address", SubnetRef: &netv1.LocalRef{Name: subnet.Name}, Address: fip.Spec.V4Ip}
+	subnetRef := &netv1.LocalRef{Name: subnet.Name}
+	// Without dynamic routing the engine gives the NAT of a floating IP that names an IP
+	// record the port and the MAC of that record. Only a workload as the target has them.
+	// A VIP has no MAC, so its NAT is not distributed either way.
+	if vpc := c.vpcs[fip.Spec.Vpc]; fip.Spec.IPName != "" && fip.Spec.IPType != util.Vip && vpc != nil && !vpc.Spec.DynamicRouting.IsEnabled() {
+		ip := c.ips[fip.Spec.IPName]
+		if ip == nil || ip.Spec.PodName == "" {
+			c.block(object, "there is no IP record %s of a workload", fip.Spec.IPName)
+			return nil
+		}
+		kind := netv1.WorkloadPod
+		if ip.Spec.PodType == util.KindVirtualMachine {
+			kind = netv1.WorkloadVirtualMachine
+		}
+		return &netv1.WorkloadRef{Kind: kind, Name: ip.Spec.PodName, SubnetRef: subnetRef}
+	}
+	return &netv1.WorkloadRef{Kind: "Address", SubnetRef: subnetRef, Address: fip.Spec.V4Ip}
 }
 
 func (c *converter) internetGateways() error {

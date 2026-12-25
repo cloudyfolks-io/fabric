@@ -8,6 +8,7 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 func (c *converter) providerNetworks() error {
@@ -146,29 +147,47 @@ func (c *converter) externalNetworks() error {
 		}
 	}
 
+	// The Subnets that addresses of tenants come from.
+	nat := map[string]bool{}
+	for _, eip := range c.eips {
+		if eip.Spec.Type == util.OvnEipTypeNAT {
+			nat[eip.Spec.ExternalSubnet] = true
+		}
+	}
+
 	for _, name := range slices.Sorted(maps.Keys(c.subnets)) {
 		record := c.subnets[name]
-		if !clusterVpc(record.Spec.Vpc) || record.Spec.Vlan == "" {
+		announced := slices.ContainsFunc(prefixes(record.Spec.CIDRBlock), func(p netip.Prefix) bool {
+			return slices.ContainsFunc(filters, p.Overlaps)
+		})
+		// Without a VLAN a Subnet of the cluster router is a public pool only when BGP
+		// announces it or addresses of tenants come from it.
+		overlay := record.Spec.Vlan == ""
+		if !clusterVpc(record.Spec.Vpc) || overlay && !announced && !nat[name] {
 			continue
 		}
 		object := ref("Subnet", name)
-		vlan := c.vlans[record.Spec.Vlan]
-		if vlan == nil {
-			c.block(object, "the Vlan %s is not in the dump", record.Spec.Vlan)
-			continue
+		var vlan *fabricv1.Vlan
+		if !overlay {
+			if vlan = c.vlans[record.Spec.Vlan]; vlan == nil {
+				c.block(object, "the Vlan %s is not in the dump", record.Spec.Vlan)
+				continue
+			}
 		}
 		if !c.named(object, name) {
 			continue
 		}
 		spec := netv1.ExternalNetworkSpec{
-			ProviderNetworkRef: &netv1.LocalRef{Name: vlan.Spec.Provider},
-			VlanID:             int32(vlan.Spec.ID), // #nosec G115 -- a VLAN id
-			CIDRs:              cidrsOf(record),
-			Gateways:           strings.Split(record.Spec.Gateway, ","),
-			Purpose:            netv1.PurposeAddresses,
-			Announce:           netv1.AnnounceL2,
-			Default:            name == c.mapping.DefaultExternalNetwork,
-			AllowedNamespaces:  netv1.AllowedNamespaces{From: netv1.NamespacesFromAll},
+			CIDRs:             cidrsOf(record),
+			Gateways:          strings.Split(record.Spec.Gateway, ","),
+			Purpose:           netv1.PurposeAddresses,
+			Announce:          netv1.AnnounceL2,
+			Default:           name == c.mapping.DefaultExternalNetwork,
+			AllowedNamespaces: netv1.AllowedNamespaces{From: netv1.NamespacesFromAll},
+		}
+		if vlan != nil {
+			spec.ProviderNetworkRef = &netv1.LocalRef{Name: vlan.Spec.Provider}
+			spec.VlanID = int32(vlan.Spec.ID) // #nosec G115 -- a VLAN id
 		}
 		for _, entry := range record.Spec.ExcludeIps {
 			if !slices.Contains(spec.Gateways, entry) {
@@ -184,9 +203,7 @@ func (c *converter) externalNetworks() error {
 			continue
 		case transits[name]:
 			spec.Purpose = netv1.PurposeTransit
-		case slices.ContainsFunc(prefixes(record.Spec.CIDRBlock), func(p netip.Prefix) bool {
-			return slices.ContainsFunc(filters, p.Overlaps)
-		}):
+		case announced || overlay:
 			if len(transits) != 1 {
 				c.block(object, "the range is announced with BGP and there are %d transit networks, not one", len(transits))
 				continue

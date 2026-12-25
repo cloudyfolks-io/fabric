@@ -211,11 +211,11 @@ func TestAdoptsRecord(t *testing.T) {
 	require.NotEmpty(t, record.Spec.IngressRules, "the rules stay until the new ones are programmed")
 
 	fake.set(func() { fake.err = nil })
-	api.Eventually(t, record, func() bool {
-		return len(record.Spec.IngressRules) == 0 && !record.Spec.AllowSameGroupTraffic
-	})
 	engineSyncs(t, api, name)
 	api.Eventually(t, group, func() bool { return has(group, netv1.ConditionReady, metav1.ConditionTrue, netv1.ReasonReady) })
+	require.NoError(t, api.Client.Get(context.Background(), client.ObjectKey{Name: name}, record))
+	require.NotEmpty(t, record.Spec.IngressRules, "a way back to the earlier release needs them")
+	require.True(t, record.Spec.AllowSameGroupTraffic)
 }
 
 func TestRecordOfAnotherObject(t *testing.T) {

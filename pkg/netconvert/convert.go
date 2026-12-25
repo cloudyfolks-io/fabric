@@ -48,6 +48,7 @@ type converter struct {
 	subnets  map[string]*fabricv1.Subnet
 	vlans    map[string]*fabricv1.Vlan
 	eips     map[string]*oldEip
+	ips      map[string]*fabricv1.IP
 	usage    usage
 	external map[string]*netv1.ExternalNetwork // by name of the Subnet record
 	networks map[string]*netv1.Network         // by Vpc
@@ -71,7 +72,7 @@ func Convert(dump *Dump, opts Options) (*Plan, error) {
 	}
 	c := &converter{
 		dump: dump, mapping: opts.Overrides, projects: map[string]string{}, namespace: map[string]bool{},
-		vpcs: map[string]*fabricv1.Vpc{}, subnets: map[string]*fabricv1.Subnet{}, vlans: map[string]*fabricv1.Vlan{}, eips: map[string]*oldEip{},
+		vpcs: map[string]*fabricv1.Vpc{}, subnets: map[string]*fabricv1.Subnet{}, vlans: map[string]*fabricv1.Vlan{}, eips: map[string]*oldEip{}, ips: map[string]*fabricv1.IP{},
 		external: map[string]*netv1.ExternalNetwork{}, networks: map[string]*netv1.Network{}, subnetObjectsBy: map[string]*netv1.Subnet{}, elastic: map[string]*netv1.ElasticIP{},
 		identity: map[string]map[string]string{}, balanced: map[string]bool{},
 		report: Report{Converted: map[string]int{}},
@@ -132,6 +133,13 @@ func (c *converter) load() error {
 	}
 	for i := range eips {
 		c.eips[eips[i].Name] = &eips[i]
+	}
+	ips, err := decode[fabricv1.IP](c.dump, fabricv1.SchemeGroupVersion.Group, "IP")
+	if err != nil {
+		return err
+	}
+	for i := range ips {
+		c.ips[ips[i].Name] = &ips[i]
 	}
 	c.usage, err = readUsage(c.dump)
 	return err

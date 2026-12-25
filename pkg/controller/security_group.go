@@ -262,6 +262,11 @@ func (c *Controller) programSgDirection(sg *fabricv1.SecurityGroup, direction st
 }
 
 func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
+	// The engine does not program the rules of an owned record. A record of an earlier
+	// release keeps them, and they may name a group that is gone since.
+	if sg.Labels[netv1.LabelOwnerUID] != "" {
+		return nil
+	}
 	allRules := slices.Concat(sg.Spec.IngressRules, sg.Spec.EgressRules)
 	if err := util.ValidateSecurityGroupTier(sg.Spec.Tier); err != nil {
 		return err

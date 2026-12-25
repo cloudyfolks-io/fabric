@@ -166,6 +166,9 @@ func adoptionRegion() []obj {
 		snatRecord("adopt-out-one", "adopt-out-one", tenantOne+"-main", "10.1.0.0/24"),
 		eipRecord("adopt-out-three", "adopt-arp", "198.51.100.22", "02:00:00:00:06:04", "nat"),
 		snatRecord("adopt-out-three", "adopt-out-three", tenantThree+"-main", "10.3.0.0/24"),
+		// A floating IP that names the IP record of a pod, on the router without dynamic routing.
+		eipRecord("adopt-solo-ip", "adopt-arp", "198.51.100.30", "02:00:00:00:06:06", "nat"),
+		engineRecord("OvnFip", "adopt-solo-fip", obj{"ovnEip": "adopt-solo-ip", "vpc": tenantThree + "-main", "v4Ip": "10.3.0.20", "type": "centralized", "ipType": "", "ipName": ovs.PodNameToPortName("solo-0", tenantThree, util.OvnProvider)}),
 		eipRecord("adopt-lb-ip", "adopt-public", "203.0.113.23", "02:00:00:00:06:05", "nat"),
 
 		engineRecord("LoadBalancer", "adopt-public-lb", obj{
@@ -185,7 +188,13 @@ func adoptionRegion() []obj {
 		if w.groups != "" {
 			annotations["fabric.cloudyfolks.io/security_groups"] = w.groups
 		}
-		out = append(out, obj{"apiVersion": "v1", "kind": "Pod", "metadata": obj{"name": w.pod, "namespace": w.namespace, "annotations": annotations}})
+		out = append(out,
+			obj{"apiVersion": "v1", "kind": "Pod", "metadata": obj{"name": w.pod, "namespace": w.namespace, "annotations": annotations}},
+			engineRecord("IP", ovs.PodNameToPortName(w.owner(), w.namespace, util.OvnProvider), obj{
+				"podName": w.owner(), "namespace": w.namespace, "subnet": w.subnet, "nodeName": "gw",
+				"ipAddress": w.ip, "v4IpAddress": w.ip, "v6IpAddress": "", "macAddress": w.mac, "containerID": "",
+			}),
+		)
 	}
 	return out
 }
@@ -208,6 +217,7 @@ func adoptionWorkloads() []workload {
 		{pod: "web-0", namespace: tenantOne, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.20", mac: "02:00:00:00:07:01", groups: "adopt-sg-web"},
 		{pod: "virt-launcher-db-1", vm: "db", namespace: tenantOne, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.21", mac: "02:00:00:00:07:02", groups: "adopt-sg-db"},
 		{pod: "guest-0", namespace: tenantTwo, subnet: webSubnet, router: tenantOne + "-main", ip: "10.1.0.22", mac: "02:00:00:00:07:03"},
+		{pod: "solo-0", namespace: tenantThree, subnet: "adopt-solo", router: tenantThree + "-main", ip: "10.3.0.20", mac: "02:00:00:00:07:09"},
 	}
 }
 
@@ -254,7 +264,7 @@ func newAdoption(t *testing.T) *adoption {
 	for _, o := range region {
 		u := &unstructured.Unstructured{Object: runtime.DeepCopyJSONValue(jsonValue(t, o)).(map[string]any)}
 		switch u.GetKind() {
-		case "Pod", "Vip", "OvnFip", "OvnSnatRule", "LoadBalancer":
+		case "Pod", "IP", "Vip", "OvnFip", "OvnSnatRule", "LoadBalancer":
 			if u.GetKind() == "Vip" {
 				vip := &fabricv1.Vip{}
 				require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, vip))
@@ -332,6 +342,7 @@ func newAdoption(t *testing.T) *adoption {
 	}
 	c.sgsLister = fabriclister.NewSecurityGroupLister(sgIndex)
 	c.sgKeyMutex = keymutex.NewHashed(0)
+	c.vpcKeyMutex = keymutex.NewHashed(0)
 	c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("SyncSgPorts", nil)
 
 	a := &adoption{t: t, api: api, c: c, nb: c.OVNNbClient.(*ovs.OVNNbClient)}
@@ -455,6 +466,10 @@ func (a *adoption) rows(opts *FakeControllerOptions, sgs []*fabricv1.SecurityGro
 			nat(tenant+"-main", ovnnb.NATTypeSNAT, fmt.Sprintf("10.241.0.1%d", i), private, "adopt-services")
 		}
 	}
+	solo, err := c.natGatewayPort(tenantThree+"-main", "adopt-arp")
+	ok(err)
+	ok(nb.AddNat(tenantThree+"-main", ovnnb.NATTypeDNATAndSNAT, "198.51.100.30", "10.3.0.20", "02:00:00:00:07:09",
+		ovs.PodNameToPortName("solo-0", tenantThree, util.OvnProvider), solo, nil))
 	nat(tenantOne+"-main", ovnnb.NATTypeDNATAndSNAT, "203.0.113.20", "10.1.0.20", "adopt-public")
 	nat(tenantOne+"-main", ovnnb.NATTypeDNATAndSNAT, "203.0.113.21", "10.1.0.21", "adopt-public")
 	nat(tenantOne+"-main", ovnnb.NATTypeSNAT, "203.0.113.22", "10.1.0.0/24", "adopt-public")
@@ -579,6 +594,28 @@ func (a *adoption) engine() {
 		g.Status.IngressLastSyncSuccess, g.Status.EgressLastSyncSuccess = true, true
 		update(&g)
 	}
+}
+
+// ofEarlierRelease is what the records hold that the engine of the earlier release reads
+// and no public object says: the rules of the groups and the routing of the routers.
+func (a *adoption) ofEarlierRelease() map[string]any {
+	t, ctx := a.t, context.Background()
+	out := map[string]any{}
+	var groups fabricv1.SecurityGroupList
+	require.NoError(t, a.api.Client.List(ctx, &groups))
+	for _, g := range groups.Items {
+		if strings.HasPrefix(g.Name, "adopt-") {
+			out["SecurityGroup "+g.Name] = g.Spec
+		}
+	}
+	var vpcs fabricv1.VpcList
+	require.NoError(t, a.api.Client.List(ctx, &vpcs))
+	for _, v := range vpcs.Items {
+		if strings.HasPrefix(v.Name, "adopt-") {
+			out["Vpc "+v.Name] = v.Spec.DynamicRouting
+		}
+	}
+	return out
 }
 
 // run starts every controller, with the libraries that fabric-controller gives them, and
@@ -793,6 +830,7 @@ func kept(t *testing.T, before, after map[string]string) (added []string) {
 func TestAdoptionOfARegion(t *testing.T) {
 	a := newAdoption(t)
 	before, records := a.rowsOfOVN(true), a.versions(true)
+	earlier := a.ofEarlierRelease()
 	traffic, rules := a.rowsOfOVN(false), a.groupRules()
 
 	a.dry = true
@@ -829,6 +867,7 @@ func TestAdoptionOfARegion(t *testing.T) {
 		}
 	}
 	after := a.rowsOfOVN(true)
+	assert.Equal(t, earlier, a.ofEarlierRelease(), "what a way back needs stays in the records")
 	stop()
 
 	a.run()

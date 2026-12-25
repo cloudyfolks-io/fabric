@@ -252,3 +252,21 @@ func TestAPrivateSubnetIsBlocked(t *testing.T) {
 	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/Subnet "+web), "private")
 	require.NotContains(t, names(t, p), "Subnet "+tenantA+"/"+web)
 }
+
+// A public pool that BGP announces needs no VLAN.
+func TestAPublicPoolWithoutAVlan(t *testing.T) {
+	p := convert(t, Options{},
+		engine("Subnet", "overlay", obj{"vpc": "ovn-cluster", "cidrBlock": "198.18.0.0/24", "gateway": "198.18.0.1"}),
+		engine("OvnEip", "overlay-ip", obj{"externalSubnet": "overlay", "v4Ip": "198.18.0.5", "type": "nat"}))
+	pool := find[*netv1.ExternalNetwork](t, p, "overlay")
+	require.Nil(t, pool.Spec.ProviderNetworkRef)
+	require.Equal(t, netv1.AnnounceBGP, pool.Spec.Announce)
+	require.NotNil(t, pool.Spec.BGPTransitRef)
+	require.Equal(t, netv1.PurposeAddresses, pool.Spec.Purpose)
+}
+
+// Cleanup frees every old address, so one that no network takes over is not passed by.
+func TestAnAddressOfNoExternalNetworkIsBlocked(t *testing.T) {
+	p := convert(t, Options{}, engine("OvnEip", "lost-ip", obj{"externalSubnet": "nowhere", "v4Ip": "198.18.1.5", "type": "nat"}))
+	require.Contains(t, blocked(p, "fabric.cloudyfolks.io/OvnEip lost-ip"), "nowhere")
+}

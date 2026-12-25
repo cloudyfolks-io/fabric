@@ -37,7 +37,11 @@ const steps = `
 ## Rollback
 
 Until step 10, scale the new fabric-controller to 0 and start the old one. It reads the old
-objects, which this conversion does not change. Rows that the new controller added stay:
+objects, which this conversion does not change, and the records. The new controller adds
+its labels to the records it takes over. The SecurityGroup records keep their rules, so the
+old controller has the rules of the day of the move: a rule changed since then is lost. It
+rewrites the ACLs of a group at the next change of its record. Rows that the new controller
+added stay:
 remove the LoadBalancer rows whose name starts with ` + "`netapi/`" + ` when their balancer
 misbehaves. After step 10 there is no way back but the backups.
 `
