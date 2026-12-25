@@ -599,3 +599,25 @@ func TestHandleUpdatePodAppliesTheEffectiveRateOverTheRequest(t *testing.T) {
 	require.Equal(t, [][]string{{"50", "100"}, {"7", ""}}, rates)
 	require.NotNil(t, calls)
 }
+
+// A burst lifts a rate, and whoever may patch the pod writes it.
+func TestHandleUpdatePodIgnoresTheBurstOfAnInterfaceWithARateInForce(t *testing.T) {
+	stubPodQoSFunctions(t, "", "", nil)
+	var bursts [][]string
+	setInterfaceBandwidth = func(_, _, _, _, _, ingressBurst, egressBurst string) error {
+		bursts = append(bursts, []string{ingressBurst, egressBurst})
+		return nil
+	}
+	pod := newPodQoSTestPod("default/net1")
+	pod.Annotations["fabric.cloudyfolks.io/effective_egress_rate"] = "20"
+	pod.Annotations["fabric.cloudyfolks.io/egress_burst"] = "4000000"
+	pod.Annotations["fabric.cloudyfolks.io/ingress_burst"] = "30"
+	pod.Annotations["net1.default.fabric.cloudyfolks.io/effective_ingress_rate"] = "20"
+	pod.Annotations["net1.default.fabric.cloudyfolks.io/ingress_burst"] = "4000000"
+	pod.Annotations["net1.default.fabric.cloudyfolks.io/egress_burst"] = "40"
+	controller, _ := newPodQoSTestController(t, pod)
+
+	require.NoError(t, controller.handleUpdatePod("default/pod"))
+	// The interface of OVS is crosswise, so the egress burst of the pod comes first.
+	require.Equal(t, [][]string{{"", "30"}, {"40", ""}}, bursts)
+}

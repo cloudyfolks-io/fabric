@@ -872,8 +872,8 @@ func (c *Controller) handleUpdatePod(key string) error {
 	ifaceID := ovs.PodNameToPortName(podName, pod.Namespace, util.OvnProvider)
 	ovsIngress := util.PodRate(pod.Annotations, util.OvnProvider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
 	ovsEgress := util.PodRate(pod.Annotations, util.OvnProvider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
-	ovsIngressBurst := pod.Annotations[util.EgressBurstAnnotation]
-	ovsEgressBurst := pod.Annotations[util.IngressBurstAnnotation]
+	ovsIngressBurst := util.PodBurst(pod.Annotations, util.OvnProvider, util.EgressBurstAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
+	ovsEgressBurst := util.PodBurst(pod.Annotations, util.OvnProvider, util.IngressBurstAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
 	err = setInterfaceBandwidth(podName, pod.Namespace, ifaceID, ovsIngress, ovsEgress, ovsIngressBurst, ovsEgressBurst)
 	if err != nil {
 		klog.Error(err)
@@ -914,8 +914,8 @@ func (c *Controller) handleUpdatePod(key string) error {
 			err = setInterfaceBandwidth(multiNetPodName, pod.Namespace, ifaceID,
 				util.PodRate(pod.Annotations, provider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate),
 				util.PodRate(pod.Annotations, provider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate),
-				pod.Annotations[fmt.Sprintf(util.EgressBurstAnnotationTemplate, provider)],
-				pod.Annotations[fmt.Sprintf(util.IngressBurstAnnotationTemplate, provider)])
+				util.PodBurst(pod.Annotations, provider, util.EgressBurstAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate),
+				util.PodBurst(pod.Annotations, provider, util.IngressBurstAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate))
 			if err != nil {
 				klog.Error(err)
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "PodQoSUpdateFailed", "Failed to update pod QoS: stage=bandwidth provider=%s interface=%s node=%s: %v", provider, ifaceID, c.config.NodeName, err)

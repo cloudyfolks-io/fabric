@@ -270,8 +270,8 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		}
 		ingress = util.PodRate(pod.Annotations, rateProvider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
 		egress = util.PodRate(pod.Annotations, rateProvider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
-		ingressBurst = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IngressBurstAnnotationTemplate, appendIfName)
-		egressBurst = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.EgressBurstAnnotationTemplate, appendIfName)
+		ingressBurst = util.PodBurst(pod.Annotations, rateProvider, util.IngressBurstAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
+		egressBurst = util.PodBurst(pod.Annotations, rateProvider, util.EgressBurstAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
 		latency = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.NetemQosLatencyAnnotationTemplate, appendIfName)
 		limit = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.NetemQosLimitAnnotationTemplate, appendIfName)
 		loss = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.NetemQosLossAnnotationTemplate, appendIfName)
