@@ -669,10 +669,8 @@ func (c *Controller) programmedHealthCheck(lbName, vip string) (bool, string, er
 
 // serviceHealthChecksDisabled is the one place that defines Fabric's default:
 // checks are off only for the literal "false". A missing, empty or any other
-// value leaves them on, and they are then programmed for the IPv4 addresses of
-// a SwitchLBRule or RouterLBRule frontend once the Service has backends. The
-// LoadBalancer, SwitchLBRule and RouterLBRule handlers forward the annotation
-// only when it is not empty, so an omitted setting stays omitted all the way.
+// value leaves them on, and they are then programmed for the IPv4 addresses in
+// the switch_lb_vip or router_lb_vip annotation once the Service has backends.
 // Do not change this default without recording the intent of every existing
 // listener: see "Health-check default" in docs/release.md.
 func serviceHealthChecksDisabled(service *v1.Service) bool {
