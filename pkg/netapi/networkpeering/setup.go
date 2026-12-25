@@ -2,6 +2,7 @@
 package networkpeering
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ func init() {
 }
 
 func register(parts netapi.Contributor) {
-	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{})
+	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{}, &netv1.InternetGateway{})
 }
 
 // Setup adds the controller to the manager.
@@ -59,6 +60,7 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 		For(&netv1.NetworkPeering{}).
 		Watches(&netv1.NetworkPeering{}, all, changed(peeringMatters)).
 		Watches(&netv1.Network{}, all, changed(networkMatters)).
+		Watches(&netv1.InternetGateway{}, all, changed(gatewayMatters)).
 		Watches(&fabricv1.Vpc{}, all, changed(vpcMatters)).
 		Complete(r)
 }
@@ -82,6 +84,10 @@ func networkMatters(before, after client.Object) bool {
 		return true
 	}
 	return meta.IsStatusConditionFalse(a.Status.Conditions, netv1.ConditionAccepted) != meta.IsStatusConditionFalse(b.Status.Conditions, netv1.ConditionAccepted)
+}
+
+func gatewayMatters(before, after client.Object) bool {
+	return before.GetGeneration() != after.GetGeneration()
 }
 
 // vpcMatters leaves out the spec: the Network controller writes it from what is decided here.
@@ -192,10 +198,10 @@ func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering, live bool) er
 	i := slices.IndexFunc(links, func(l link) bool { return l.pair == k })
 	side := slices.Index(k[:], local)
 	own := links[i].ends[side]
-	skipped := own.skipped
+	skipped, skipReason := own.skipped, own.reason
 	// Without an object of the other side, this one speaks for both routers.
-	if s.side(remote, local) == nil {
-		skipped = append(skipped, links[i].ends[1-side].skipped...)
+	if other := links[i].ends[1-side]; s.side(remote, local) == nil {
+		skipped, skipReason = append(skipped, other.skipped...), cmp.Or(skipReason, other.reason)
 	}
 
 	status.Phase = netv1.PeeringActive
@@ -208,8 +214,8 @@ func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering, live bool) er
 	case len(skipped) > 0:
 		// Tearing down what carries traffic is worse than the lost route.
 		message := strings.Join(skipped, "; ")
-		r.deps.Recorder.Event(p, corev1.EventTypeWarning, netv1.ReasonCIDROverlap, message)
-		netapi.NotReady(&status.Status, generation, netv1.ReasonCIDROverlap, message)
+		r.deps.Recorder.Event(p, corev1.EventTypeWarning, skipReason, message)
+		netapi.NotReady(&status.Status, generation, skipReason, message)
 	case s.programmed(vpcs):
 		netapi.Ready(&status.Status, generation)
 	default:

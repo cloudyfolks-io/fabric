@@ -2,6 +2,7 @@ package networkpeering_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -73,6 +74,23 @@ func TestController(t *testing.T) {
 		parts, err = networkpeering.Parts(ctx, api.Client, n)
 		require.NoError(t, err)
 		require.Empty(t, parts.Peerings)
+	})
+
+	t.Run("a range that is not exported is reported", func(t *testing.T) {
+		left, right := api.Namespace(t), api.Namespace(t)
+		n, other := netapitest.Network(left, "n", "10.91.0.0/16"), netapitest.Network(right, "n", "10.92.0.0/16")
+		ask := netapitest.NetworkPeering(left, "p", "n", right, "n")
+		ask.Spec.Routes = []string{"10.92.0.0/16", "10.93.0.0/16"}
+		accept := netapitest.NetworkPeering(right, "p", "n", left, "n")
+		api.Create(t, n, other, ask, accept)
+
+		api.Eventually(t, ask, func() bool { return reason(ask, netv1.ConditionReady) == netv1.ReasonNotPermitted })
+		require.Equal(t, []string{"10.92.0.0/16"}, ask.Status.Routes)
+
+		require.NoError(t, api.Client.Get(ctx, client.ObjectKeyFromObject(accept), accept))
+		accept.Spec.Exports = []string{"10.93.0.0/16"}
+		require.NoError(t, api.Client.Update(ctx, accept))
+		api.Eventually(t, ask, func() bool { return slices.Equal(ask.Status.Routes, []string{"10.92.0.0/16", "10.93.0.0/16"}) })
 	})
 
 	t.Run("ready when both routers have the peering", func(t *testing.T) {

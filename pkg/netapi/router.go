@@ -72,3 +72,20 @@ type RouterPorts interface {
 	// the ExternalNetwork says.
 	Announce(router, externalNetwork string, address netip.Addr) error
 }
+
+// DefaultRouteThroughPeering says whether the router leaves through one of its peerings.
+func DefaultRouteThroughPeering(vpc *fabricv1.Vpc) bool {
+	return slices.ContainsFunc(vpc.Spec.StaticRoutes, func(r *fabricv1.StaticRoute) bool {
+		if r == nil || r.RouteTable != "" || (r.CIDR != "0.0.0.0/0" && r.CIDR != "::/0") {
+			return false
+		}
+		hop, err := netip.ParseAddr(r.NextHopIP)
+		return err == nil && slices.ContainsFunc(vpc.Spec.VpcPeerings, func(p *fabricv1.VpcPeering) bool {
+			if p == nil {
+				return false
+			}
+			link, err := netip.ParsePrefix(p.LocalConnectIP)
+			return err == nil && link.Masked().Contains(hop)
+		})
+	})
+}
