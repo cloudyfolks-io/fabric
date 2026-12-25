@@ -50,8 +50,9 @@ func TestPodHooksLeaveEngineNamesAlone(t *testing.T) {
 	name, err := c.subnetRecordName(pod, util.DefaultSubnet)
 	require.NoError(t, err)
 	require.Equal(t, util.DefaultSubnet, name)
-	_, err = c.subnetRecordName(pod, "ns/s")
-	require.ErrorIs(t, err, netapi.ErrNotBuilt)
+	name, err = c.subnetRecordName(pod, "ns/s")
+	require.ErrorContains(t, err, "not started")
+	require.Equal(t, "ns/s", name)
 
 	groups, err := c.securityGroupRecords(pod, util.OvnProvider)
 	require.NoError(t, err)
@@ -63,7 +64,7 @@ func TestPodHooksLeaveEngineNamesAlone(t *testing.T) {
 	_, err = c.admitPodNet(pod, &fabricNet{Subnet: &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{
 		Labels: map[string]string{netv1.LabelOwnerUID: "u"},
 	}}})
-	require.ErrorIs(t, err, netapi.ErrNotBuilt)
+	require.ErrorContains(t, err, "not started")
 }
 
 func TestRefusedPodHoldsNoAddress(t *testing.T) {
