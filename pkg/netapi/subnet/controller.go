@@ -1,6 +1,7 @@
 package subnet
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -471,6 +472,31 @@ func (r *reconciler) users(ctx context.Context, record *fabricv1.Subnet) (int64,
 	return max(listed, count(record.Status.V4UsingIPs), count(record.Status.V6UsingIPs)), nil
 }
 
+// claimers names the public objects that hold or show an address of the Subnet.
+func (r *reconciler) claimers(ctx context.Context, subnet *netv1.Subnet) (string, error) {
+	private := &netv1.PrivateIPList{}
+	if err := r.client.List(ctx, private, client.InNamespace(subnet.Namespace)); err != nil {
+		return "", err
+	}
+	allocations := &netv1.IPAllocationList{}
+	if err := r.client.List(ctx, allocations); err != nil {
+		return "", err
+	}
+	var out []string
+	for _, p := range private.Items {
+		if p.Spec.SubnetRef.Name == subnet.Name {
+			out = append(out, "PrivateIP "+p.Namespace+"/"+p.Name)
+		}
+	}
+	for _, a := range allocations.Items {
+		if cmp.Or(a.Spec.SubnetRef.Namespace, a.Namespace) == subnet.Namespace && a.Spec.SubnetRef.Name == subnet.Name {
+			out = append(out, "IPAllocation "+a.Namespace+"/"+a.Name)
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out[:min(len(out), 5)], ", "), nil
+}
+
 func (r *reconciler) finalize(ctx context.Context, cfg netapi.Config, subnet *netv1.Subnet) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(subnet, netv1.Finalizer) {
 		return ctrl.Result{}, nil
@@ -490,9 +516,21 @@ func (r *reconciler) finalize(ctx context.Context, cfg netapi.Config, subnet *ne
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if users != 0 {
+		// Their claims are released against the pool of the record.
+		claimers, err := r.claimers(ctx, subnet)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		var message string
+		switch {
+		case users != 0:
+			message = fmt.Sprintf("%d addresses are in use; delete the pods of the Subnet", users)
+		case claimers != "":
+			message = claimers + " still use the Subnet"
+		}
+		if message != "" {
 			before := subnet.DeepCopy()
-			netapi.NotReady(&subnet.Status.Status, subnet.Generation, netv1.ReasonInUse, fmt.Sprintf("%d addresses are in use; delete the pods of the Subnet", users))
+			netapi.NotReady(&subnet.Status.Status, subnet.Generation, netv1.ReasonInUse, message)
 			return ctrl.Result{RequeueAfter: retry}, netapi.Publish(ctx, r.client, subnet, before)
 		}
 	}

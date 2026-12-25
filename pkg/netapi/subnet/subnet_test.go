@@ -474,3 +474,35 @@ func TestDryRun(t *testing.T) {
 	h.Eventually(t, r, func() bool { return true })
 	require.Empty(t, r.Labels[netv1.LabelOwnerUID])
 }
+
+// A PrivateIP or an IPAllocation releases its claim against the pool of the record.
+func TestDeleteWaitsForClaimers(t *testing.T) {
+	h := start(t)
+	ctx := context.Background()
+	for name, claimer := range map[string]client.Object{
+		"private":    netapitest.PrivateIP(h.ns, "held", "private"),
+		"allocation": netapitest.IPAllocation(h.ns, "shown", "allocation", "10.0.2.5"),
+	} {
+		cidr := "10.0.1.0/24"
+		if name == "allocation" {
+			cidr = "10.0.2.0/24"
+		}
+		s := netapitest.Subnet(h.ns, name, "n", cidr)
+		h.Create(t, s, claimer)
+		record := netv1.RecordName(h.ns, name)
+		h.engine(t, record, 0, 200)
+		h.Eventually(t, s, func() bool { return ready(s) })
+
+		require.NoError(t, h.Client.Delete(ctx, s))
+		h.Eventually(t, s, func() bool {
+			c := meta.FindStatusCondition(s.Status.Conditions, netv1.ConditionReady)
+			return c != nil && c.Reason == netv1.ReasonInUse
+		})
+		h.record(t, record)
+
+		require.NoError(t, h.Client.Delete(ctx, claimer))
+		require.Eventually(t, func() bool {
+			return k8serrors.IsNotFound(h.Client.Get(ctx, client.ObjectKeyFromObject(s), s))
+		}, 30*time.Second, 100*time.Millisecond, "%s is still there", name)
+	}
+}
