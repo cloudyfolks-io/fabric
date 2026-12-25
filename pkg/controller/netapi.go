@@ -39,7 +39,7 @@ func (c *Controller) networkClientConfig() *rest.Config {
 // restoreNetworkClaims takes the addresses that public objects hold into IPAM.
 func (c *Controller) restoreNetworkClaims(ctx context.Context) error {
 	restorers := netapi.Restorers()
-	// A controller of a unit test has no API server to read from.
+	// Tests of the engine run IPAM without an API server.
 	if len(restorers) == 0 || c.config.KubeRestConfig == nil {
 		return nil
 	}
