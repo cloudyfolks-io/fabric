@@ -2,6 +2,8 @@ package xds
 
 import (
 	"errors"
+	"regexp"
+	"slices"
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -50,11 +52,23 @@ func init() {
 }
 
 // PathExpression returns the expression that matches a whole path when some part of the path
-// matches expression, which is what Envoy is given. It is false when expression is none or
-// too large.
+// matches expression, which is what Envoy is given. It is false when expression is none, too
+// large, or one that Envoy does not read.
 func PathExpression(expression string) (string, bool) {
 	search := "(?s).*(?:" + expression + ").*"
-	return search, validRegex(expression) && validRegex(search)
+	return search, validRegex(expression) && validRegex(search) && !refusedByEnvoy(expression)
+}
+
+// Every escape of an expression, so that an escaped backslash starts none.
+var escapes = regexp.MustCompile(`(?s)\\(?:x\{0*[1-9a-fA-F][0-9a-fA-F]{2,}\}|[4-7][0-7]{2}|.)`)
+
+// refusedByEnvoy finds what Go reads and Envoy refuses: it reads bytes, so it has no
+// character above 0xFF, and it knows less names of Unicode classes. One such expression
+// makes Envoy refuse all routes of the listener.
+func refusedByEnvoy(expression string) bool {
+	return slices.ContainsFunc(escapes.FindAllString(expression, -1), func(e string) bool {
+		return len(e) > 2 || e == `\p` || e == `\P`
+	})
 }
 
 func routePolicy(route *routev3.Route, p *ir.Policy) error {

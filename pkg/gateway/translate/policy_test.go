@@ -165,9 +165,12 @@ func TestRoutePolicyFailsClosed(t *testing.T) {
 	}{
 		"bad expression":  {toApp, `, deniedPathRegexes: ["("]`, "False Invalid", []string{"app/0", "app/1"}},
 		"huge expression": {toApp, `, deniedPathRegexes: ["(a{100}){10}b{100}"]`, "False Invalid", []string{"app/0", "app/1"}},
-		"bad CIDR":        {toApp, `, allowedSourceCIDRs: ["10.0.0.1"]`, "False Invalid", []string{"app/0", "app/1"}},
-		"bad limit":       {toApp, `, rateLimit: {requestsPerSecond: 1, burst: 0}`, "False Invalid", []string{"app/0", "app/1"}},
-		"of one rule":     {toRule("admin"), `, deniedPathRegexes: ["("]`, "False Invalid", []string{"app/0"}},
+		// Go takes these, and Envoy would refuse all routes of the listener with one of them.
+		"character above 0xFF": {toApp, `, deniedPathRegexes: ['\x{212a}ey']`, "False Invalid", []string{"app/0", "app/1"}},
+		"unknown class name":   {toApp, `, deniedPathRegexes: ['\p{Letter}']`, "False Invalid", []string{"app/0", "app/1"}},
+		"bad CIDR":             {toApp, `, allowedSourceCIDRs: ["10.0.0.1"]`, "False Invalid", []string{"app/0", "app/1"}},
+		"bad limit":            {toApp, `, rateLimit: {requestsPerSecond: 1, burst: 0}`, "False Invalid", []string{"app/0", "app/1"}},
+		"of one rule":          {toRule("admin"), `, deniedPathRegexes: ["("]`, "False Invalid", []string{"app/0"}},
 		// Which rule the policy guards is not known, for example after a rename.
 		"unknown rule": {toRule("gone"), `, allowedSourceCIDRs: ["10.0.0.0/8"]`, "False TargetNotFound", []string{"app/0", "app/1"}},
 	} {

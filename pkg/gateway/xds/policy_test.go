@@ -65,8 +65,16 @@ func TestPolicyThatCannotBeSet(t *testing.T) {
 }
 
 func TestPathExpression(t *testing.T) {
-	for _, bad := range []string{"(", "(a{100}){10}b{100}", ")|(?:"} {
+	for _, bad := range []string{
+		"(", "(a{100}){10}b{100}", ")|(?:",
+		// Go takes these and Envoy refuses them.
+		`\x{100}`, `\x{212a}ey`, `[^\x{100}]secret`, `[a-\x{00100}]`, `\400`, `\777`, `\\\x{100}`, `\pL`, `\PL`, `\p{Letter}`,
+	} {
 		_, ok := PathExpression(bad)
 		require.False(t, ok, bad)
+	}
+	for _, good := range []string{`^/admin`, `\x41`, `\x{ff}`, `\x{000041}`, `\377`, `\\x{100}`, `\\p`, `ſ`} {
+		_, ok := PathExpression(good)
+		require.True(t, ok, good)
 	}
 }
