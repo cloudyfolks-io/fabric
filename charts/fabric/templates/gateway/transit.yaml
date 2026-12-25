@@ -1,0 +1,26 @@
+{{- if and .Values.gateway.enabled .Values.gateway.vpcBackends.enabled (include "fabric.renderDataPlane" .) }}
+# The network between Envoy and the VPCs. It has no way out.
+apiVersion: "k8s.cni.cncf.io/v1"
+kind: NetworkAttachmentDefinition
+metadata:
+  name: fabric-transit
+  namespace: fabric-gateway
+spec:
+  config: '{
+      "cniVersion": "0.3.0",
+      "type": "fabric",
+      "server_socket": "/run/openvswitch/fabric-daemon.sock",
+      "provider": "fabric-transit.fabric-gateway.ovn"
+    }'
+---
+apiVersion: fabric.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  name: fabric-gateway-transit
+spec:
+  protocol: IPv4
+  cidrBlock: {{ .Values.gateway.transitCIDR }}
+  provider: fabric-transit.fabric-gateway.ovn
+  # No router port of the default VPC, no cluster load balancers, no Subnet ACLs.
+  transit: true
+{{- end }}
