@@ -1,0 +1,571 @@
+--- # network.cloudyfolks.io/bgpconfigurations/_/bgp.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: BGPConfiguration
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: bgp
+  name: bgp
+spec:
+  advertiseFilter:
+  - 203.0.113.0/24 le 32
+  gracefulRestart: true
+  holdTime: 9s
+  keepaliveTime: 3s
+  localASN: 64512
+  nodeSelector:
+    gateway: "true"
+  peers:
+  - address: 192.0.2.1
+    asn: 64513
+    bfd: true
+  redistributeTables:
+  - 1001
+--- # network.cloudyfolks.io/elasticips/t-aaaaaaaaaa/lb-ip.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ElasticIP
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: example
+    bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
+  name: lb-ip
+  namespace: t-aaaaaaaaaa
+spec:
+  address: 203.0.113.22
+  externalNetworkRef:
+    name: public
+status:
+  addresses:
+  - 203.0.113.22
+  externalNetwork: public
+--- # network.cloudyfolks.io/elasticips/t-aaaaaaaaaa/out-ip.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ElasticIP
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: example
+    bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
+  name: out-ip
+  namespace: t-aaaaaaaaaa
+spec:
+  address: 203.0.113.21
+  externalNetworkRef:
+    name: public
+status:
+  addresses:
+  - 203.0.113.21
+  externalNetwork: public
+--- # network.cloudyfolks.io/elasticips/t-aaaaaaaaaa/web-ip.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ElasticIP
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: example
+    bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
+  name: web-ip
+  namespace: t-aaaaaaaaaa
+spec:
+  address: 203.0.113.20
+  externalNetworkRef:
+    name: public
+  target:
+    address: 10.1.0.20
+    kind: Address
+    subnetRef:
+      name: t-aaaaaaaaaa-web
+status:
+  addresses:
+  - 203.0.113.20
+  externalNetwork: public
+--- # network.cloudyfolks.io/externalnetworks/_/public.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ExternalNetwork
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: public
+  name: public
+spec:
+  allowedNamespaces:
+    from: All
+  announce: BGP
+  bgpTransitRef:
+    name: transit
+  cidrs:
+  - 203.0.113.0/24
+  excludeIPs:
+  - 203.0.113.2..203.0.113.9
+  - 203.0.113.23
+  gateways:
+  - 203.0.113.1
+  providerNetworkRef:
+    name: provider
+  purpose: Addresses
+status:
+  ovnName: public
+--- # network.cloudyfolks.io/externalnetworks/_/services.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ExternalNetwork
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: services
+  name: services
+spec:
+  allowedNamespaces:
+    from: All
+  announce: L2
+  cidrs:
+  - 10.240.0.0/15
+  excludeIPs:
+  - 10.240.1.0..10.240.1.255
+  - 10.241.0.0..10.241.255.255
+  gateways:
+  - 10.240.0.1
+  providerNetworkRef:
+    name: provider
+  purpose: SharedServices
+  sharedServices:
+    attachClusterRouter: true
+    identityRange: 10.241.0.0/16
+    reachableCIDRs:
+    - 10.240.1.0/24
+  vlanId: 20
+status:
+  ovnName: services
+--- # network.cloudyfolks.io/externalnetworks/_/transit.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ExternalNetwork
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: transit
+  name: transit
+spec:
+  allowedNamespaces:
+    from: All
+  announce: L2
+  cidrs:
+  - 192.168.77.0/24
+  gateways:
+  - 192.168.77.1
+  providerNetworkRef:
+    name: provider
+  purpose: Transit
+  vlanId: 30
+status:
+  ovnName: transit
+--- # network.cloudyfolks.io/internetgateways/t-aaaaaaaaaa/out-ip.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: InternetGateway
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: example
+    bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
+  name: out-ip
+  namespace: t-aaaaaaaaaa
+spec:
+  elasticIPRef:
+    name: out-ip
+  networkRef:
+    name: t-aaaaaaaaaa-main
+status:
+  address: 203.0.113.21
+--- # network.cloudyfolks.io/loadbalancers/t-aaaaaaaaaa/internal.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: LoadBalancer
+metadata:
+  name: internal
+  namespace: t-aaaaaaaaaa
+spec:
+  frontend:
+    internal:
+      address: 100.69.0.10
+      subnetRef:
+        name: t-aaaaaaaaaa-main-lb
+  listeners:
+  - healthCheck:
+      enabled: false
+    port: 80
+    protocol: TCP
+    targetPort: 8080
+    targets:
+      selector:
+        matchLabels:
+          app: web
+status:
+  address: 100.69.0.10
+--- # network.cloudyfolks.io/loadbalancers/t-aaaaaaaaaa/public.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: LoadBalancer
+metadata:
+  name: public
+  namespace: t-aaaaaaaaaa
+spec:
+  frontend:
+    elasticIPRef:
+      name: lb-ip
+  listeners:
+  - port: 80
+    protocol: TCP
+    targetPort: 8080
+    targets:
+      selector:
+        matchLabels:
+          app: web
+status:
+  address: 203.0.113.22
+--- # network.cloudyfolks.io/networkpeerings/platform/peer-43c2faf3289e.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: NetworkPeering
+metadata:
+  name: peer-43c2faf3289e
+  namespace: platform
+spec:
+  networkRef:
+    name: blue
+  peerRef:
+    name: green
+    namespace: platform
+status:
+  connectCIDR: 169.254.0.0/30
+  phase: Active
+  routes:
+  - 10.31.0.0/24
+--- # network.cloudyfolks.io/networkpeerings/platform/peer-fb48d9d07c3f.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: NetworkPeering
+metadata:
+  name: peer-fb48d9d07c3f
+  namespace: platform
+spec:
+  networkRef:
+    name: blue
+  peerRef:
+    name: red
+    namespace: platform
+status:
+  connectCIDR: 169.254.0.4/30
+  phase: Active
+  routes:
+  - 10.32.0.0/24
+--- # network.cloudyfolks.io/networks/platform/blue.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Network
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: blue
+  name: blue
+  namespace: platform
+spec:
+  cidrs:
+  - 10.30.0.0/24
+status:
+  externalAddresses:
+  - address: 192.168.77.31
+    externalNetwork: transit
+    mac: 02:00:00:00:01:1f
+  - address: 10.241.1.31
+    externalNetwork: services
+    mac: 02:00:00:00:02:1f
+  ovnName: blue
+  vrfID: 4001
+--- # network.cloudyfolks.io/networks/platform/green.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Network
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: green
+  name: green
+  namespace: platform
+spec:
+  cidrs:
+  - 10.31.0.0/24
+status:
+  externalAddresses:
+  - address: 192.168.77.32
+    externalNetwork: transit
+    mac: "02:00:00:00:01:20"
+  - address: 10.241.1.32
+    externalNetwork: services
+    mac: "02:00:00:00:02:20"
+  ovnName: green
+  vrfID: 4002
+--- # network.cloudyfolks.io/networks/platform/red.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Network
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: red
+  name: red
+  namespace: platform
+spec:
+  cidrs:
+  - 10.32.0.0/24
+status:
+  externalAddresses:
+  - address: 192.168.77.33
+    externalNetwork: transit
+    mac: "02:00:00:00:01:21"
+  - address: 10.241.1.33
+    externalNetwork: services
+    mac: "02:00:00:00:02:21"
+  ovnName: red
+  vrfID: 4003
+--- # network.cloudyfolks.io/networks/t-aaaaaaaaaa/t-aaaaaaaaaa-main.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Network
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: t-aaaaaaaaaa-main
+  labels:
+    app.kubernetes.io/managed-by: example
+    bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
+  name: t-aaaaaaaaaa-main
+  namespace: t-aaaaaaaaaa
+spec:
+  cidrs:
+  - 10.1.0.0/24
+  - 100.69.0.0/24
+status:
+  externalAddresses:
+  - address: 192.168.77.10
+    externalNetwork: transit
+    mac: 02:00:00:00:01:0a
+  - address: 10.241.1.10
+    externalNetwork: services
+    mac: 02:00:00:00:02:0a
+  ovnName: t-aaaaaaaaaa-main
+  sharedServices:
+  - externalNetwork: services
+    identity: 10.241.0.10
+  vrfID: 1001
+--- # network.cloudyfolks.io/networks/t-bbbbbbbbbb/t-bbbbbbbbbb-empty.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Network
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: t-bbbbbbbbbb-empty
+  name: t-bbbbbbbbbb-empty
+  namespace: t-bbbbbbbbbb
+spec:
+  cidrs:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+status:
+  externalAddresses:
+  - address: 192.168.77.11
+    externalNetwork: transit
+    mac: 02:00:00:00:01:0b
+  - address: 10.241.1.11
+    externalNetwork: services
+    mac: 02:00:00:00:02:0b
+  ovnName: t-bbbbbbbbbb-empty
+  sharedServices:
+  - externalNetwork: services
+    identity: 10.241.0.11
+  vrfID: 1002
+--- # network.cloudyfolks.io/providernetworks/_/provider.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: ProviderNetwork
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: provider
+  name: provider
+spec:
+  defaultInterface: eth1
+--- # network.cloudyfolks.io/securitygroups/t-aaaaaaaaaa/t-aaaaaaaaaa-web.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: SecurityGroup
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: t-aaaaaaaaaa-web
+  name: t-aaaaaaaaaa-web
+  namespace: t-aaaaaaaaaa
+spec:
+  egress:
+  - to:
+      cidr: 0.0.0.0/0
+status:
+  ovnName: t-aaaaaaaaaa-web
+--- # network.cloudyfolks.io/subnets/platform/blue-subnet.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: blue-subnet
+  name: blue-subnet
+  namespace: platform
+spec:
+  cidrs:
+  - 10.30.0.0/24
+  dhcp:
+    dnsServers:
+    - 10.240.1.53
+    - 10.240.1.54
+    enabled: true
+    mtu: 1400
+  gateway: 10.30.0.1
+  networkRef:
+    name: blue
+status:
+  ovnName: blue-subnet
+--- # network.cloudyfolks.io/subnets/platform/green-subnet.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: green-subnet
+  name: green-subnet
+  namespace: platform
+spec:
+  cidrs:
+  - 10.31.0.0/24
+  dhcp:
+    dnsServers:
+    - 10.240.1.53
+    - 10.240.1.54
+    enabled: true
+    mtu: 1400
+  gateway: 10.31.0.1
+  networkRef:
+    name: green
+status:
+  ovnName: green-subnet
+--- # network.cloudyfolks.io/subnets/platform/red-subnet.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: red-subnet
+  name: red-subnet
+  namespace: platform
+spec:
+  cidrs:
+  - 10.32.0.0/24
+  dhcp:
+    dnsServers:
+    - 10.240.1.53
+    - 10.240.1.54
+    enabled: true
+    mtu: 1400
+  gateway: 10.32.0.1
+  networkRef:
+    name: red
+status:
+  ovnName: red-subnet
+--- # network.cloudyfolks.io/subnets/t-aaaaaaaaaa/t-aaaaaaaaaa-main-lb.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: t-aaaaaaaaaa-main-lb
+  name: t-aaaaaaaaaa-main-lb
+  namespace: t-aaaaaaaaaa
+spec:
+  cidrs:
+  - 100.69.0.0/24
+  dhcp:
+    enabled: false
+  gateway: 100.69.0.1
+  networkRef:
+    name: t-aaaaaaaaaa-main
+status:
+  ovnName: t-aaaaaaaaaa-main-lb
+--- # network.cloudyfolks.io/subnets/t-aaaaaaaaaa/t-aaaaaaaaaa-web.yaml
+apiVersion: network.cloudyfolks.io/v1
+kind: Subnet
+metadata:
+  annotations:
+    network.cloudyfolks.io/record-name: t-aaaaaaaaaa-web
+  name: t-aaaaaaaaaa-web
+  namespace: t-aaaaaaaaaa
+spec:
+  cidrs:
+  - 10.1.0.0/24
+  dhcp:
+    dnsServers:
+    - 10.240.1.53
+    enabled: true
+    mtu: 1500
+  gateway: 10.1.0.1
+  networkRef:
+    name: t-aaaaaaaaaa-main
+status:
+  ovnName: t-aaaaaaaaaa-web
+--- # report.json
+{
+  "converted": {
+    "BGPConfiguration": 1,
+    "ElasticIP": 3,
+    "ExternalNetwork": 3,
+    "InternetGateway": 1,
+    "LoadBalancer": 2,
+    "Network": 5,
+    "NetworkPeering": 2,
+    "ProviderNetwork": 1,
+    "SecurityGroup": 1,
+    "Subnet": 5
+  },
+  "skipped": [
+    {
+      "object": "core/Service kube-system/proxy",
+      "reason": "it takes its address from the pool services-plane"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/LoadBalancerPool services-plane",
+      "reason": "it is not converted; its kind is gone, so the Services that name it need an ExternalNetwork or keep their rows by hand"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/OvnEip out-ip snat",
+      "reason": "the gateway also translates 100.69.0.0/24, which no SNAT rule does today"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Subnet t-aaaaaaaaaa-gone",
+      "reason": "it is being deleted and is not converted"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Subnet tenant-management",
+      "reason": "a subnet of the cluster router stays a record; no Network owns it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc blue",
+      "reason": "it has no identity on the shared services network services today and gets one"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc green",
+      "reason": "it has no identity on the shared services network services today and gets one"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc ovn-cluster",
+      "reason": "the policy route of priority 31000 stays on the cluster router; no object owns it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc red",
+      "reason": "it has no identity on the shared services network services today and gets one"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-aaaaaaaaaa-main",
+      "reason": "SNAT translates 10.0.0.0/8, which is not inside a range of a Subnet; the Network does not get it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-aaaaaaaaaa-main",
+      "reason": "SNAT translates 172.16.0.0/12, which is not inside a range of a Subnet; the Network does not get it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-aaaaaaaaaa-main",
+      "reason": "SNAT translates 192.168.0.0/16, which is not inside a range of a Subnet; the Network does not get it"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc t-bbbbbbbbbb-empty",
+      "reason": "it has no Subnet; the ranges of its Network are those that its SNAT rules translate"
+    }
+  ],
+  "blocked": [
+    {
+      "object": "fabric.cloudyfolks.io/OvnEip hold-ip",
+      "reason": "no namespace for this address: name one in the overrides, or accept that it only stays excluded"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Vpc green staticRoutes[2]",
+      "reason": "the route to 10.32.0.0/24 goes through a peering to a range that the peer does not have (transit)"
+    }
+  ]
+}

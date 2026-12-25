@@ -1,0 +1,427 @@
+package netconvert
+
+import (
+	"maps"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
+)
+
+// maxCIDRs is the number of ranges a Network takes.
+const maxCIDRs = 8
+
+func (c *converter) snatRules() ([]oldSnat, error) {
+	rules, err := decode[oldSnat](c.dump, fabricv1.SchemeGroupVersion.Group, "OvnSnatRule")
+	for i := range rules {
+		if rules[i].Spec.Vpc == "" {
+			rules[i].Spec.Vpc = rules[i].Status.Vpc
+		}
+		if subnet := c.subnets[rules[i].Spec.VpcSubnet]; rules[i].Spec.Vpc == "" && subnet != nil {
+			rules[i].Spec.Vpc = subnet.Spec.Vpc
+		}
+	}
+	return rules, err
+}
+
+func (c *converter) isShared(subnet string) bool {
+	external := c.external[subnet]
+	return external != nil && external.Spec.Purpose == netv1.PurposeSharedServices
+}
+
+// identities reads the address that each Vpc has on a shared services network.
+func (c *converter) identities() error {
+	rules, err := c.snatRules()
+	if err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		eip := c.eips[rule.Spec.OvnEip]
+		if eip == nil || !c.isShared(eip.Spec.ExternalSubnet) || rule.Spec.Vpc == "" {
+			continue
+		}
+		vpc, external := rule.Spec.Vpc, eip.Spec.ExternalSubnet
+		if c.identity[vpc] == nil {
+			c.identity[vpc] = map[string]string{}
+		}
+		if have := c.identity[vpc][external]; have != "" && have != eip.Spec.V4Ip {
+			c.block(ref("Vpc", vpc), "it has two identities on %s", external)
+			continue
+		}
+		c.identity[vpc][external] = eip.Spec.V4Ip
+	}
+	return nil
+}
+
+// subnetsOf are the Subnet records of a Vpc, by name.
+func (c *converter) subnetsOf(vpc string) []*fabricv1.Subnet {
+	var out []*fabricv1.Subnet
+	for _, name := range slices.Sorted(maps.Keys(c.subnets)) {
+		if c.subnets[name].Spec.Vpc == vpc {
+			out = append(out, c.subnets[name])
+		}
+	}
+	return out
+}
+
+func (c *converter) peers(vpc *fabricv1.Vpc) map[string]*fabricv1.VpcPeering {
+	out := map[string]*fabricv1.VpcPeering{}
+	for _, peering := range vpc.Spec.VpcPeerings {
+		out[peering.RemoteVpc] = peering
+	}
+	return out
+}
+
+// destination is the range of a static route, which may be a single address.
+func destination(cidr string) (netip.Prefix, bool) {
+	if a, err := netip.ParseAddr(cidr); err == nil {
+		return netip.PrefixFrom(a, a.BitLen()), true
+	}
+	if p := prefixes(cidr); len(p) == 1 {
+		return p[0], true
+	}
+	return netip.Prefix{}, false
+}
+
+// peerRoute says whether a static route is what a NetworkPeering gives: a range of the
+// peer through the link to it.
+func (c *converter) peerRoute(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (link, toPeer bool) {
+	hop, err := netip.ParseAddr(route.NextHopIP)
+	if err != nil {
+		return false, false
+	}
+	for name, peering := range c.peers(vpc) {
+		if !slices.ContainsFunc(prefixes(peering.LocalConnectIP), func(p netip.Prefix) bool { return p.Contains(hop) }) {
+			continue
+		}
+		to, ok := destination(route.CIDR)
+		inPeer := ok && slices.ContainsFunc(c.subnetsOf(name), func(s *fabricv1.Subnet) bool {
+			return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return contains(p, to) })
+		})
+		return true, inPeer
+	}
+	return false, false
+}
+
+// staticRoutes returns the routes that a Network states itself. The default route through
+// a transit network and the routes of peerings come from other objects.
+func (c *converter) staticRoutes(vpc *fabricv1.Vpc, cidrs []string) []netv1.StaticRoute {
+	var out []netv1.StaticRoute
+	gateways := map[string]bool{}
+	for _, external := range c.external {
+		if external.Spec.Purpose == netv1.PurposeTransit {
+			for _, gateway := range external.Spec.Gateways {
+				gateways[gateway] = true
+			}
+		}
+	}
+	for i, route := range vpc.Spec.StaticRoutes {
+		object := ref("Vpc", vpc.Name) + " staticRoutes[" + strconv.Itoa(i) + "]"
+		if route.RouteTable != "" || route.BfdID != "" || route.ECMPMode != "" || route.Policy == fabricv1.PolicySrc {
+			c.block(object, "a source, table, BFD or ECMP route cannot be expressed")
+			continue
+		}
+		isDefault := route.CIDR == "0.0.0.0/0" || route.CIDR == "::/0"
+		hop, hopErr := netip.ParseAddr(route.NextHopIP)
+		inside := hopErr == nil && slices.ContainsFunc(prefixes(cidrs...), func(p netip.Prefix) bool { return p.Contains(hop) })
+		link, toPeer := c.peerRoute(vpc, route)
+		switch {
+		case isDefault && gateways[route.NextHopIP]:
+		case link && toPeer:
+		case link:
+			c.block(object, "the route to %s goes through a peering to a range that the peer does not have (transit)", route.CIDR)
+		case !isDefault && inside && len(prefixes(route.CIDR)) == 1:
+			out = append(out, netv1.StaticRoute{CIDR: prefixes(route.CIDR)[0].String(), NextHop: route.NextHopIP})
+		default:
+			c.block(object, "the next hop %s is outside the ranges of the Network", route.NextHopIP)
+		}
+	}
+	return out
+}
+
+// whole says whether SNAT of these sources is SNAT of the whole network: a source is more
+// than one subnet, or the sources are all subnets that hold workloads.
+func (c *converter) whole(vpc string, sources []netip.Prefix) bool {
+	subnets := c.subnetsOf(vpc)
+	exact := func(p netip.Prefix) bool {
+		return slices.ContainsFunc(subnets, func(s *fabricv1.Subnet) bool {
+			return slices.Contains(prefixes(s.Spec.CIDRBlock), p)
+		})
+	}
+	if slices.ContainsFunc(sources, func(p netip.Prefix) bool { return !exact(p) }) {
+		return true
+	}
+	return !slices.ContainsFunc(subnets, func(s *fabricv1.Subnet) bool {
+		return len(c.usage.subnets[s.Name]) != 0 && !slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool {
+			return slices.Contains(sources, p)
+		})
+	})
+}
+
+// sources are the ranges that the public SNAT rules of a Vpc translate.
+func (c *converter) sources(rules []oldSnat, vpc string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, rule := range rules {
+		eip := c.eips[rule.Spec.OvnEip]
+		if rule.Spec.Vpc != vpc || eip == nil || c.isShared(eip.Spec.ExternalSubnet) || rule.Spec.VpcSubnet != "" {
+			continue
+		}
+		out = append(out, prefixes(rule.Spec.V4IpCidr)...)
+	}
+	return out
+}
+
+func (c *converter) networkObjects() error {
+	rules, err := c.snatRules()
+	if err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.vpcs)) {
+		vpc := c.vpcs[name]
+		object := ref("Vpc", name)
+		if clusterVpc(name) {
+			for _, route := range vpc.Spec.PolicyRoutes {
+				c.skip(object, "the policy route of priority %d stays on the cluster router; no object owns it", route.Priority)
+			}
+			continue
+		}
+		if !c.named(object, name) || !c.checkFields("Vpc", name, "defaultSubnet", "namespaces", "staticRoutes", "vpcPeerings",
+			"enableExternal", "extraExternalSubnets", "enableBfd", "dynamicRouting") {
+			continue
+		}
+		subnets := c.subnetsOf(name)
+		users := map[string]bool{}
+		var ranges []netip.Prefix
+		for _, subnet := range subnets {
+			maps.Copy(users, c.usage.subnets[subnet.Name])
+			for _, ns := range subnet.Spec.Namespaces {
+				users[ns] = true
+			}
+			ranges = append(ranges, prefixes(subnet.Spec.CIDRBlock)...)
+		}
+		if len(ranges) == 0 {
+			for _, rule := range rules {
+				if rule.Spec.Vpc == name {
+					ranges = append(ranges, prefixes(rule.Spec.V4IpCidr)...)
+				}
+			}
+			if len(ranges) == 0 {
+				c.block(object, "it has no Subnet and no SNAT rule, and a Network has at least one range")
+				continue
+			}
+			c.skip(object, "it has no Subnet; the ranges of its Network are those that its SNAT rules translate")
+		}
+		namespace, ok := c.namespaceOf("Vpc", vpc, vpc.Spec.Namespaces, users)
+		if !ok {
+			c.block(object, "no namespace: name one in the overrides")
+			continue
+		}
+
+		// A range of a Network is never removed again, and a wider one than the Subnets would
+		// overlap every peer. So what SNAT translates beyond the Subnets stays out.
+		for _, source := range c.sources(rules, name) {
+			if len(subnets) != 0 && !slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return contains(p, source) }) {
+				c.skip(object, "SNAT translates %s, which is not inside a range of a Subnet; the Network does not get it", source)
+			}
+		}
+		cidrs := cover(ranges)
+		if len(cidrs) > maxCIDRs {
+			c.block(object, "it has %d ranges and a Network takes %d", len(cidrs), maxCIDRs)
+			continue
+		}
+
+		spec := netv1.NetworkSpec{CIDRs: cidrs, StaticRoutes: c.staticRoutes(vpc, cidrs)}
+		var status netv1.NetworkStatus
+		status.OVNName = name
+		if d := vpc.Spec.DynamicRouting; d != nil && d.Enabled {
+			status.VRFID = int32(d.VrfID) // #nosec G115 -- a routing table id
+		}
+		if vpc.Spec.EnableExternal && len(vpc.Spec.ExtraExternalSubnets) == 0 {
+			c.block(object, "enableExternal without extraExternalSubnets uses a default that no object names")
+		}
+		for _, subnet := range vpc.Spec.ExtraExternalSubnets {
+			external := c.external[subnet]
+			if external == nil {
+				c.block(object, "the external network %s is not converted", subnet)
+				continue
+			}
+			// The controller refuses other purposes here and keeps the ports of the router.
+			if external.Spec.Purpose == netv1.PurposeAddresses {
+				spec.ExternalNetworkRefs = append(spec.ExternalNetworkRefs, netv1.LocalRef{Name: external.Name})
+			}
+			port := c.eips[name+"-"+subnet]
+			if port == nil {
+				c.block(object, "the address of its router port on %s (OvnEip %s-%s) is not in the dump", subnet, name, subnet)
+				continue
+			}
+			status.ExternalAddresses = append(status.ExternalAddresses, netv1.ExternalAddress{
+				ExternalNetwork: external.Name, Address: port.Spec.V4Ip, MAC: port.Spec.MacAddress,
+			})
+		}
+		for _, subnet := range slices.Sorted(maps.Keys(c.external)) {
+			if c.isShared(subnet) && c.identity[name][subnet] == "" {
+				c.skip(object, "it has no identity on the shared services network %s today and gets one", subnet)
+			}
+		}
+		for _, external := range slices.Sorted(maps.Keys(c.identity[name])) {
+			status.SharedServices = append(status.SharedServices, netv1.SharedServicesAttachment{ExternalNetwork: external, Identity: c.identity[name][external]})
+		}
+
+		out := &netv1.Network{ObjectMeta: publicMeta(namespace, name, vpc), Spec: spec, Status: status}
+		adopts(&out.ObjectMeta, name)
+		c.networks[name] = out
+		c.emit("Network", out)
+	}
+	return nil
+}
+
+// dhcp reads the options of the engine. Nil means that they cannot be expressed.
+func dhcp(s *fabricv1.Subnet) (*netv1.DHCP, string) {
+	out := &netv1.DHCP{Enabled: s.Spec.EnableDHCP, MTU: int32(s.Spec.Mtu)} // #nosec G115 -- an MTU
+	options := s.Spec.DHCPv4Options
+	for options != "" {
+		key, rest, _ := strings.Cut(options, "=")
+		value := rest
+		options = ""
+		if strings.HasPrefix(rest, "{") {
+			inside, after, _ := strings.Cut(rest[1:], "}")
+			value, options = inside, strings.TrimPrefix(strings.TrimSpace(after), ",")
+		} else if before, after, found := strings.Cut(rest, ","); found {
+			value, options = before, after
+		}
+		switch strings.TrimSpace(key) {
+		case "router":
+			if value != s.Spec.Gateway {
+				return nil, "the DHCP router is not the gateway"
+			}
+		case "lease_time":
+		case "mtu":
+			mtu, err := strconv.ParseInt(value, 10, 32)
+			if err != nil {
+				return nil, "the DHCP mtu is not a number"
+			}
+			out.MTU = int32(mtu)
+		case "dns_server":
+			for _, server := range strings.FieldsFunc(value, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }) {
+				if _, err := netip.ParseAddr(server); err != nil {
+					return nil, "a DHCP DNS server is not an address"
+				}
+				out.DNSServers = append(out.DNSServers, server)
+			}
+		default:
+			return nil, "the DHCP option " + strings.TrimSpace(key) + " cannot be expressed"
+		}
+	}
+	if out.MTU != 0 && (out.MTU < 576 || out.MTU > 9000) {
+		return nil, "the MTU is out of range"
+	}
+	return out, ""
+}
+
+func (c *converter) subnetObjects() error {
+	for _, name := range slices.Sorted(maps.Keys(c.subnets)) {
+		record := c.subnets[name]
+		object := ref("Subnet", name)
+		if c.external[name] != nil {
+			continue
+		}
+		if clusterVpc(record.Spec.Vpc) {
+			if name != util.DefaultSubnet && name != "join" {
+				c.skip(object, "a subnet of the cluster router stays a record; no Network owns it")
+			}
+			continue
+		}
+		network := c.networks[record.Spec.Vpc]
+		if network == nil {
+			c.block(object, "its Vpc %s is not converted", record.Spec.Vpc)
+			continue
+		}
+		if !c.named(object, name) || !c.checkFields("Subnet", name, "default", "vpc", "protocol", "namespaces", "cidrBlock", "gateway",
+			"excludeIps", "provider", "gatewayType", "mtu", "private", "allowSubnets", "enableDHCP", "dhcpV4Options", "enableLb",
+			"disableGatewayCheck", "disableInterConnection") {
+			continue
+		}
+		if t := record.Spec.GatewayType; t != "" && t != fabricv1.GWDistributedType {
+			c.block(object, "a centralized gateway cannot be expressed")
+			continue
+		}
+		if record.Spec.Private {
+			c.block(object, "private lets the ports of the Subnet reach each other, which an isolated Subnet does not")
+			continue
+		}
+		options, problem := dhcp(record)
+		if options == nil {
+			c.block(object, "%s", problem)
+			continue
+		}
+		spec := netv1.SubnetSpec{
+			NetworkRef: netv1.ObjectRef{Name: network.Name}, CIDRs: cidrsOf(record), Gateway: record.Spec.Gateway,
+			DHCP: options,
+		}
+		for _, entry := range record.Spec.ExcludeIps {
+			if !slices.Contains(strings.Split(record.Spec.Gateway, ","), entry) {
+				spec.ExcludeIPs = append(spec.ExcludeIPs, entry)
+			}
+		}
+		var others []string
+		for _, users := range []map[string]bool{c.usage.subnets[name], setOf(record.Spec.Namespaces)} {
+			for ns := range users {
+				if ns != network.Namespace && !slices.Contains(others, ns) {
+					others = append(others, ns)
+				}
+			}
+		}
+		if len(others) != 0 {
+			// A selector permits only what it matches, the own namespace of the Subnet too.
+			others = append(others, network.Namespace)
+			slices.Sort(others)
+			spec.AllowedNamespaces = namespaceSelector(others)
+		}
+		out := &netv1.Subnet{ObjectMeta: publicMeta(network.Namespace, name, record), Spec: spec}
+		adopts(&out.ObjectMeta, name)
+		out.Status.OVNName = name
+		c.subnetObjectsBy[name] = out
+		c.emit("Subnet", out)
+	}
+	return nil
+}
+
+func setOf(values []string) map[string]bool {
+	out := map[string]bool{}
+	for _, v := range values {
+		out[v] = true
+	}
+	return out
+}
+
+func (c *converter) ipPools() error {
+	pools, err := decode[fabricv1.IPPool](c.dump, fabricv1.SchemeGroupVersion.Group, "IPPool")
+	if err != nil {
+		return err
+	}
+	for _, pool := range pools {
+		object := ref("IPPool", pool.Name)
+		subnet := c.subnetObjectsBy[pool.Spec.Subnet]
+		if subnet == nil {
+			c.skip(object, "its Subnet %s is not converted; the record stays", pool.Spec.Subnet)
+			continue
+		}
+		if !c.named(object, pool.Name) {
+			continue
+		}
+		if pool.Spec.EnableAddressSet || slices.ContainsFunc(pool.Spec.Namespaces, func(ns string) bool { return ns != subnet.Namespace }) {
+			c.block(object, "enableAddressSet and namespaces other than that of the Subnet cannot be expressed")
+			continue
+		}
+		out := &netv1.IPPool{ObjectMeta: publicMeta(subnet.Namespace, pool.Name, &pool), Spec: netv1.IPPoolSpec{
+			SubnetRef: netv1.LocalRef{Name: subnet.Name}, IPs: pool.Spec.IPs,
+		}}
+		adopts(&out.ObjectMeta, pool.Name)
+		c.emit("IPPool", out)
+	}
+	return nil
+}
