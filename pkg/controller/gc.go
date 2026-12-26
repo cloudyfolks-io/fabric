@@ -401,12 +401,19 @@ func (c *Controller) markAndCleanLSP() error {
 	}
 
 	// An OvnEip of an earlier release may have a port of its name. It goes with the object.
-	oldEips, err := c.oldEipNames()
+	oldEips, err := c.legacyEips(context.Background())
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
-	ipMap.Add(oldEips...)
+	activeLspEips := strset.New()
+	for i := range oldEips {
+		eip := &oldEips[i]
+		ipMap.Add(eip.GetName())
+		if legacyEipType(eip) == util.OvnEipTypeLSP && eip.GetDeletionTimestamp() == nil {
+			activeLspEips.Add(eip.GetName())
+		}
+	}
 
 	vmLsps, err := c.getVMLsps()
 	if err != nil {
@@ -458,6 +465,7 @@ func (c *Controller) markAndCleanLSP() error {
 			klog.Errorf("failed to delete lsp %s: %v", lsp.Name, err)
 			return err
 		}
+		lspMap.Remove(lsp.Name)
 		ipCR, err := c.config.FabricClient.FabricV1().IPs().Get(context.Background(), lsp.Name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
@@ -489,6 +497,17 @@ func (c *Controller) markAndCleanLSP() error {
 		}
 	}
 	lastNoPodLSP = noPodLSP
+	// A legacy EIP has no watch. Its port can still be live on the first GC
+	// pass after the object disappears, so wait until both are gone.
+	c.heldLspEips.Range(func(key, value any) bool {
+		name, subnet := key.(string), value.(string)
+		if !activeLspEips.Has(name) && !lspMap.Has(name) {
+			c.ipam.ReleaseAddressByPod(legacyLspKey(name), subnet)
+			c.heldLspEips.Delete(name)
+			c.updateSubnetStatusQueue.Add(subnet)
+		}
+		return true
+	})
 
 	// The add handler creates the port of an allocated node again; nothing else does before a restart.
 	for _, node := range nodes {

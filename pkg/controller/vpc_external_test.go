@@ -191,6 +191,8 @@ func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
 	})
 	c := fc.fakeController
+	// Once the Vpc has the port, an older record cannot overwrite its address.
+	createLegacyEip(t, c, legacyEip("vpc1-public", "public", util.OvnEipTypeLRP, "192.0.2.76", externalPortMAC))
 	createLegacyEip(t, c, legacyEip("vpc2-public", "public", util.OvnEipTypeLRP, "192.0.2.67", "00:00:00:00:00:11"))
 	// A stale label on an address and a port that is being deleted must
 	// not reserve addresses at the next start.

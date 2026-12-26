@@ -155,6 +155,12 @@ func (c *Controller) calculateUsingIPs(subnet *fabricv1.Subnet, podUsedIPs []*fa
 		return internal.BigInt{}, err
 	}
 	usingIPNums += vips
+	c.heldLspEips.Range(func(_, value any) bool {
+		if value.(string) == subnet.Name {
+			usingIPNums++
+		}
+		return true
+	})
 
 	vpcs, err := c.vpcsLister.List(labels.Everything())
 	if err != nil {

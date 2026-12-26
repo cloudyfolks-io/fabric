@@ -136,6 +136,8 @@ type Controller struct {
 
 	// heldVips are the names of the Vips of an earlier release whose addresses IPAM holds.
 	heldVips sync.Map
+	// heldLspEips maps the switch ports of legacy OvnEips to their IPAM subnets.
+	heldLspEips sync.Map
 
 	providerNetworksLister fabriclister.ProviderNetworkLister
 	providerNetworkSynced  cache.InformerSynced
