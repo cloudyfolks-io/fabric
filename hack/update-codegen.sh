@@ -770,9 +770,11 @@ function kube::codegen::gen_register() {
     fi
 }
 
+# Gateway types use controller-gen. Keep its deepcopy file out of the
+# cleanup that precedes deepcopy-gen.
 kube::codegen::gen_helpers \
   --boilerplate ${KUBE_CODEGEN_ROOT}/../hack/boilerplate.go.txt \
-  pkg/apis
+  pkg/apis/fabric
 kube::codegen::gen_register \
   --boilerplate ${KUBE_CODEGEN_ROOT}/../hack/boilerplate.go.txt \
   pkg/apis

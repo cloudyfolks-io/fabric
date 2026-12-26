@@ -128,24 +128,24 @@ class E2ESelectorTest(unittest.TestCase):
         )
 
         self.assertTrue(plan["full"])
-        self.assertEqual(len(plan["matrix"]), 73)
+        self.assertEqual(len(plan["matrix"]), 72)
         self.assertIn("file list is incomplete", plan["fullReason"])
 
     def testPathsLabelsAndRequestsAreUnioned(self):
         plan = self.select(
             ["test/e2e/cnp-domain/e2e_test.go"],
             labels=["e2e:multi-cni"],
-            requestedGroups=["nat-egress"],
+            requestedGroups=["bgp-routing"],
         )
 
         self.assertFalse(plan["full"])
         self.assertEqual(
             plan["selectedGroups"],
-            ["multi-cni", "nat-egress", "policy"],
+            ["bgp-routing", "multi-cni", "policy"],
         )
         self.assertEqual(plan["automaticGroups"], [])
         self.assertEqual(plan["recommendedGroups"], ["multi-cni", "policy"])
-        self.assertEqual(plan["requestedGroups"], ["nat-egress"])
+        self.assertEqual(plan["requestedGroups"], ["bgp-routing"])
         self.assertTrue(plan["approvalRequired"])
         self.assertEqual(len(plan["matrix"]), 3 + 6 + 1 + 15)
         self.assertTrue(any(reason["source"] == "path" for reason in plan["reasons"]))
@@ -162,14 +162,14 @@ class E2ESelectorTest(unittest.TestCase):
         )
 
         self.assertTrue(plan["full"])
-        self.assertEqual(len(plan["matrix"]), 73)
+        self.assertEqual(len(plan["matrix"]), 72)
         self.assertIn("matched 3 test groups", plan["fullReason"])
 
     def testUnknownProductionPathPromotesToFull(self):
         plan = self.select(["pkg/new-component/new_feature.go"])
 
         self.assertTrue(plan["full"])
-        self.assertEqual(len(plan["matrix"]), 73)
+        self.assertEqual(len(plan["matrix"]), 72)
         self.assertIn("unclassified production path", plan["fullReason"])
 
     def testCommonPathPromotesToFull(self):
@@ -181,17 +181,35 @@ class E2ESelectorTest(unittest.TestCase):
         self.assertEqual(plan["recommendedGroups"], [])
         self.assertFalse(plan["approvalRequired"])
 
-    def testClassifiedControllersSelectOnlyTheirAffectedGroup(self):
-        for path, group in [
-            ("pkg/controller/network_policy.go", "policy"),
-            ("pkg/controller/service.go", "service-lb-underlay"),
-            ("pkg/controller/service_test.go", "service-lb-underlay"),
+    def testNetworkJobsCoverThePublicAPIAndTheSupportedFloor(self):
+        workflows = repoRoot / ".github/workflows"
+        scheduled = (workflows / "scheduled-e2e.yaml").read_text()
+        self.assertIn("K8S_VERSION=v1.31.14 make kind-init", scheduled)
+        for workflow in (scheduled, (workflows / "build-x86-image.yaml").read_text()):
+            network = workflow.split("\n  fabric-network-e2e:", 1)[1]
+            network = re.split(r"\n  [a-z0-9-]+:", network, maxsplit=1)[0]
+            self.assertIn("make fabric-network-e2e", network)
+            self.assertIn("make kind-install-multus", network)
+            self.assertIn("features.enableOvnLbSvc=true", network)
+        # Kubernetes imports also register upstream cases in this binary.
+        recipe = (repoRoot / "makefiles/e2e.mk").read_text().split("\nfabric-network-e2e:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("--focus=CNI:fabric", recipe)
+        self.assertIn("--fail-on-empty", recipe)
+        for source in (repoRoot / "test/e2e/network").glob("*_test.go"):
+            with self.subTest(source=source.name):
+                self.assertNotRegex(source.read_text(), r"(?m)^var _ = ginkgo\.(?:F|P|X)?Describe\(")
+
+    def testClassifiedControllersSelectOnlyTheirAffectedGroups(self):
+        for path, groups in [
+            ("pkg/controller/network_policy.go", ["policy"]),
+            ("pkg/controller/service.go", ["network-api", "service-lb-underlay"]),
+            ("pkg/controller/service_test.go", ["network-api", "service-lb-underlay"]),
         ]:
             with self.subTest(path=path):
                 plan = self.select([path])
                 self.assertFalse(plan["full"])
-                self.assertEqual(plan["selectedGroups"], [group])
-                self.assertLess(len(plan["matrix"]), 73)
+                self.assertEqual(plan["selectedGroups"], groups)
+                self.assertLess(len(plan["matrix"]), 72)
                 self.assertTrue(plan["approvalRequired"])
 
     def testSharedOrUnclassifiedControllerPathPromotesToFull(self):
@@ -207,7 +225,7 @@ class E2ESelectorTest(unittest.TestCase):
             with self.subTest(path=path):
                 plan = self.select([path])
                 self.assertTrue(plan["full"])
-                self.assertEqual(len(plan["matrix"]), 73)
+                self.assertEqual(len(plan["matrix"]), 72)
                 self.assertTrue(plan["fullReason"])
 
     def testInstallationBuildAndCodegenPathsPromoteToFull(self):
@@ -222,7 +240,7 @@ class E2ESelectorTest(unittest.TestCase):
             with self.subTest(path=path):
                 plan = self.select([path])
                 self.assertTrue(plan["full"])
-                self.assertEqual(len(plan["matrix"]), 73)
+                self.assertEqual(len(plan["matrix"]), 72)
                 self.assertIn("shared path", plan["fullReason"])
 
     def testSharedE2ESourcesSelectEveryExecutingGroup(self):
@@ -287,7 +305,7 @@ class E2ESelectorTest(unittest.TestCase):
             with self.subTest(script=script):
                 plan = self.select([script])
                 self.assertTrue(plan["full"])
-                self.assertEqual(len(plan["matrix"]), 73)
+                self.assertEqual(len(plan["matrix"]), 72)
 
     def testSharedE2EMakeScriptsPromoteToFull(self):
         workflow = (repoRoot / ".github/workflows/build-x86-image.yaml").read_text()
@@ -314,13 +332,13 @@ class E2ESelectorTest(unittest.TestCase):
             with self.subTest(script=script):
                 plan = self.select([script])
                 self.assertTrue(plan["full"])
-                self.assertEqual(len(plan["matrix"]), 73)
+                self.assertEqual(len(plan["matrix"]), 72)
 
     def testForceFullLabelPromotesToFull(self):
         plan = self.select(["docs/design.md"], labels=["e2e:full"])
 
         self.assertTrue(plan["full"])
-        self.assertEqual(len(plan["matrix"]), 73)
+        self.assertEqual(len(plan["matrix"]), 72)
         self.assertEqual(plan["fullReason"], "label e2e:full requested the full suite")
 
     def testInvalidRequestedGroupFails(self):
@@ -382,7 +400,7 @@ class E2ESelectorTest(unittest.TestCase):
                     )
                     result = json.loads(plan.read_text())
                     self.assertTrue(result["full"])
-                    self.assertEqual(len(result["matrix"]), 73)
+                    self.assertEqual(len(result["matrix"]), 72)
                     self.assertIn("selection error", result["fullReason"])
 
     def testPlanIsJsonSerializableAndBoundToHead(self):
@@ -503,7 +521,7 @@ class E2ESelectorTest(unittest.TestCase):
                     result = json.loads(plan.read_text())
                     self.assertTrue(result["full"])
                     self.assertEqual(result["headSHA"], "0123456789abcdef")
-                    self.assertEqual(len(result["matrix"]), 73)
+                    self.assertEqual(len(result["matrix"]), 72)
                     self.assertIn("catalog error", result["fullReason"])
                     self.assertIn("Full suite: `yes`", summary.read_text())
 
@@ -527,7 +545,7 @@ class E2ESelectorTest(unittest.TestCase):
             inlineWorkflow,
             "catalog",
         )
-        self.assertEqual(len(plan["matrix"]), 73)
+        self.assertEqual(len(plan["matrix"]), 72)
 
     def testInvalidEventPayloadFallsBackToFullThroughCLI(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -570,7 +588,7 @@ class E2ESelectorTest(unittest.TestCase):
                     )
                     result = json.loads(plan.read_text())
                     self.assertTrue(result["full"])
-                    self.assertEqual(len(result["matrix"]), 73)
+                    self.assertEqual(len(result["matrix"]), 72)
                     self.assertIn("selection error", result["fullReason"])
 
     def testEveryPathMappingHasARegressionCase(self):
@@ -587,8 +605,6 @@ class E2ESelectorTest(unittest.TestCase):
             ("test/e2e/ha/e2e_test.go", "ha-hosted"),
             ("test/e2e/ovn-ic/e2e_test.go", "multi-cluster"),
             ("pkg/ovn_ic_controller/ovn_ic_controller.go", "multi-cluster"),
-            ("pkg/controller/ovn_snat.go", "nat-egress"),
-            ("test/e2e/ovn-vpc-nat-gw/e2e_test.go", "nat-egress"),
             ("test/e2e/metallb/e2e_test.go", "service-lb-underlay"),
             ("test/e2e/webhook/e2e_test.go", "security-webhook"),
             ("test/e2e/security/e2e_test.go", "ha-hosted"),
@@ -628,7 +644,7 @@ class E2ESelectorTest(unittest.TestCase):
         plan = self.select(["test/e2e/framework/pod.go"])
 
         self.assertTrue(plan["full"])
-        self.assertEqual(len(plan["matrix"]), 73)
+        self.assertEqual(len(plan["matrix"]), 72)
 
 
 if __name__ == "__main__":

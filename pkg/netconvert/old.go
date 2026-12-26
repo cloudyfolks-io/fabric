@@ -4,6 +4,24 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // The kinds of the engine that are gone. Only what the conversion reads of them.
 
+type oldVip struct {
+	metav1.ObjectMeta `json:"metadata"`
+	Spec              struct {
+		Namespace  string   `json:"namespace"`
+		Subnet     string   `json:"subnet"`
+		Type       string   `json:"type"`
+		V4ip       string   `json:"v4ip"`
+		V6ip       string   `json:"v6ip"`
+		MacAddress string   `json:"macAddress"`
+		Selector   []string `json:"selector"`
+	} `json:"spec"`
+	Status struct {
+		V4ip string `json:"v4ip"`
+		V6ip string `json:"v6ip"`
+		Mac  string `json:"mac"`
+	} `json:"status"`
+}
+
 type oldEip struct {
 	metav1.ObjectMeta `json:"metadata"`
 	Spec              struct {

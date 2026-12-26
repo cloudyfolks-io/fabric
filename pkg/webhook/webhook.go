@@ -50,18 +50,6 @@ func NewValidatingHook(client client.Client, scheme *runtime.Scheme, cache cache
 	createHooks[ipGVK] = v.IPCreateHook
 	updateHooks[ipGVK] = v.IPUpdateHook
 
-	createHooks[vipGVK] = v.VipCreateHook
-	updateHooks[vipGVK] = v.VipUpdateHook
-
-	createHooks[ovnEip] = v.ovnEipCreateHook
-	updateHooks[ovnEip] = v.ovnEipUpdateHook
-	deleteHooks[ovnEip] = v.ovnEipDeleteHook
-	createHooks[ovnFip] = v.ovnFipCreateHook
-	updateHooks[ovnFip] = v.ovnFipUpdateHook
-	createHooks[ovnSnat] = v.ovnSnatCreateHook
-	updateHooks[ovnSnat] = v.ovnSnatUpdateHook
-	createHooks[ovnDnat] = v.ovnDnatCreateHook
-	updateHooks[ovnDnat] = v.ovnDnatUpdateHook
 	return v, nil
 }
 

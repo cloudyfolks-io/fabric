@@ -31,7 +31,7 @@ const (
 )
 
 // The peer is an FRR container on the network of the kind nodes.
-var _ = ginkgo.Describe("[BGPConfiguration]", ginkgo.Serial, func() {
+var _ = framework.SerialDescribe("[group:network] BGPConfiguration", func() {
 	f := framework.NewDefaultFramework("bgpconfiguration")
 
 	ginkgo.It("should bring a session up once the Secret holds the password of the peer", func(ctx context.Context) {

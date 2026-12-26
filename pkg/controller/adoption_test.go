@@ -22,13 +22,17 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/keymutex"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
@@ -65,7 +69,7 @@ func engineRecord(kind, name string, spec obj) obj {
 func switchRecord(name, vpc, cidr, gateway string, more obj) obj {
 	spec := obj{
 		"vpc": vpc, "cidrBlock": cidr, "gateway": gateway, "protocol": "IPv4", "excludeIps": []any{gateway},
-		"gatewayType": "distributed", "provider": "ovn", "default": false, "natOutgoing": false,
+		"gatewayType": "distributed", "provider": util.OvnProvider, "default": false, "natOutgoing": false,
 	}
 	maps.Copy(spec, more)
 	return engineRecord("Subnet", name, spec)
@@ -314,8 +318,14 @@ func adoptionWorkloads() []workload {
 	}
 }
 
+// adoptEip is what the engine of the earlier release holds of an OvnEip.
+type adoptEip struct {
+	name, subnet, ip, mac string
+}
+
 // adoption is a region under test.
 type adoption struct {
+	eips   []adoptEip
 	t      *testing.T
 	api    *netapitest.API
 	c      *Controller
@@ -350,16 +360,19 @@ func newAdoption(t *testing.T) *adoption {
 
 	// The records, in the API server for the network API and in the lister of the engine.
 	opts := &FakeControllerOptions{}
-	var vips []*fabricv1.Vip
+	var vips []*testVip
 	var sgs []*fabricv1.SecurityGroup
+	var eips []adoptEip
 	for _, o := range region {
 		u := &unstructured.Unstructured{Object: runtime.DeepCopyJSONValue(jsonValue(t, o)).(map[string]any)}
 		switch u.GetKind() {
 		case "Pod", "IP", "Vip", "OvnFip", "OvnSnatRule", "LoadBalancer":
 			if u.GetKind() == "Vip" {
-				vip := &fabricv1.Vip{}
+				vip := &testVip{}
 				require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, vip))
-				vip.Status = fabricv1.VipStatus{V4ip: vip.Spec.V4ip, Mac: vip.Spec.MacAddress}
+				address, _, _ := unstructured.NestedString(u.Object, "spec", "v4ip")
+				mac, _, _ := unstructured.NestedString(u.Object, "spec", "macAddress")
+				vip.Status = testVipStatus{V4ip: address, Mac: mac}
 				vips = append(vips, vip)
 			}
 			if u.GetKind() != "Vip" {
@@ -397,10 +410,11 @@ func newAdoption(t *testing.T) *adoption {
 			into(vlan)
 			opts.Vlans = append(opts.Vlans, vlan)
 		case "OvnEip":
-			eip := &fabricv1.OvnEip{}
-			into(eip)
-			eip.Status = fabricv1.OvnEipStatus{V4Ip: eip.Spec.V4Ip, MacAddress: eip.Spec.MacAddress, Type: eip.Spec.Type}
-			opts.OvnEips = append(opts.OvnEips, eip)
+			field := func(name string) string {
+				value, _, _ := unstructured.NestedString(create.Object, "spec", name)
+				return value
+			}
+			eips = append(eips, adoptEip{name: create.GetName(), subnet: field("externalSubnet"), ip: field("v4Ip"), mac: field("macAddress")})
 		case "SecurityGroup":
 			sg := &fabricv1.SecurityGroup{}
 			into(sg)
@@ -422,11 +436,6 @@ func newAdoption(t *testing.T) *adoption {
 	fake.mockOvnSbClient.EXPECT().GetChassis(gomock.Any(), gomock.Any()).Return(&ovnsb.Chassis{Name: adoptChassis}, nil).AnyTimes()
 	c.config.KubeRestConfig = api.Config
 	c.config.ExternalGatewaySwitch = "external"
-	vipIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	for _, vip := range vips {
-		require.NoError(t, vipIndex.Add(vip))
-	}
-	c.virtualIpsLister = fabriclister.NewVipLister(vipIndex)
 	sgIndex := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	for _, sg := range sgs {
 		require.NoError(t, sgIndex.Add(sg))
@@ -436,7 +445,7 @@ func newAdoption(t *testing.T) *adoption {
 	c.vpcKeyMutex = keymutex.NewHashed(0)
 	c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("SyncSgPorts", nil)
 
-	a := &adoption{t: t, api: api, c: c, nb: c.OVNNbClient.(*ovs.OVNNbClient)}
+	a := &adoption{t: t, api: api, c: c, nb: c.OVNNbClient.(*ovs.OVNNbClient), eips: eips}
 	a.addresses(opts, vips)
 	a.rows(opts, sgs)
 	a.pods()
@@ -467,20 +476,25 @@ func jsonValue(t *testing.T, o obj) any {
 }
 
 // addresses takes into IPAM what the engine holds before the network API starts.
-func (a *adoption) addresses(opts *FakeControllerOptions, vips []*fabricv1.Vip) {
+func (a *adoption) addresses(opts *FakeControllerOptions, vips []*testVip) {
 	t, ipam := a.t, a.c.ipam
 	for _, s := range opts.Subnets {
 		require.NoError(t, ipam.AddOrUpdateSubnet(s.Name, s.Spec.CIDRBlock, s.Spec.Gateway, s.Spec.ExcludeIps))
 	}
-	for _, eip := range opts.OvnEips {
-		mac := eip.Spec.MacAddress
-		_, _, _, err := ipam.GetStaticAddress(eip.Name, eip.Name, eip.Spec.V4Ip, &mac, eip.Spec.ExternalSubnet, false)
+	// The engine of the new release holds only the addresses of the router ports.
+	for _, eip := range a.eips {
+		if !strings.HasSuffix(eip.name, "-"+eip.subnet) {
+			continue
+		}
+		mac := eip.mac
+		_, _, _, err := ipam.GetStaticAddress(eip.name, eip.name, eip.ip, &mac, eip.subnet, false)
 		require.NoError(t, err)
 	}
 	for _, vip := range vips {
-		mac := vip.Spec.MacAddress
-		_, _, _, err := ipam.GetStaticAddress(vip.Name, vip.Name, vip.Spec.V4ip, &mac, vip.Spec.Subnet, true)
+		u := vipObject(t, vip)
+		_, err := a.c.config.DynamicClient.Resource(vipResource).Create(context.Background(), u, metav1.CreateOptions{})
 		require.NoError(t, err)
+		a.c.holdVip(toVipRecord(u))
 	}
 	for _, w := range adoptionWorkloads() {
 		mac := w.mac
@@ -493,9 +507,9 @@ func (a *adoption) addresses(opts *FakeControllerOptions, vips []*fabricv1.Vip) 
 func (a *adoption) rows(opts *FakeControllerOptions, sgs []*fabricv1.SecurityGroup) {
 	t, nb, c := a.t, a.nb, a.c
 	ok := func(err error) { require.NoError(t, err) }
-	eips := map[string]*fabricv1.OvnEip{}
-	for _, eip := range opts.OvnEips {
-		eips[eip.Name] = eip
+	eips := map[string]adoptEip{}
+	for _, eip := range a.eips {
+		eips[eip.name] = eip
 	}
 	subnets := map[string]*fabricv1.Subnet{}
 	for _, s := range opts.Subnets {
@@ -512,7 +526,7 @@ func (a *adoption) rows(opts *FakeControllerOptions, sgs []*fabricv1.SecurityGro
 	connect := func(router, external string) {
 		eip := eips[router+"-"+external]
 		ok(nb.CreateLogicalPatchPort(external, router, external+"-"+router, router+"-"+external,
-			eip.Spec.V4Ip+"/"+strings.Split(subnets[external].Spec.CIDRBlock, "/")[1], eip.Spec.MacAddress, adoptChassis))
+			eip.ip+"/"+strings.Split(subnets[external].Spec.CIDRBlock, "/")[1], eip.mac, adoptChassis))
 	}
 	connect(util.DefaultVpc, "adopt-services")
 
@@ -650,6 +664,44 @@ func (a *adoption) pods() {
 			_ = a.api.Client.Delete(ctx, pod, client.GracePeriodSeconds(0))
 		})
 	}
+}
+
+// engineStarts runs the cleanups of the engine of the new release over what the old one
+// left, with the old objects still there.
+func (a *adoption) engineStarts() {
+	t := a.t
+	a.c.config.EnableLb, a.c.config.ClusterTCPLoadBalancer = true, "cluster-tcp-loadbalancer"
+	// the row of an OvnDnatRule, and the port of an OvnEip that has one
+	require.NoError(t, a.nb.CreateLoadBalancer("adopt-dnat", ovnnb.LoadBalancerProtocolTCP))
+	require.NoError(t, a.nb.CreateBareLogicalSwitchPort("adopt-public", "adopt-bfd", "203.0.113.9", "02:00:00:00:08:01"))
+	_, err := a.c.config.DynamicClient.Resource(ovnEipResource).Create(context.Background(), oldEipObject("adopt-bfd", "adopt-public", util.OvnEipTypeLSP), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// The informer of the engine has the pods of the region.
+	var pods corev1.PodList
+	require.NoError(t, a.api.Client.List(context.Background(), &pods))
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if vm := pod.Labels["vm.kubevirt.io/name"]; vm != "" {
+			pod.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: kubevirtv1.SchemeGroupVersion.String(), Kind: util.KindVirtualMachineInstance, Name: vm, UID: "vmi",
+			}}
+		}
+		require.NoError(t, index.Add(pod))
+	}
+	a.c.config.EnableKeepVMIP = true
+	a.c.podsLister = listerscorev1.NewPodLister(index)
+
+	before := a.rowsOfOVN(true)
+	require.NoError(t, a.c.gcLoadBalancer())
+	lastNoPodLSP.Clear()
+	// a port goes on the second run that finds it without a workload
+	for range 2 {
+		a.c.config.KubevirtClient = mockKubevirtList(t, nil, k8serrors.NewNotFound(schema.GroupResource{}, ""))
+		require.NoError(t, a.c.markAndCleanLSP())
+	}
+	require.Empty(t, kept(t, before, a.rowsOfOVN(true)), "the engine writes no row")
 }
 
 // engine reports every record ready, as the engine does once it has written its rows.
@@ -950,6 +1002,7 @@ func kept(t *testing.T, before, after map[string]string) (added []string) {
 
 func TestAdoptionOfARegion(t *testing.T) {
 	a := newAdoption(t)
+	a.engineStarts()
 	before, records := a.rowsOfOVN(true), a.versions(true)
 	earlier := a.ofEarlierRelease()
 	traffic, rules := a.rowsOfOVN(false), a.groupRules()

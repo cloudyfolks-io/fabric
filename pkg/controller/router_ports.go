@@ -15,13 +15,27 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 // An OvnEip of type lrp kept the address of a router port before the status of the Vpc
-// did. It is read without its Go type, and only to move the address over.
+// did. It is read without its Go type, to move the address over and to keep the ports
+// of the others.
 var ovnEipResource = fabricv1.SchemeGroupVersion.WithResource("ovn-eips")
+
+// Read the spec, since the type label may be absent or stale on older objects.
+func (c *Controller) legacyEips(ctx context.Context) ([]unstructured.Unstructured, error) {
+	eips, err := c.config.DynamicClient.Resource(ovnEipResource).List(ctx, metav1.ListOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list ovn eips: %w", err)
+	}
+	return eips.Items, nil
+}
 
 func vpcExternalPort(vpc *fabricv1.Vpc, subnet string) (fabricv1.VpcExternalPort, bool) {
 	i := slices.IndexFunc(vpc.Status.ExternalPorts, func(p fabricv1.VpcExternalPort) bool { return p.Subnet == subnet })
@@ -31,27 +45,33 @@ func vpcExternalPort(vpc *fabricv1.Vpc, subnet string) (fabricv1.VpcExternalPort
 	return vpc.Status.ExternalPorts[i], true
 }
 
-// knownExternalPort returns the address that the port of the Vpc on the subnet has: of
-// the status of the Vpc, of the OvnEip of an earlier release, or of the port itself.
+// Keep restoreRouterPorts' precedence on every sync. A marked port can
+// already be in use while Vpc status and the old EIP have yet to catch up.
 func (c *Controller) knownExternalPort(vpc *fabricv1.Vpc, subnet string) (fabricv1.VpcExternalPort, bool, error) {
 	if port, ok := vpcExternalPort(vpc, subnet); ok {
 		return port, true, nil
 	}
 	name := vpc.Name + "-" + subnet
-	eip, err := c.config.DynamicClient.Resource(ovnEipResource).Get(context.Background(), name, metav1.GetOptions{})
-	switch {
-	case err == nil && eip.GetDeletionTimestamp() == nil:
-		if ip, mac := legacyEipAddress(eip); ip != "" && mac != "" {
-			return fabricv1.VpcExternalPort{Subnet: subnet, IP: ip, MAC: mac}, true, nil
-		}
-	case err != nil && !k8serrors.IsNotFound(err):
-		return fabricv1.VpcExternalPort{}, false, fmt.Errorf("get ovn eip %s: %w", name, err)
-	}
-
 	lrp, err := c.OVNNbClient.GetLogicalRouterPort(name, true)
 	if err != nil {
 		return fabricv1.VpcExternalPort{}, false, err
 	}
+	if lrp != nil && lrp.ExternalIDs[util.RouterPortKey] != "" {
+		if lrp.ExternalIDs[util.RouterPortKey] != subnet {
+			return fabricv1.VpcExternalPort{}, false, fmt.Errorf("router port %s belongs to a different subnet", name)
+		}
+		return fabricv1.VpcExternalPort{Subnet: subnet, IP: lrpIPs(lrp), MAC: lrp.MAC}, true, nil
+	}
+	eip, err := c.legacyLrpEip(name, subnet)
+	if err != nil {
+		return fabricv1.VpcExternalPort{}, false, err
+	}
+	if eip != nil {
+		if ip, mac := legacyEipAddress(eip); ip != "" && mac != "" {
+			return fabricv1.VpcExternalPort{Subnet: subnet, IP: ip, MAC: mac}, true, nil
+		}
+	}
+
 	if lrp == nil {
 		return fabricv1.VpcExternalPort{}, false, nil
 	}
@@ -59,18 +79,53 @@ func (c *Controller) knownExternalPort(vpc *fabricv1.Vpc, subnet string) (fabric
 }
 
 func legacyEipAddress(eip *unstructured.Unstructured) (ip, mac string) {
-	field := func(spec, status string) string {
-		if value, _, _ := unstructured.NestedString(eip.Object, "spec", spec); value != "" {
+	// The old controller rejected edits to an assigned address. Status still
+	// records the port's actual address if such an edit reached the API.
+	field := func(name string) string {
+		if value, _, _ := unstructured.NestedString(eip.Object, "status", name); value != "" {
 			return value
 		}
-		value, _, _ := unstructured.NestedString(eip.Object, "status", status)
+		value, _, _ := unstructured.NestedString(eip.Object, "spec", name)
 		return value
 	}
-	return util.GetStringIP(field("v4Ip", "v4Ip"), field("v6Ip", "v6Ip")), field("macAddress", "macAddress")
+	return util.GetStringIP(field("v4Ip"), field("v6Ip")), field("macAddress")
 }
 
-func (c *Controller) deleteLegacyLrpEip(name string) error {
-	err := c.config.DynamicClient.Resource(ovnEipResource).Delete(context.Background(), name, metav1.DeleteOptions{})
+func legacyEipType(eip *unstructured.Unstructured) string {
+	kind, _, _ := unstructured.NestedString(eip.Object, "spec", "type")
+	return kind
+}
+
+func legacyLrpSubnet(eip *unstructured.Unstructured) string {
+	if legacyEipType(eip) != util.OvnEipTypeLRP || eip.GetDeletionTimestamp() != nil {
+		return ""
+	}
+	subnet, _, _ := unstructured.NestedString(eip.Object, "spec", "externalSubnet")
+	return subnet
+}
+
+// A NAT address or a port of another subnet can have the same name.
+func (c *Controller) legacyLrpEip(name, subnet string) (*unstructured.Unstructured, error) {
+	eip, err := c.config.DynamicClient.Resource(ovnEipResource).Get(context.Background(), name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get ovn eip %s: %w", name, err)
+	}
+	if external := legacyLrpSubnet(eip); external == "" || external != subnet {
+		return nil, nil
+	}
+	return eip, nil
+}
+
+func (c *Controller) deleteLegacyLrpEip(name, subnet string) error {
+	eip, err := c.legacyLrpEip(name, subnet)
+	if err != nil || eip == nil {
+		return err
+	}
+	options := metav1.NewRVDeletionPrecondition(eip.GetResourceVersion())
+	err = c.config.DynamicClient.Resource(ovnEipResource).Delete(context.Background(), name, *options)
 	if k8serrors.IsNotFound(err) {
 		return nil
 	}
@@ -172,12 +227,58 @@ func (c *Controller) updateVpcExternalPorts(name, subnet string, add func([]fabr
 	return err
 }
 
-// restoreRouterPorts takes the address of every external router port into IPAM.
-func (c *Controller) restoreRouterPorts(ctx context.Context) error {
-	claim := func(port, subnet, ip, mac string) {
-		if err := c.claimRouterPort(port, subnet, ip, mac); err != nil {
-			klog.Error(err)
+// The name of a legacy switch port can also name an unrelated router port.
+func legacyLspKey(name string) string { return "OvnEip//" + name }
+
+func (c *Controller) restoreLegacyLsp(eip *unstructured.Unstructured) error {
+	subnet, _, _ := unstructured.NestedString(eip.Object, "spec", "externalSubnet")
+	if subnet == "" {
+		subnet = c.config.ExternalGatewaySwitch
+	}
+	if subnet == "" {
+		return nil
+	}
+	name := eip.GetName()
+	ip, mac := legacyEipAddress(eip)
+	if ip == "" || eip.GetDeletionTimestamp() != nil {
+		port, err := c.OVNNbClient.GetLogicalSwitchPort(name, true)
+		if err != nil || port == nil {
+			return err
 		}
+		if ip == "" {
+			// The old engine created the bare port before recording its address.
+			if port.ExternalIDs[ovs.LogicalSwitchKey] != subnet || len(port.Addresses) != 1 {
+				return nil
+			}
+			fields := strings.Fields(port.Addresses[0])
+			if len(fields) < 2 {
+				return nil
+			}
+			mac, ip = fields[0], strings.Join(fields[1:], ",")
+		}
+	}
+	key := legacyLspKey(name)
+	if _, _, _, err := c.ipam.GetStaticAddress(key, key, ip, &mac, subnet, true); err != nil {
+		return fmt.Errorf("reserve address %s of legacy switch port %s on %s: %w", ip, name, subnet, err)
+	}
+	c.heldLspEips.Store(name, subnet)
+	return nil
+}
+
+// restoreRouterPorts reserves external router ports and legacy switch ports in IPAM.
+func (c *Controller) restoreRouterPorts(ctx context.Context) error {
+	// Prefer a successfully restored Vpc, then a marked OVN port. An older
+	// EIP can have the same name on a different external network.
+	recorded := make(map[string]bool)
+	claim := func(port, subnet, ip, mac string) error {
+		if recorded[port] {
+			return nil
+		}
+		if err := c.claimRouterPort(port, subnet, ip, mac); err != nil {
+			return err
+		}
+		recorded[port] = true
+		return nil
 	}
 
 	vpcs, err := c.vpcsLister.List(labels.Everything())
@@ -186,21 +287,8 @@ func (c *Controller) restoreRouterPorts(ctx context.Context) error {
 	}
 	for _, vpc := range vpcs {
 		for _, port := range vpc.Status.ExternalPorts {
-			claim(vpc.Name+"-"+port.Subnet, port.Subnet, port.IP, port.MAC)
-		}
-	}
-
-	eips, err := c.config.DynamicClient.Resource(ovnEipResource).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set{util.OvnEipTypeLabel: util.OvnEipTypeLRP}.String(),
-	})
-	if err != nil && !k8serrors.IsNotFound(err) {
-		return fmt.Errorf("list ovn eips: %w", err)
-	}
-	if err == nil {
-		for _, eip := range eips.Items {
-			subnet, _, _ := unstructured.NestedString(eip.Object, "spec", "externalSubnet")
-			if ip, mac := legacyEipAddress(&eip); subnet != "" && ip != "" {
-				claim(eip.GetName(), subnet, ip, mac)
+			if err := claim(vpc.Name+"-"+port.Subnet, port.Subnet, port.IP, port.MAC); err != nil {
+				klog.Error(err)
 			}
 		}
 	}
@@ -212,8 +300,32 @@ func (c *Controller) restoreRouterPorts(ctx context.Context) error {
 		return fmt.Errorf("list router ports: %w", err)
 	}
 	for _, lrp := range lrps {
-		claim(lrp.Name, lrp.ExternalIDs[util.RouterPortKey], lrpIPs(&lrp), lrp.MAC)
+		if err := claim(lrp.Name, lrp.ExternalIDs[util.RouterPortKey], lrpIPs(&lrp), lrp.MAC); err != nil {
+			return err
+		}
 	}
+
+	eips, err := c.legacyEips(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range eips {
+		eip := &eips[i]
+		if legacyEipType(eip) == util.OvnEipTypeLSP {
+			if err := c.restoreLegacyLsp(eip); err != nil {
+				return err
+			}
+			continue
+		}
+		if subnet := legacyLrpSubnet(eip); subnet != "" {
+			if ip, mac := legacyEipAddress(eip); ip != "" {
+				if err := claim(eip.GetName(), subnet, ip, mac); err != nil {
+					klog.Error(err)
+				}
+			}
+		}
+	}
+
 	return nil
 }
 

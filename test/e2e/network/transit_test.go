@@ -6,6 +6,7 @@ package network
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,11 +14,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/client-go/rest"
-	k8sframework "k8s.io/kubernetes/test/e2e/framework"
-	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,8 +23,6 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/client/clientset/versioned"
-	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netconvert"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
@@ -38,28 +33,8 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 
 	framework.ConformanceIt("converts a hub with its spokes while spokes keep reaching each other and the outside", func(ctx context.Context) {
 		ns := f.Namespace.Name
-		scheme, err := netapi.NewScheme()
-		framework.ExpectNoError(err)
-		config, err := k8sframework.LoadConfig()
-		framework.ExpectNoError(err)
-		config.ContentType, config.AcceptContentTypes = "", ""
-		// The records of the engine are locked, and only an administrator of the cluster
-		// converts them.
-		config.Impersonate = rest.ImpersonationConfig{UserName: "transit-admin", Groups: []string{"system:masters"}}
-		c, err := client.New(config, client.Options{Scheme: scheme})
-		framework.ExpectNoError(err)
-		f.FabricClientSet, err = versioned.NewForConfig(config)
-		framework.ExpectNoError(err)
-
+		c := recordAdmin(f)
 		externalSubnet := routerPortsSubnet()
-
-		nodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
-		framework.ExpectNoError(err)
-		gateway := nodes.Items[0].Name
-		framework.ExpectNoError(util.PatchLabels(f.ClientSet.CoreV1().Nodes(), gateway, util.KVPatch{util.ExGatewayLabel: "true"}))
-		ginkgo.DeferCleanup(func() {
-			framework.ExpectNoError(util.PatchLabels(f.ClientSet.CoreV1().Nodes(), gateway, util.KVPatch{util.ExGatewayLabel: nil}))
-		})
 
 		ginkgo.By("Creating the hub and its spokes as the engine has them")
 		suffix := framework.RandomSuffix()
@@ -110,21 +85,42 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		}
 
 		ginkgo.By("Giving the hub and two spokes their SNAT rules, the hub also one for the third spoke")
-		snat := func(name, eip, vpc, subnet, source string) {
-			ginkgo.DeferCleanup(func() { f.OvnSnatRuleClient().DeleteSync(name) })
-			f.OvnSnatRuleClient().CreateSync(framework.MakeOvnSnatRule(name, eip, subnet, "", vpc, source))
-		}
+		// The old controllers and CRDs are gone. Install their unowned NAT
+		// rows in OVN and put their records only in the export below. This
+		// serial spec uses the high end of the range, away from Docker and
+		// the router ports which allocate from the beginning of the range.
+		last, err := util.LastIP(env.CIDR)
+		framework.ExpectNoError(err)
+		ip := netip.MustParseAddr(last)
 		address := map[string]string{}
-		for _, name := range []string{hub, a, b} {
-			eip := name + "-out"
-			ginkgo.DeferCleanup(func() { f.OvnEipClient().DeleteSync(eip) })
-			address[name] = f.OvnEipClient().CreateSync(framework.MakeOvnEip(eip, externalSubnet, "", "", "", util.OvnEipTypeNAT)).Status.V4Ip
-			snat(eip, eip, "", name+"-s", "")
+		snat := func(router, source string) {
+			ginkgo.GinkgoHelper()
+			_, stderr, err := framework.NBExec("ovn-nbctl", "--gateway-port="+router+"-"+externalSubnet, "lr-nat-add", router, "snat", address[router], cidr[source])
+			framework.ExpectNoError(err, "adding SNAT for %s on %s: %s", source, router, stderr)
 		}
-		snat(hub+"-"+spoke, hub+"-out", hub, "", cidr[spoke])
+		for _, name := range []string{hub, a, b} {
+			address[name] = ip.String()
+			ip = ip.Prev()
+			snat(name, name)
+		}
+		snat(hub, spoke)
 
+		// Delete pods before the public objects, then any records that the
+		// converter did not adopt. stopController restores the controller first.
+		kinds := []string{"NetworkPeering", "InternetGateway", "ElasticIP", "Subnet", "Network"}
+		var converted []*unstructured.Unstructured
+		ginkgo.DeferCleanup(func() {
+			for _, kind := range kinds {
+				for _, o := range converted {
+					if o.GetKind() == kind {
+						framework.DeleteNetSync(c, o.DeepCopy())
+					}
+				}
+			}
+		})
 		pods := map[string]*corev1.Pod{}
 		for _, name := range names {
+			ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync(name) })
 			pods[name] = podIn(f, name, name+"-s")
 		}
 
@@ -165,30 +161,18 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		nats := nbRows("NAT", "_uuid,type,logical_ip,external_ip")
 
 		ginkgo.By("Stopping fabric-controller")
-		deployments := f.ClientSet.AppsV1().Deployments("kube-system")
-		scale, err := deployments.GetScale(ctx, "fabric-controller", metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		replicas := scale.Spec.Replicas
-		scaleTo := func(ctx context.Context, n int32) {
-			ginkgo.GinkgoHelper()
-			scale, err := deployments.GetScale(ctx, "fabric-controller", metav1.GetOptions{})
-			framework.ExpectNoError(err)
-			scale.Spec.Replicas = n
-			_, err = deployments.UpdateScale(ctx, "fabric-controller", scale, metav1.UpdateOptions{})
-			framework.ExpectNoError(err)
-			gomega.Eventually(func() (bool, error) {
-				d, err := deployments.Get(ctx, "fabric-controller", metav1.GetOptions{})
-				return err == nil && d.Status.Replicas == n && d.Status.AvailableReplicas == n, err
-			}).WithTimeout(3 * time.Minute).Should(gomega.BeTrue())
-		}
-		start := func(ctx context.Context) { scaleTo(ctx, replicas) }
-		ginkgo.DeferCleanup(start)
-		scaleTo(ctx, 0)
+		start := stopController(f)
 
 		ginkgo.By("Converting and applying")
 		namespace := &corev1.Namespace{}
 		framework.ExpectNoError(c.Get(ctx, client.ObjectKey{Name: ns}, namespace))
 		objects := []client.Object{namespace}
+		old := func(kind, name string, spec map[string]any) {
+			obj := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+			obj.SetGroupVersionKind(fabricv1.SchemeGroupVersion.WithKind(kind))
+			obj.SetName(name)
+			objects = append(objects, obj)
+		}
 		record := f.SubnetClient().Get(externalSubnet)
 		vlan := &fabricv1.Vlan{}
 		framework.ExpectNoError(c.Get(ctx, client.ObjectKey{Name: record.Spec.Vlan}, vlan))
@@ -200,20 +184,25 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 			// external network.
 			for _, port := range vpc.Status.ExternalPorts {
 				ip, _, _ := strings.Cut(port.IP, ",")
-				eip := framework.MakeOvnEip(name+"-"+port.Subnet, port.Subnet, ip, "", port.MAC, util.OvnEipTypeLRP)
-				objects = append(objects, eip)
+				old("OvnEip", name+"-"+port.Subnet, map[string]any{
+					"externalSubnet": port.Subnet, "v4Ip": ip, "macAddress": port.MAC, "type": util.OvnEipTypeLRP,
+				})
 			}
 		}
 		for _, name := range []string{hub, a, b} {
-			objects = append(objects, f.OvnEipClient().Get(name+"-out"), f.OvnSnatRuleClient().Get(name+"-out"))
+			eip := name + "-out"
+			old("OvnEip", eip, map[string]any{
+				"externalSubnet": externalSubnet, "v4Ip": address[name], "type": util.OvnEipTypeNAT,
+			})
+			old("OvnSnatRule", eip, map[string]any{"ovnEip": eip, "vpcSubnet": name + "-s"})
 		}
-		objects = append(objects, f.OvnSnatRuleClient().Get(hub+"-"+spoke))
+		old("OvnSnatRule", hub+"-"+spoke, map[string]any{"ovnEip": hub + "-out", "vpc": hub, "v4IpCidr": cidr[spoke]})
 		var list corev1.PodList
 		framework.ExpectNoError(c.List(ctx, &list, client.InNamespace(ns)))
 		for i := range list.Items {
 			objects = append(objects, &list.Items[i])
 		}
-		dump, err := netconvert.ReadDump(netconvertDump(scheme, objects...))
+		dump, err := netconvert.ReadDump(netconvertDump(c.Scheme(), objects...))
 		framework.ExpectNoError(err)
 		plan, err := netconvert.Convert(dump, netconvert.Options{})
 		framework.ExpectNoError(err)
@@ -223,35 +212,17 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		files, err := netconvert.ReadPlan(dir)
 		framework.ExpectNoError(err)
 		// The suite has its ExternalNetwork and ProviderNetwork already.
-		kinds := []string{"NetworkPeering", "InternetGateway", "ElasticIP", "Subnet", "Network"}
 		files.Objects = slices.DeleteFunc(files.Objects, func(o *unstructured.Unstructured) bool { return !slices.Contains(kinds, o.GetKind()) })
-		// The public objects go before the records, which they own by then.
-		ginkgo.DeferCleanup(func(ctx context.Context) {
-			start(ctx)
-			for _, kind := range kinds {
-				for _, o := range files.Objects {
-					if o.GetKind() == kind {
-						framework.DeleteNetSync(c, o.DeepCopy())
-					}
-				}
-			}
-		})
+		converted = files.Objects
 		done, err := netconvert.Apply(ctx, c, files, netconvert.ApplyOptions{})
 		framework.ExpectNoError(err)
 		framework.ExpectEqual(done.Created, len(files.Objects))
-		// A Subnet is not deleted while it has pods.
-		ginkgo.DeferCleanup(func() {
-			for _, pod := range pods {
-				f.PodClient().DeleteSync(pod.Name)
-			}
-		})
-
 		ginkgo.By("Starting fabric-controller again")
 		var before []int
 		for i := range flows {
 			before = append(before, count(i, "passed"))
 		}
-		start(ctx)
+		start()
 		for _, o := range files.Objects {
 			obj := o.DeepCopy()
 			gomega.Eventually(func() string {

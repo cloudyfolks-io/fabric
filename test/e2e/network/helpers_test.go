@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
@@ -20,6 +21,8 @@ import (
 	"github.com/onsi/ginkgo/v2"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/client/clientset/versioned"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework/docker"
@@ -63,9 +66,23 @@ func setupEnvironment() environment {
 	framework.ExpectNoError(err)
 	k8sNodes, err := e2enode.GetReadySchedulableNodes(context.Background(), cs)
 	framework.ExpectNoError(err)
+	framework.ExpectNotEmpty(k8sNodes.Items, "the suite needs a schedulable node")
 	clusterName, ok := kind.IsKindProvided(k8sNodes.Items[0].Spec.ProviderID)
 	if !ok {
 		ginkgo.Fail("the network suite only runs on kind clusters")
+	}
+
+	// The external ports of the suite need a gateway chassis before any spec starts.
+	gateway := k8sNodes.Items[0]
+	if label, exists := gateway.Labels[util.ExGatewayLabel]; label != "true" {
+		e2enode.AddOrUpdateLabelOnNode(cs, gateway.Name, util.ExGatewayLabel, "true")
+		ginkgo.DeferCleanup(func() {
+			if exists {
+				e2enode.AddOrUpdateLabelOnNode(cs, gateway.Name, util.ExGatewayLabel, label)
+			} else {
+				e2enode.RemoveLabelOffNode(cs, gateway.Name, util.ExGatewayLabel)
+			}
+		})
 	}
 
 	networkName := clusterName + "-provider"
@@ -119,6 +136,24 @@ func setupEnvironment() environment {
 	startBGPPeer(e)
 	createFabricNetworks(e, interfaces, exclude)
 	return e
+}
+
+// recordAdmin is only for specs that build the records of an earlier release.
+// The suite keeps admission enabled, including when a converter adopts a record.
+func recordAdmin(f *framework.Framework) client.Client {
+	ginkgo.GinkgoHelper()
+
+	config := f.ClientConfig()
+	config.Impersonate = rest.ImpersonationConfig{UserName: "network-admin", Groups: []string{"system:masters"}}
+	scheme, err := netapi.NewScheme()
+	framework.ExpectNoError(err)
+	c, err := client.New(config, client.Options{Scheme: scheme})
+	framework.ExpectNoError(err)
+	original := f.FabricClientSet
+	f.FabricClientSet, err = versioned.NewForConfig(config)
+	framework.ExpectNoError(err)
+	ginkgo.DeferCleanup(func() { f.FabricClientSet = original })
+	return c
 }
 
 func indexByMAC(links []iproute.Link, mac string) int {

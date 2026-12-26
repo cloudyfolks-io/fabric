@@ -21,7 +21,7 @@ const maxHolders = 8
 // Vip of a converted balancer is held by its frontend.
 func (c *converter) privateIPs() error {
 	for _, o := range c.dump.list(fabricv1.SchemeGroupVersion.Group, "Vip") {
-		vip := &fabricv1.Vip{}
+		vip := &oldVip{}
 		if err := decodeInto(o, vip); err != nil {
 			return err
 		}
@@ -30,7 +30,7 @@ func (c *converter) privateIPs() error {
 	return nil
 }
 
-func (c *converter) privateIP(vip *fabricv1.Vip) {
+func (c *converter) privateIP(vip *oldVip) {
 	object := ref("Vip", vip.Name)
 	addresses := slices.DeleteFunc([]string{cmp.Or(vip.Status.V4ip, vip.Spec.V4ip), cmp.Or(vip.Status.V6ip, vip.Spec.V6ip)},
 		func(a string) bool { return a == "" })
@@ -94,7 +94,7 @@ func (c *converter) podWithAddressOf(vip string) string {
 // each once: a virtual machine has a pod for each node that it ran on until they are
 // removed. The other pods that name it are reported, because port security of one of them
 // may hold the address.
-func (c *converter) holders(object string, vip *fabricv1.Vip, namespace string) ([]netv1.WorkloadRef, bool) {
+func (c *converter) holders(object string, vip *oldVip, namespace string) ([]netv1.WorkloadRef, bool) {
 	selector := map[string]string{}
 	for _, entry := range vip.Spec.Selector {
 		if key, value, ok := strings.Cut(entry, ":"); ok {

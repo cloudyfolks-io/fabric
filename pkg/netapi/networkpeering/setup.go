@@ -12,11 +12,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -48,7 +48,7 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 		return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 			var list netv1.NetworkPeeringList
 			if err := r.client.List(ctx, &list); err != nil {
-				ctrl.LoggerFrom(ctx).Error(err, "list NetworkPeerings")
+				log.FromContext(ctx).Error(err, "list NetworkPeerings")
 				return nil
 			}
 			var requests []reconcile.Request
@@ -61,7 +61,7 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 		})
 	}
 	all, defaults := enqueue(nil), enqueue(takesDefault)
-	return ctrl.NewControllerManagedBy(mgr).Named("networkpeering").
+	return builder.ControllerManagedBy(mgr).Named("networkpeering").
 		For(&netv1.NetworkPeering{}).
 		Watches(&netv1.NetworkPeering{}, all, changed(peeringMatters)).
 		Watches(&netv1.Network{}, all, changed(networkMatters)).
@@ -128,18 +128,18 @@ type reconciler struct {
 	deps   *netapi.Deps
 }
 
-func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	err := r.reconcile(ctx, req, r.client)
 	if errors.Is(err, errStale) {
 		err = r.reconcile(ctx, req, r.live)
 	}
-	return ctrl.Result{}, err
+	return reconcile.Result{}, err
 }
 
 // errStale says that the cache is not enough to decide.
 var errStale = errors.New("a new connect range needs the NetworkPeerings of the API server")
 
-func (r *reconciler) reconcile(ctx context.Context, req ctrl.Request, peerings client.Reader) error {
+func (r *reconciler) reconcile(ctx context.Context, req reconcile.Request, peerings client.Reader) error {
 	s, err := load(ctx, peerings, r.client, r.deps.Config(), nil)
 	if err != nil {
 		return err

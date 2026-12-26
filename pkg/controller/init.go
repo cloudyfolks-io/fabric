@@ -511,22 +511,6 @@ func (c *Controller) InitIPAM() error {
 		c.holdVip(vip)
 	}
 
-	klog.Infof("Init IPAM from ovn EIP CR")
-	oeips, err := c.ovnEipsLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list ovn eips: %v", err)
-		return err
-	}
-	// the address of a Service was an OvnEip: its claim goes first, see restoreNetworkClaims
-	var serviceEips []*fabricv1.OvnEip
-	for _, oeip := range oeips {
-		if _, ok := oeip.Labels[util.LoadBalancerServiceLabel]; ok {
-			serviceEips = append(serviceEips, oeip)
-			continue
-		}
-		c.initOvnEipAddress(oeip)
-	}
-
 	klog.Infof("Init IPAM from router ports")
 	if err := c.restoreRouterPorts(context.Background()); err != nil {
 		klog.Errorf("failed to init ipam from router ports: %v", err)
@@ -566,18 +550,7 @@ func (c *Controller) InitIPAM() error {
 		klog.Errorf("failed to restore the address claims of public objects: %v", err)
 		return err
 	}
-	// what no claim took stays held, until the Service claims it
-	for _, oeip := range serviceEips {
-		c.initOvnEipAddress(oeip)
-	}
-
 	return nil
-}
-
-func (c *Controller) initOvnEipAddress(oeip *fabricv1.OvnEip) {
-	if _, _, _, err := c.ipam.GetStaticAddress(oeip.Name, oeip.Name, util.GetStringIP(oeip.Status.V4Ip, oeip.Status.V6Ip), &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
-		klog.Errorf("failed to init ipam from ovn eip cr %s: %v", oeip.Name, err)
-	}
 }
 
 func (c *Controller) initDefaultProviderNetwork() error {
@@ -985,22 +958,6 @@ func (c *Controller) syncFinalizers() error {
 	}
 	if err := c.syncIPPoolFinalizer(cl); err != nil {
 		klog.Errorf("failed to sync ippool finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnDnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn dnat finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnEipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn eip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnFipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn fip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnSnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn snat finalizer: %v", err)
 		return err
 	}
 	if err := c.syncSubnetFinalizer(cl); err != nil {

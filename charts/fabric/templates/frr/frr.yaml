@@ -24,12 +24,17 @@ rules:
     resources:
       - bgp-confs
       - vpcs
-      - ovn-eips
-      - subnets
     verbs:
       - get
       - list
       - watch
+  # the router ports of an earlier release, until netconvert has removed them
+  - apiGroups:
+      - fabric.cloudyfolks.io
+    resources:
+      - ovn-eips
+    verbs:
+      - list
   - apiGroups:
       - network.cloudyfolks.io
     resources:

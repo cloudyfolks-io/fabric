@@ -18,37 +18,14 @@ func dualSubnet() *fabricv1.Subnet {
 	}
 }
 
-func TestInitIPAM_RestoresBothFamiliesOfOvnEip(t *testing.T) {
-	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-		Subnets: []*fabricv1.Subnet{dualSubnet()},
-		OvnEips: []*fabricv1.OvnEip{{
-			ObjectMeta: metav1.ObjectMeta{Name: "eip"},
-			Spec:       fabricv1.OvnEipSpec{ExternalSubnet: "public"},
-			Status:     fabricv1.OvnEipStatus{V4Ip: "192.0.2.10", V6Ip: "fd00::10", MacAddress: "00:00:00:00:00:10"},
-		}},
-	})
-	require.NoError(t, err)
-	c := fc.fakeController
-
-	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)
-	require.NoError(t, c.InitIPAM())
-
-	addresses := c.ipam.GetPodAddress("eip")
-	ips := make([]string, 0, len(addresses))
-	for _, address := range addresses {
-		ips = append(ips, address.IP)
-	}
-	require.ElementsMatch(t, []string{"192.0.2.10", "fd00::10"}, ips)
-}
-
 func TestInitIPAM_RestoresBothFamiliesOfAVip(t *testing.T) {
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Subnets: []*fabricv1.Subnet{dualSubnet()}})
 	require.NoError(t, err)
 	c := fc.fakeController
-	c.config.DynamicClient = vipObjects(t, &fabricv1.Vip{
+	c.config.DynamicClient = vipObjects(t, &testVip{
 		ObjectMeta: metav1.ObjectMeta{Name: "vip", Labels: map[string]string{util.IPReservedLabel: "pod.default"}},
-		Spec:       fabricv1.VipSpec{Subnet: "public"},
-		Status:     fabricv1.VipStatus{V4ip: "192.0.2.20", V6ip: "fd00::20", Mac: "00:00:00:00:00:20"},
+		Spec:       testVipSpec{Subnet: "public"},
+		Status:     testVipStatus{V4ip: "192.0.2.20", V6ip: "fd00::20", Mac: "00:00:00:00:00:20"},
 	})
 
 	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)

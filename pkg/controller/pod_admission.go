@@ -437,14 +437,14 @@ func (c *Controller) checkPodPool(pod *v1.Pod, subnet, value string, restricted 
 // checkPodVip refuses the VIP of another namespace, and for a restricted pod a VIP that
 // is not on the subnet of the interface.
 func (c *Controller) checkPodVip(pod *v1.Pod, subnet, name string, restricted bool) error {
-	vip, err := c.virtualIpsLister.Get(name)
-	if err != nil {
-		return client.IgnoreNotFound(err)
+	vip, err := c.existingVip(name)
+	if err != nil || vip == nil {
+		return err
 	}
-	if vip.Spec.Namespace != pod.Namespace && (restricted || vip.Spec.Namespace != "") {
+	if vip.namespace != pod.Namespace && (restricted || vip.namespace != "") {
 		return refuse(netv1.ReasonNotPermitted, "VIP %s is of another namespace", name)
 	}
-	if restricted && vip.Spec.Subnet != subnet {
+	if restricted && vip.subnet != subnet {
 		return refuse(netv1.ReasonNotPermitted, "VIP %s is not on subnet %s", name, subnet)
 	}
 	return nil

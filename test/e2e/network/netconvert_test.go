@@ -13,10 +13,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -24,7 +22,6 @@ import (
 	"github.com/onsi/gomega"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netconvert"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
@@ -50,17 +47,45 @@ func netconvertDump(scheme *runtime.Scheme, objects ...client.Object) string {
 	return dir
 }
 
-var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func() {
+// stopController changes only the replica count. Replaying a Deployment after
+// conversion would restore stale fields, including its resource version.
+func stopController(f *framework.Framework) func() {
+	ginkgo.GinkgoHelper()
+
+	const name = "fabric-controller"
+	deployments := f.DeploymentClientNS(framework.FabricNamespace)
+	running := deployments.Get(name)
+	replicas := *running.Spec.Replicas
+	framework.ExpectTrue(replicas > 0, "the controller must be running before conversion")
+	scale := func(n int32) {
+		ginkgo.GinkgoHelper()
+		current := deployments.Get(name)
+		desired := current.DeepCopy()
+		*desired.Spec.Replicas = n
+		deployments.Patch(current, desired)
+	}
+	start := func() {
+		scale(replicas)
+		deployments.RolloutStatus(name)
+	}
+	ginkgo.DeferCleanup(start)
+	scale(0)
+	gomega.Eventually(func() (int, error) {
+		pods, err := deployments.GetAllPods(running)
+		if err != nil {
+			return 0, err
+		}
+		return len(pods.Items), nil
+	}).WithTimeout(3 * time.Minute).WithPolling(time.Second).Should(gomega.BeZero())
+	return start
+}
+
+var _ = framework.SerialDescribe("[group:network] move of engine objects", func() {
 	f := framework.NewDefaultFramework("network-netconvert")
 
 	ginkgo.It("converts a Vpc with its Subnet while its pods keep their addresses and their traffic", func(ctx context.Context) {
 		ns := f.Namespace.Name
-		scheme, err := netapi.NewScheme()
-		framework.ExpectNoError(err)
-		config, err := k8sframework.LoadConfig()
-		framework.ExpectNoError(err)
-		c, err := client.New(config, client.Options{Scheme: scheme})
-		framework.ExpectNoError(err)
+		c := recordAdmin(f)
 
 		ginkgo.By("Creating the objects of the engine")
 		vpcName, subnetName := "netconvert-"+ns, ns+"-old"
@@ -68,13 +93,24 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 		f.VpcClient().CreateSync(framework.MakeVpc(vpcName, "", false, false, []string{ns}))
 		ginkgo.DeferCleanup(func() { f.SubnetClient().DeleteSync(subnetName) })
 		f.SubnetClient().CreateSync(framework.MakeSubnet(subnetName, "", "10.213.0.0/24", "10.213.0.1", vpcName, util.OvnProvider, nil, nil, []string{ns}))
+		network := &netv1.Network{}
+		network.Namespace, network.Name = ns, vpcName
+		converted := &netv1.Subnet{}
+		converted.Namespace, converted.Name = ns, subnetName
+		// Clean up in reverse order. A Subnet waits for its pods and a Network for
+		// its Subnets. The records now belong to the public objects.
+		ginkgo.DeferCleanup(func() { framework.DeleteNetSync(c, network) })
+		ginkgo.DeferCleanup(func() { framework.DeleteNetSync(c, converted) })
 		annotations := map[string]string{util.LogicalSwitchAnnotation: subnetName}
+		ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync("server") })
+		ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync("peer") })
 		server := f.PodClient().CreateSync(framework.MakePod(ns, "server", nil, annotations, framework.AgnhostImage, nil,
 			[]string{"netexec", "--http-port", strconv.Itoa(netconvertPort)}))
 		peer := f.PodClient().CreateSync(framework.MakePod(ns, "peer", nil, annotations, framework.AgnhostImage, nil, []string{"pause"}))
 
 		ginkgo.By("Keeping traffic running")
 		url := "http://" + net.JoinHostPort(server.Status.PodIP, strconv.Itoa(netconvertPort)) + "/hostname"
+		framework.ExpectEqual(curlFrom(fromPod(peer), server.Status.PodIP, netconvertPort, "hostname"), server.Name)
 		e2epodoutput.RunHostCmdOrDie(ns, peer.Name, fmt.Sprintf(
 			"nohup sh -c 'while true; do curl -s -m 1 %s >/dev/null && echo >>/tmp/passed || echo >>/tmp/lost; sleep 0.2; done' >/dev/null 2>&1 &", url,
 		))
@@ -86,13 +122,7 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 		}
 
 		ginkgo.By("Stopping fabric-controller")
-		deployments := f.DeploymentClientNS("kube-system")
-		running := deployments.Get("fabric-controller")
-		stopped := running.DeepCopy()
-		stopped.Spec.Replicas = new(int32(0))
-		start := func() { deployments.PatchSync(deployments.Get("fabric-controller"), running) }
-		ginkgo.DeferCleanup(start)
-		deployments.PatchSync(running, stopped)
+		start := stopController(f)
 
 		ginkgo.By("Converting and applying")
 		namespace := &corev1.Namespace{}
@@ -104,7 +134,7 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 		for i := range pods.Items {
 			objects = append(objects, &pods.Items[i])
 		}
-		dump, err := netconvert.ReadDump(netconvertDump(scheme, objects...))
+		dump, err := netconvert.ReadDump(netconvertDump(c.Scheme(), objects...))
 		framework.ExpectNoError(err)
 		plan, err := netconvert.Convert(dump, netconvert.Options{})
 		framework.ExpectNoError(err)
@@ -113,19 +143,6 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 		framework.ExpectNoError(plan.Write(dir))
 		files, err := netconvert.ReadPlan(dir)
 		framework.ExpectNoError(err)
-		network := &netv1.Network{}
-		network.Namespace, network.Name = ns, vpcName
-		converted := &netv1.Subnet{}
-		converted.Namespace, converted.Name = ns, subnetName
-		// The public objects go before the records, which they own by then.
-		ginkgo.DeferCleanup(func(ctx context.Context) {
-			start()
-			for _, obj := range []client.Object{converted, network} {
-				framework.ExpectNoError(client.IgnoreNotFound(c.Delete(ctx, obj)))
-				gomega.Eventually(func() error { return c.Get(ctx, client.ObjectKeyFromObject(obj), obj) }).
-					WithTimeout(2 * time.Minute).ShouldNot(gomega.Succeed())
-			}
-		})
 		done, err := netconvert.Apply(ctx, c, files, netconvert.ApplyOptions{})
 		framework.ExpectNoError(err)
 		framework.ExpectEqual(done.Created, len(files.Objects))
@@ -133,13 +150,8 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 		ginkgo.By("Starting fabric-controller again")
 		before := count("/tmp/passed")
 		start()
-		ready := func(obj client.Object, conditions func() bool) {
-			gomega.Eventually(func() bool {
-				return c.Get(ctx, client.ObjectKeyFromObject(obj), obj) == nil && conditions()
-			}).WithTimeout(2*time.Minute).Should(gomega.BeTrue(), "%s %s is not ready", obj.GetName(), ns)
-		}
-		ready(network, func() bool { return meta.IsStatusConditionTrue(network.Status.Conditions, netv1.ConditionReady) })
-		ready(converted, func() bool { return meta.IsStatusConditionTrue(converted.Status.Conditions, netv1.ConditionReady) })
+		framework.WaitNetReady(c, network, &network.Status.Status)
+		framework.WaitNetReady(c, converted, &converted.Status.Status)
 
 		ginkgo.By("Checking that nothing moved")
 		for _, old := range []*corev1.Pod{server, peer} {
@@ -147,6 +159,7 @@ var _ = ginkgo.Describe("[network] move of engine objects", ginkgo.Serial, func(
 			framework.ExpectEqual(have.Status.PodIP, old.Status.PodIP)
 		}
 		framework.ExpectEqual(f.SubnetClient().Get(subnetName).Spec.CIDRBlock, subnet.Spec.CIDRBlock)
+		ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync("later") })
 		later := f.PodClient().CreateSync(framework.MakePod(ns, "later", nil, annotations, framework.AgnhostImage, nil, []string{"pause"}))
 		e2epodoutput.RunHostCmdOrDie(ns, later.Name, "curl -s -m 5 "+url)
 		gomega.Eventually(func() int { return count("/tmp/passed") }).WithTimeout(time.Minute).Should(gomega.BeNumerically(">", before))

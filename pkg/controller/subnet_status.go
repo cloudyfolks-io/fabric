@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -156,14 +155,12 @@ func (c *Controller) calculateUsingIPs(subnet *fabricv1.Subnet, podUsedIPs []*fa
 		return internal.BigInt{}, err
 	}
 	usingIPNums += vips
-
-	ovnEips, err := c.ovnEipsLister.List(labels.SelectorFromSet(labels.Set{
-		util.SubnetNameLabel: subnet.Name,
-	}))
-	if err != nil {
-		return internal.BigInt{}, err
-	}
-	usingIPNums += len(ovnEips)
+	c.heldLspEips.Range(func(_, value any) bool {
+		if value.(string) == subnet.Name {
+			usingIPNums++
+		}
+		return true
+	})
 
 	vpcs, err := c.vpcsLister.List(labels.Everything())
 	if err != nil {
@@ -171,8 +168,7 @@ func (c *Controller) calculateUsingIPs(subnet *fabricv1.Subnet, podUsedIPs []*fa
 	}
 	for _, vpc := range vpcs {
 		for _, port := range vpc.Status.ExternalPorts {
-			// an OvnEip of the port's name is counted above
-			if port.Subnet == subnet.Name && !slices.ContainsFunc(ovnEips, func(eip *fabricv1.OvnEip) bool { return eip.Name == vpc.Name+"-"+port.Subnet }) {
+			if port.Subnet == subnet.Name {
 				usingIPNums++
 			}
 		}

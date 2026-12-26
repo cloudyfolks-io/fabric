@@ -72,12 +72,6 @@ type FakeControllerOptions struct {
 	Namespaces         []*corev1.Namespace
 	Services           []*corev1.Service
 	Vpcs               []*fabricv1.Vpc
-	RouterLBRules      []*fabricv1.RouterLBRule
-	LoadBalancers      []*fabricv1.LoadBalancer
-	OvnEips            []*fabricv1.OvnEip
-	OvnDnatRules       []*fabricv1.OvnDnatRule
-	OvnFipRules        []*fabricv1.OvnFip
-	OvnSnatRules       []*fabricv1.OvnSnatRule
 	DNSZones           []*fabricv1.DNSZone
 }
 
@@ -172,57 +166,9 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 			return nil, err
 		}
 	}
-	for _, rlr := range opts.RouterLBRules {
-		_, err := fabricClient.FabricV1().RouterLBRules().Create(
-			context.Background(), rlr, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, lb := range opts.LoadBalancers {
-		_, err := fabricClient.FabricV1().LoadBalancers().Create(
-			context.Background(), lb, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
 	for _, zone := range opts.DNSZones {
 		_, err := fabricClient.FabricV1().DNSZones().Create(
 			context.Background(), zone, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, eip := range opts.OvnEips {
-		_, err := fabricClient.FabricV1().OvnEips().Create(
-			context.Background(), eip, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, dnat := range opts.OvnDnatRules {
-		_, err := fabricClient.FabricV1().OvnDnatRules().Create(
-			context.Background(), dnat, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, fip := range opts.OvnFipRules {
-		_, err := fabricClient.FabricV1().OvnFips().Create(
-			context.Background(), fip, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, snat := range opts.OvnSnatRules {
-		_, err := fabricClient.FabricV1().OvnSnatRules().Create(
-			context.Background(), snat, metav1.CreateOptions{},
 		)
 		if err != nil {
 			return nil, err
@@ -263,15 +209,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	vlanInformer := fabricInformerFactory.Fabric().V1().Vlans()
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	ippoolInformer := fabricInformerFactory.Fabric().V1().IPPools()
-	routerLBRuleInformer := fabricInformerFactory.Fabric().V1().RouterLBRules()
-	loadBalancerInformer := fabricInformerFactory.Fabric().V1().LoadBalancers()
-	switchLBRuleInformer := fabricInformerFactory.Fabric().V1().SwitchLBRules()
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
-	vipInformer := fabricInformerFactory.Fabric().V1().Vips()
-	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
-	ovnDnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnDnatRules()
-	ovnFipInformer := fabricInformerFactory.Fabric().V1().OvnFips()
-	ovnSnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnSnatRules()
 
 	fakeInformers := &fakeControllerInformers{
 		vpcInformer:       vpcInformer,
@@ -304,26 +242,11 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		ipSynced:                alwaysReady,
 		vlansLister:             vlanInformer.Lister(),
 		providerNetworksLister:  providerNetworkInformer.Lister(),
-		routerLBRuleLister:      routerLBRuleInformer.Lister(),
-		routerLBRuleSynced:      alwaysReady,
-		loadBalancerLister:      loadBalancerInformer.Lister(),
-		loadBalancerSynced:      alwaysReady,
-		switchLBRuleLister:      switchLBRuleInformer.Lister(),
-		switchLBRuleSynced:      alwaysReady,
 		dnsZoneLister:           dnsZoneInformer.Lister(),
 		dnsZoneSynced:           alwaysReady,
 		dnsZoneKeyMutex:         keymutex.NewHashed(0),
 		addOrUpdateDNSZoneQueue: newTypedRateLimitingQueue[string]("AddOrUpdateDNSZone", nil),
 		delDNSZoneQueue:         newTypedRateLimitingQueue[string]("DeleteDNSZone", nil),
-		virtualIpsLister:        vipInformer.Lister(),
-		ovnEipsLister:           ovnEipInformer.Lister(),
-		ovnEipSynced:            alwaysReady,
-		ovnDnatRulesLister:      ovnDnatRuleInformer.Lister(),
-		ovnDnatRuleSynced:       alwaysReady,
-		ovnFipsLister:           ovnFipInformer.Lister(),
-		ovnFipSynced:            alwaysReady,
-		ovnSnatRulesLister:      ovnSnatRuleInformer.Lister(),
-		ovnSnatRuleSynced:       alwaysReady,
 		netAttachLister:         nadInformer.Lister(),
 		netAttachSynced:         alwaysReady,
 		OVNNbClient:             mockOvnClient,

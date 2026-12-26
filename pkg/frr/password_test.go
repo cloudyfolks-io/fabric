@@ -39,8 +39,6 @@ func secretController(t *testing.T, conf *fabricv1.BgpConf, objects ...runtime.O
 		nodeLister:    listerv1.NewNodeLister(indexer(node)),
 		bgpConfLister: fabriclister.NewBgpConfLister(indexer(conf)),
 		vpcLister:     fabriclister.NewVpcLister(indexer()),
-		ovnEipLister:  fabriclister.NewOvnEipLister(indexer()),
-		subnetLister:  fabriclister.NewSubnetLister(indexer()),
 		// no ExternalNetwork announces anything here
 		externalNetworks: &informertest.FakeInformers{},
 	}

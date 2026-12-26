@@ -93,7 +93,7 @@ func TestGCKeepsOwnedRows(t *testing.T) {
 		rows = append(rows, lrp, policy, nodePolicy, lsp,
 			&ovnnb.LogicalSwitch{Name: name, ExternalIDs: ids(owned)},
 			&ovnnb.LogicalRouter{Name: name, ExternalIDs: ids(owned)},
-			&ovnnb.LoadBalancer{Name: name, ExternalIDs: ids(owned)},
+			&ovnnb.LoadBalancer{Name: "vpc-" + name + "-tcp-load", ExternalIDs: ids(owned)},
 			&ovnnb.AddressSet{Name: "as_" + name, ExternalIDs: ids(owned, sgKey, "gone")},
 			&ovnnb.PortGroup{Name: "sg_" + name, ExternalIDs: ids(owned, sgKey, "gone")},
 			&ovnnb.PortGroup{Name: "np_" + name, ExternalIDs: ids(owned, networkPolicyKey, "ns/"+name)},
@@ -121,7 +121,7 @@ func TestGCKeepsOwnedRows(t *testing.T) {
 	require.Equal(t, []string{"owned"}, rowNames(t, nb, func(r ovnnb.LogicalSwitchPort) string { return r.Name }))
 	require.Equal(t, []string{"node-switch", "owned"}, rowNames(t, nb, func(r ovnnb.LogicalSwitch) string { return r.Name }))
 	require.Equal(t, []string{util.DefaultVpc, "owned"}, rowNames(t, nb, func(r ovnnb.LogicalRouter) string { return r.Name }))
-	require.Equal(t, []string{"owned"}, rowNames(t, nb, func(r ovnnb.LoadBalancer) string { return r.Name }))
+	require.Equal(t, []string{"vpc-owned-tcp-load"}, rowNames(t, nb, func(r ovnnb.LoadBalancer) string { return r.Name }))
 	require.Equal(t, []string{"as_owned"}, rowNames(t, nb, func(r ovnnb.AddressSet) string { return r.Name }))
 	require.Equal(t, []string{"np_owned", "sg_owned"}, rowNames(t, nb, func(r ovnnb.PortGroup) string { return r.Name }))
 
@@ -134,11 +134,11 @@ func TestGCKeepsOwnedLoadBalancersWithLB(t *testing.T) {
 	c, nb := gcController(t)
 	c.config.EnableLb = true
 	transact(t, nb,
-		&ovnnb.LoadBalancer{Name: "owned", ExternalIDs: ids(true)},
-		&ovnnb.LoadBalancer{Name: "stray", ExternalIDs: ids(false)},
+		&ovnnb.LoadBalancer{Name: "vpc-owned-tcp-load", ExternalIDs: ids(true)},
+		&ovnnb.LoadBalancer{Name: "vpc-stray-tcp-load", ExternalIDs: ids(false)},
 	)
 	require.NoError(t, c.gcLoadBalancer())
-	require.Equal(t, []string{"owned"}, rowNames(t, nb, func(r ovnnb.LoadBalancer) string { return r.Name }))
+	require.Equal(t, []string{"vpc-owned-tcp-load"}, rowNames(t, nb, func(r ovnnb.LoadBalancer) string { return r.Name }))
 }
 
 func TestACLCleanupKeepsOwnedRows(t *testing.T) {

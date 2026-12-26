@@ -70,17 +70,30 @@ func PortVIPs(ctx context.Context, c client.Reader, pod *corev1.Pod) (map[string
 // Programmed returns the addresses whose virtual port has the port of a pod as a parent. It
 // says what a pod holds while its PrivateIPs cannot be read, or nothing may change. isVip
 // names the ports that an earlier release made, which no PrivateIP has taken yet.
-func Programmed(nb ovs.NbClient, pool, port string, isVip func(string) bool) ([]string, error) {
+func Programmed(nb ovs.NbClient, pool, port string, isVip func(string) (bool, error)) ([]string, error) {
 	ports, err := nb.ListLogicalSwitchPorts(false, map[string]string{switchKey: pool}, func(lsp *ovnnb.LogicalSwitchPort) bool {
-		_, ok := ownerOf(lsp)
-		return lsp.Type == "virtual" && (ok || isVip(lsp.Name)) && slices.Contains(splitList(lsp.Options[parentsKey]), port)
+		return lsp.Type == "virtual" && slices.Contains(splitList(lsp.Options[parentsKey]), port)
 	})
+	if err != nil {
+		return nil, err
+	}
 	var out []string
 	for _, lsp := range ports {
+		if _, owned := ownerOf(&lsp); !owned {
+			// A legacy object can require an API read. Keep it outside
+			// the OVN cache predicate and never return a partial set.
+			ok, err := isVip(lsp.Name)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
 		out = append(out, lsp.Options[virtualIP])
 	}
 	slices.Sort(out)
-	return out, err
+	return out, nil
 }
 
 // poolOf is the name of the record of the Subnet of pip, empty while there is none.

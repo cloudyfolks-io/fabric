@@ -217,19 +217,3 @@ func (c *Controller) checkNetworkAnnouncePath(network *netv1.ExternalNetwork, vp
 	}
 	return reasonOvnLbSvcExternalNetworkNotReady, msg, nil
 }
-
-func (c *Controller) bgpNetworkOnSubnet(ctx context.Context, subnet string) (*netv1.ExternalNetwork, error) {
-	if !c.ovnLbSvcEnabled() {
-		return nil, nil
-	}
-	networks, err := addressNetworks(ctx, c.externalNetworks)
-	if err != nil {
-		return nil, err
-	}
-	for _, network := range networks {
-		if announceMode(network) == netv1.AnnounceBGP && network.Status.OVNName == subnet {
-			return network, nil
-		}
-	}
-	return nil, nil
-}

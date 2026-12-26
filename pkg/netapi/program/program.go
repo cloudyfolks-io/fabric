@@ -34,6 +34,7 @@ import (
 // database is what the programmer needs of the client of the northbound database.
 type database interface {
 	List(ctx context.Context, result any) error
+	GetLogicalRouterPort(string, bool) (*ovnnb.LogicalRouterPort, error)
 	Create(models ...model.Model) ([]ovsdb.Operation, error)
 	Where(models ...model.Model) client.ConditionalAPI
 	Transact(method string, operations []ovsdb.Operation) error
@@ -285,6 +286,25 @@ func findNAT(s *state, router *ovnnb.LogicalRouter, o netapi.Owner, want netapi.
 	return retarget, nil
 }
 
+func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Owner, external string) (string, error) {
+	// RouterPorts creates a gateway's own router directly in OVN. It has no Vpc
+	// record, and its external leg can be a transit network outside the NAT pool.
+	if router.ExternalIDs[netapi.OwnerKey] == owner.Value(netapi.WriterRouterPorts) {
+		port, err := p.db.GetLogicalRouterPort(router.Name+"-"+external, false)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Contains(router.Ports, port.UUID) {
+			return "", fmt.Errorf("port %s is not attached to router %s", port.Name, router.Name)
+		}
+		return port.UUID, nil
+	}
+	if p.gatewayPort == nil {
+		return "", nil
+	}
+	return p.gatewayPort(router.Name, external)
+}
+
 func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted []netapi.NAT) error {
 	taken := map[string]bool{}
 	seen := map[netapi.NAT]bool{}
@@ -297,12 +317,9 @@ func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted []neta
 		if !ok {
 			return fmt.Errorf("no logical router %s", want.Router)
 		}
-		gatewayPort := ""
-		if p.gatewayPort != nil {
-			var err error
-			if gatewayPort, err = p.gatewayPort(want.Router, want.ExternalNetwork); err != nil {
-				return fmt.Errorf("gateway port of router %s to %s: %w", want.Router, want.ExternalNetwork, err)
-			}
+		gatewayPort, err := p.natGatewayPort(router, o, want.ExternalNetwork)
+		if err != nil {
+			return fmt.Errorf("gateway port of router %s to %s: %w", want.Router, want.ExternalNetwork, err)
 		}
 		row, err := findNAT(s, router, o, want, wanted, taken)
 		if err != nil {

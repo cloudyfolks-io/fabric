@@ -7,7 +7,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
-	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -16,7 +15,6 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
-	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
 )
 
@@ -29,15 +27,7 @@ var _ = framework.SerialDescribe("[group:network] router ports", func() {
 	framework.ConformanceIt("should give a router an external port that keeps its address in the Vpc", func() {
 		subnet := routerPortsSubnet()
 
-		nodes, err := e2enode.GetReadySchedulableNodes(context.Background(), f.ClientSet)
-		framework.ExpectNoError(err)
-		gateway := nodes.Items[0].Name
-		ginkgo.By("Making " + gateway + " an external gateway node")
-		framework.ExpectNoError(util.PatchLabels(f.ClientSet.CoreV1().Nodes(), gateway, util.KVPatch{util.ExGatewayLabel: "true"}))
-		ginkgo.DeferCleanup(func() {
-			framework.ExpectNoError(util.PatchLabels(f.ClientSet.CoreV1().Nodes(), gateway, util.KVPatch{util.ExGatewayLabel: nil}))
-		})
-
+		_ = recordAdmin(f)
 		vpcClient := f.VpcClient()
 		name := "router-ports-" + framework.RandomSuffix()
 		ginkgo.By("Creating VPC " + name + " with an external port on " + subnet)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -196,10 +195,7 @@ func portForwardOutside(ctx context.Context, f *framework.Framework, c client.Cl
 	}
 	framework.ExpectHaveLen(links, len(kindNodes))
 
-	const image = framework.AgnhostImage
-	gomega.Eventually(func() error { return exec.Command("docker", "pull", image).Run() }).
-		WithTimeout(5 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
-	container, err := docker.ContainerCreate(name, image, name, []string{"netexec", "--http-port=80"})
+	container, err := docker.ContainerCreate(name, framework.AgnhostImage, name, []string{"netexec", "--http-port=80"})
 	framework.ExpectNoError(err)
 	ginkgo.DeferCleanup(func() { framework.ExpectNoError(docker.ContainerRemove(container.ID)) })
 

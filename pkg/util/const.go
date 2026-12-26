@@ -33,7 +33,6 @@ const (
 	GatewayAnnotation         = "fabric.cloudyfolks.io/gateway"
 	IPPoolAnnotation          = "fabric.cloudyfolks.io/ip_pool"
 
-	LoadBalancerOwnerLabel       = "fabric.cloudyfolks.io/loadbalancer"
 	BgpAnnotation                = "fabric.cloudyfolks.io/bgp"
 	FipFinalizer                 = "fabric.cloudyfolks.io/fip"
 	VipAnnotation                = "fabric.cloudyfolks.io/vip"
@@ -46,12 +45,7 @@ const (
 	// fabric-frr agent of that node renders.
 	BgpRouterIDAnnotation = "fabric.cloudyfolks.io/bgp_router_id"
 
-	VpcEipAnnotation  = "fabric.cloudyfolks.io/vpc_eip"
-	VpcDnatEPortLabel = "fabric.cloudyfolks.io/vpc_dnat_eport"
-	VpcNatAnnotation  = "fabric.cloudyfolks.io/vpc_nat"
-	OvnEipTypeLabel   = "fabric.cloudyfolks.io/ovn_eip_type"
-	EipV4IpLabel      = "fabric.cloudyfolks.io/eip_v4_ip"
-	EipV6IpLabel      = "fabric.cloudyfolks.io/eip_v6_ip"
+	OvnEipTypeLabel = "fabric.cloudyfolks.io/ovn_eip_type"
 
 	RouterLBRuleVipsAnnotation = "fabric.cloudyfolks.io/router_lb_vip"
 	SwitchLBRuleVipsAnnotation = "fabric.cloudyfolks.io/switch_lb_vip"
@@ -63,7 +57,6 @@ const (
 	LoadBalancerPoolAnnotation     = "lb.fabric.cloudyfolks.io/address-pool"
 	LoadBalancerIPsAnnotation      = "lb.fabric.cloudyfolks.io/ips"
 	LoadBalancerSharedIPAnnotation = "lb.fabric.cloudyfolks.io/allow-shared-ip"
-	LoadBalancerAnnounceLabel      = "fabric.cloudyfolks.io/announce"
 	LoadBalancerServiceLabel       = "fabric.cloudyfolks.io/service"
 
 	LogicalRouterAnnotation = "fabric.cloudyfolks.io/logical_router"
@@ -264,12 +257,6 @@ const (
 	OvnEipTypeLSP = "lsp"
 	OvnEipTypeNAT = "nat"
 
-	FipUsingEip  = "fip"
-	SnatUsingEip = "snat"
-	DnatUsingEip = "dnat"
-
-	OvnFip = "ovn"
-
 	GatewayRouterPolicyPriority      = 29000
 	EgressGatewayDropPolicyPriority  = 29090
 	EgressGatewayPolicyPriority      = 29100
@@ -437,15 +424,9 @@ var (
 	KindJob         = ObjectKind[*batchv1.Job]()
 	KindCronJob     = ObjectKind[*batchv1.CronJob]()
 
-	KindIP               = ObjectKind[*fabricv1.IP]()
-	KindLoadBalancerPool = ObjectKind[*fabricv1.LoadBalancerPool]()
-	KindOvnEip           = ObjectKind[*fabricv1.OvnEip]()
-	KindOvnFip           = ObjectKind[*fabricv1.OvnFip]()
-	KindOvnDnatRule      = ObjectKind[*fabricv1.OvnDnatRule]()
-	KindOvnSnatRule      = ObjectKind[*fabricv1.OvnSnatRule]()
-	KindSubnet           = ObjectKind[*fabricv1.Subnet]()
-	KindVip              = ObjectKind[*fabricv1.Vip]()
-	KindVpc              = ObjectKind[*fabricv1.Vpc]()
+	KindIP     = ObjectKind[*fabricv1.IP]()
+	KindSubnet = ObjectKind[*fabricv1.Subnet]()
+	KindVpc    = ObjectKind[*fabricv1.Vpc]()
 
 	KindVirtualMachine                  = ObjectKind[*kubevirtv1.VirtualMachine]()
 	KindVirtualMachineInstance          = ObjectKind[*kubevirtv1.VirtualMachineInstance]()

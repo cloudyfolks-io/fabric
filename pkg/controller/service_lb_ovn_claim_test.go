@@ -13,7 +13,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
-	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -142,50 +141,6 @@ func TestServiceOnASharedServicesNetwork(t *testing.T) {
 
 		require.Empty(t, ingressIPs(f.get("web")))
 		require.Equal(t, reasonOvnLbSvcNetworkSelectionFailed, f.reason("web"))
-	})
-}
-
-func TestServiceTakesOverItsOvnEip(t *testing.T) {
-	eip := &fabricv1.OvnEip{
-		ObjectMeta: metav1.ObjectMeta{Name: "lb-uid", Labels: map[string]string{util.LoadBalancerServiceLabel: "default.web"}},
-		Spec:       fabricv1.OvnEipSpec{ExternalSubnet: "pool"},
-		Status:     fabricv1.OvnEipStatus{V4Ip: "192.0.2.10", MacAddress: "00:00:00:00:00:10"},
-	}
-	fixture := func(t *testing.T) *lbFixture {
-		f := newLbFixture(t, []*corev1.Service{servedService("web", 80, nil, "192.0.2.10")}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
-		_, err := f.c.config.FabricClient.FabricV1().OvnEips().Create(t.Context(), eip.DeepCopy(), metav1.CreateOptions{})
-		require.NoError(t, err)
-		require.Eventually(t, func() bool { _, err := f.c.ovnEipsLister.Get(eip.Name); return err == nil }, 5*time.Second, 10*time.Millisecond)
-		require.NoError(t, f.c.ipam.AddOrUpdateSubnet("pool", "192.0.2.0/24", "192.0.2.1", nil))
-		f.c.initOvnEipAddress(eip)
-		require.NotEmpty(t, f.c.ipam.GetPodAddress(eip.Name))
-		return f
-	}
-	gone := func(t *testing.T, f *lbFixture) {
-		require.Empty(t, f.c.ipam.GetPodAddress(eip.Name))
-		list, err := f.c.config.FabricClient.FabricV1().OvnEips().List(t.Context(), metav1.ListOptions{})
-		require.NoError(t, err)
-		require.Empty(t, list.Items)
-	}
-
-	t.Run("when it claims its address", func(t *testing.T) {
-		f := fixture(t)
-
-		require.NoError(t, f.sync("web"))
-
-		require.Equal(t, []string{"192.0.2.10"}, f.held("pool", "web"))
-		gone(t, f)
-	})
-
-	t.Run("when it is deleted", func(t *testing.T) {
-		f := fixture(t)
-		svc := f.get("web")
-		require.NoError(t, f.c.config.KubeClient.CoreV1().Services("default").Delete(t.Context(), "web", metav1.DeleteOptions{}))
-		require.Eventually(t, func() bool { _, err := f.c.servicesLister.Services("default").Get("web"); return err != nil }, 5*time.Second, 10*time.Millisecond)
-
-		require.NoError(t, f.c.handleDelOvnLbSvc(newOvnLbSvcRelease(svc, util.DefaultVpc)))
-
-		gone(t, f)
 	})
 }
 

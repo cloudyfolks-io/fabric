@@ -6,14 +6,10 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	e2eframework "k8s.io/kubernetes/test/e2e/framework"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
 )
@@ -23,32 +19,11 @@ const (
 	ippoolPoll    = time.Second
 )
 
-func ippoolClient() client.Client {
-	ginkgo.GinkgoHelper()
-	config, err := e2eframework.LoadConfig()
-	framework.ExpectNoError(err)
-	scheme, err := netapi.NewScheme()
-	framework.ExpectNoError(err)
-	c, err := client.New(config, client.Options{Scheme: scheme})
-	framework.ExpectNoError(err)
-	return c
-}
-
-func ippoolReady(c client.Client, obj client.Object, conditions func() []metav1.Condition) {
-	ginkgo.GinkgoHelper()
-	gomega.Eventually(func(ctx context.Context) (bool, error) {
-		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
-			return false, err
-		}
-		return meta.IsStatusConditionTrue(conditions(), netv1.ConditionReady), nil
-	}).WithTimeout(ippoolTimeout).WithPolling(ippoolPoll).Should(gomega.BeTrue())
-}
-
-var _ = ginkgo.Describe("[group:network] IPPool and IPAllocation", func() {
+var _ = framework.Describe("[group:network] IPPool and IPAllocation", func() {
 	f := framework.NewDefaultFramework("ippool")
 
 	ginkgo.It("gives a pod an address of its pool and shows it as long as the pod has it", func(ctx context.Context) {
-		c := ippoolClient()
+		c := framework.NewNetClient()
 		ns := f.Namespace.Name
 		network := &netv1.Network{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "net"},
@@ -62,24 +37,16 @@ var _ = ginkgo.Describe("[group:network] IPPool and IPAllocation", func() {
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "pool"},
 			Spec:       netv1.IPPoolSpec{SubnetRef: netv1.LocalRef{Name: subnet.Name}, IPs: []string{"10.77.1.100"}},
 		}
-		framework.ExpectNoError(c.Create(ctx, network))
-		ginkgo.DeferCleanup(func(ctx context.Context) {
-			gomega.Eventually(func() bool {
-				for _, obj := range []client.Object{pool, subnet, network} {
-					if err := c.Delete(ctx, obj); !apierrors.IsNotFound(err) {
-						return false
-					}
-				}
-				return true
-			}).WithTimeout(ippoolTimeout).WithPolling(ippoolPoll).Should(gomega.BeTrue())
-		})
-		framework.ExpectNoError(c.Create(ctx, subnet))
-		framework.ExpectNoError(c.Create(ctx, pool))
-		ippoolReady(c, subnet, func() []metav1.Condition { return subnet.Status.Conditions })
-		ippoolReady(c, pool, func() []metav1.Condition { return pool.Status.Conditions })
+		for _, obj := range []client.Object{network, subnet, pool} {
+			framework.ExpectNoError(c.Create(ctx, obj))
+			ginkgo.DeferCleanup(func() { framework.DeleteNetSync(c, obj) })
+		}
+		framework.WaitNetReady(c, subnet, &subnet.Status.Status)
+		framework.WaitNetReady(c, pool, &pool.Status.Status)
 
 		ginkgo.By("Creating a pod that names the pool")
 		pod := framework.MakePod(ns, "pod", nil, map[string]string{util.IPPoolAnnotation: pool.Name}, framework.PauseImage, nil, nil)
+		ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync(pod.Name) })
 		pod = f.PodClient().CreateSync(pod)
 		framework.ExpectEqual(pod.Annotations[util.IPAddressAnnotation], "10.77.1.100")
 

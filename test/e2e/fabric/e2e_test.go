@@ -19,11 +19,9 @@ import (
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/node"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/pod"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/qos"
-	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/router_lb_rule"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/service"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/service_cidr"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/subnet"
-	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/switch_lb_rule"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/fabric/underlay"
 )
 

@@ -29,7 +29,7 @@ import (
 // The public ExternalNetwork is untagged on a docker network of its own, the shared
 // services network is a VLAN on it, and a container on the docker network is the
 // internet. It answers on the blocked port too.
-var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, ginkgo.Ordered, func() {
+var _ = framework.SerialDescribe("[group:network] EgressGateway", func() {
 	f := framework.NewDefaultFramework("egress-gateway")
 
 	var (
@@ -60,10 +60,7 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 
 	ginkgo.AfterEach(func() {
 		for _, obj := range slices.Backward(created) {
-			framework.ExpectNoError(client.IgnoreNotFound(api.Delete(context.Background(), obj)))
-			gomega.Eventually(func() error {
-				return api.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)
-			}, 2*time.Minute, time.Second).ShouldNot(gomega.Succeed())
+			framework.DeleteNetSync(api, obj)
 		}
 		created = nil
 		if peerID != "" {
@@ -84,9 +81,12 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 		netID = outside.ID
 		subnet, gateway, err := egressRange(outside)
 		framework.ExpectNoError(err)
-		// Docker hands out the low addresses, the test the high ones.
-		pool = []string{egressOffset(subnet, 1000).String(), egressOffset(subnet, 1001).String()}
-		own := egressOffset(subnet, 1002).String()
+		// Leave room for Docker and the router ports that take the first free IPs.
+		last, err := util.LastIP(subnet.String())
+		framework.ExpectNoError(err)
+		top := netip.MustParseAddr(last)
+		pool = []string{top.String(), top.Prev().String()}
+		own := top.Prev().Prev().String()
 
 		info, err := docker.ContainerCreate("egress-peer-"+suffix, framework.AgnhostImage, outside.Name, []string{
 			"netexec", "--http-port=8080", "--udp-port=8081",
@@ -110,7 +110,7 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 			ProviderNetworkRef: &netv1.LocalRef{Name: provider},
 			CIDRs:              []string{subnet.String()},
 			Gateways:           []string{gateway.String()},
-			ExcludeIPs:         []string{fmt.Sprintf("%s..%s", egressOffset(subnet, 1), egressOffset(subnet, 999))},
+			ExcludeIPs:         []string{fmt.Sprintf("%s..%s", egressOffset(subnet, 1), egressOffset(subnet, 63))},
 		}})
 		create(&netv1.ExternalNetwork{ObjectMeta: metav1.ObjectMeta{Name: shared}, Spec: netv1.ExternalNetworkSpec{
 			ProviderNetworkRef: &netv1.LocalRef{Name: provider},
@@ -145,7 +145,7 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 			}})
 			pod := framework.MakePod(ns.Name, "client", nil, map[string]string{util.LogicalSwitchAnnotation: ns.Name + "/sub"},
 				framework.AgnhostImage, nil, []string{"pause"})
-			f.PodClientNS(ns.Name).CreateSync(pod)
+			created = append(created, f.PodClientNS(ns.Name).CreateSync(pod))
 			return ns.Name
 		}
 		first := workload("first", netv1.InternetAccessShared)

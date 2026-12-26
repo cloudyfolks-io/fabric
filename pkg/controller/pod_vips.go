@@ -15,9 +15,9 @@ import (
 // portVIPsFor are the addresses of the PrivateIPs that the pod holds, keyed like
 // the result of getVirtualIPs. In dry run, and while the PrivateIPs cannot be read,
 // they are those that are programmed: a rewrite of port security must not take them.
-func (c *Controller) portVIPsFor(pod *v1.Pod, podNets []*fabricNet) map[string][]string {
+func (c *Controller) portVIPsFor(pod *v1.Pod, podNets []*fabricNet) (map[string][]string, error) {
 	if c.publicAPI.reader == nil {
-		return nil
+		return nil, nil
 	}
 	var held map[string][]string
 	read := !c.publicAPI.config().DryRun
@@ -35,18 +35,18 @@ func (c *Controller) portVIPsFor(pod *v1.Pod, podNets []*fabricNet) map[string][
 			port := ovs.PodNameToPortName(c.getNameByPod(pod), pod.Namespace, podNet.ProviderName)
 			var err error
 			if ips, err = privateip.Programmed(c.OVNNbClient, podNet.Subnet.Name, port, c.isVipPort); err != nil {
-				klog.Errorf("list the virtual ports of switch %s: %v", podNet.Subnet.Name, err)
+				return nil, fmt.Errorf("list the virtual ports of switch %s: %w", podNet.Subnet.Name, err)
 			}
 		}
 		if len(ips) != 0 {
 			out[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)] = ips
 		}
 	}
-	return out
+	return out, nil
 }
 
 // isVipPort says whether a switch port is the virtual port of a Vip.
-func (c *Controller) isVipPort(port string) bool {
-	_, err := c.virtualIpsLister.Get(strings.TrimSuffix(strings.TrimPrefix(port, "vip:"), ":ipv6"))
-	return err == nil
+func (c *Controller) isVipPort(port string) (bool, error) {
+	vip, err := c.existingVip(strings.TrimSuffix(strings.TrimPrefix(port, "vip:"), ":ipv6"))
+	return vip != nil, err
 }

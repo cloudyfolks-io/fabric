@@ -707,7 +707,11 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 			securityKey := fmt.Sprintf(util.PortSecurityAnnotationTemplate, podNet.ProviderName)
 			portSecurity := pod.Annotations[securityKey] == "true" || admitted[securityKey] == "true"
 
-			vips := c.getVirtualIPs(pod, []*fabricNet{podNet})[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
+			byNetwork, err := c.getVirtualIPs(pod, []*fabricNet{podNet})
+			if err != nil {
+				return nil, err
+			}
+			vips := byNetwork[fmt.Sprintf("%s.%s", podNet.Subnet.Name, podNet.ProviderName)]
 			for ip := range strings.SplitSeq(vips, ",") {
 				if ip != "" && net.ParseIP(ip) == nil {
 					klog.Errorf("invalid vip address '%s' for pod %s", ip, name)
@@ -1442,7 +1446,10 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		return err
 	}
 
-	vipsMap := c.getVirtualIPs(pod, podNets)
+	vipsMap, err := c.getVirtualIPs(pod, podNets)
+	if err != nil {
+		return err
+	}
 	updatedPodNets := make([]*fabricNet, 0, len(podNets))
 	var refusals []error
 
@@ -3067,7 +3074,7 @@ func getPodType(pod *v1.Pod) string {
 	return ""
 }
 
-func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) map[string]string {
+func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) (map[string]string, error) {
 	vipsListMap := make(map[string][]string)
 	for _, podNet := range podNets {
 		vipStr := pod.Annotations[fmt.Sprintf(util.PortVipAnnotationTemplate, podNet.ProviderName)]
@@ -3093,7 +3100,11 @@ func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) map[string
 		vipsListMap[key] = vipsList
 	}
 
-	for key, ips := range c.portVIPsFor(pod, podNets) {
+	byNetwork, err := c.portVIPsFor(pod, podNets)
+	if err != nil {
+		return nil, err
+	}
+	for key, ips := range byNetwork {
 		vipsListMap[key] = append(vipsListMap[key], ips...)
 	}
 
@@ -3101,7 +3112,7 @@ func (c *Controller) getVirtualIPs(pod *v1.Pod, podNets []*fabricNet) map[string
 	for key, vipsList := range vipsListMap {
 		vipsMap[key] = strings.Join(vipsList, ",")
 	}
-	return vipsMap
+	return vipsMap, nil
 }
 
 func perInterfaceIPAnnotationKey(nadName, nadNamespace, ifaceName string) string {

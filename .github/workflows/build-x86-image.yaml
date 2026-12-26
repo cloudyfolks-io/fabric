@@ -2674,6 +2674,7 @@ jobs:
       matrix:
         k8s-version:
           - v1.31.14
+          - v1.36.1
     steps:
       - name: Free disk space
         run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
@@ -3435,133 +3436,6 @@ jobs:
       - name: Cleanup
         run: timeout -k 10 180 sh -x dist/images/cleanup.sh
 
-  ovn-vpc-nat-gw-conformance-e2e:
-    name: OVN VPC NAT Gateway E2E
-    if: contains(fromJSON(needs.e2e-selection.outputs.executionJobIds || '[]'), 'ovn-vpc-nat-gw-conformance-e2e')
-    needs:
-      - e2e-selection
-      - build-fabric
-      - build-e2e-binaries
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Free disk space
-        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
-
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.headSHA || github.sha }}
-          persist-credentials: false
-
-      - *checkout-producer-source
-
-      - uses: actions/setup-go@v7
-        id: setup-go
-        env: *base-go-environment
-        with:
-          go-version-file: ${{ env.E2E_DIR }}/go.mod
-          check-latest: true
-          cache: false
-
-      - name: Export Go full version
-        run: echo "GO_VERSION=${{ steps.setup-go.outputs.go-version }}" >> "$GITHUB_ENV"
-
-      - *restore-e2e-binaries
-      - name: Go cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
-          restore-keys: |
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
-
-      - name: Install kind
-        uses: helm/kind-action@v1.15.2
-        with:
-          version: ${{ env.KIND_VERSION }}
-          install_only: true
-
-      - name: Download fabric image
-        uses: actions/download-artifact@v8
-        with:
-          name: fabric
-
-      - name: Load images
-        run: docker load -i fabric.tar
-
-      - name: Create kind cluster
-        run: |
-          pipx install jinjanator
-          make kind-init
-
-      - name: Install fabric
-        id: install
-        run: make kind-install
-
-      - name: Run Vip E2E
-        id: vip-e2e
-        working-directory: ${{ env.E2E_DIR }}
-        env:
-          GOWORK: 'off'
-          E2E_BRANCH: ${{ needs.e2e-selection.outputs.baseRef }}
-        run: make vip-conformance-e2e
-
-      - name: Run Ovn VPC NAT GW E2E
-        id: vpc-e2e
-        working-directory: ${{ env.E2E_DIR }}
-        env:
-          GOWORK: 'off'
-          E2E_BRANCH: ${{ needs.e2e-selection.outputs.baseRef }}
-        run: make ovn-vpc-nat-gw-conformance-e2e
-
-      - name: Collect k8s events
-        if: failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure')
-        run: |
-          kubectl get events -A -o yaml > ovn-vpc-nat-gw-conformance-e2e-events.yaml
-          tar zcf ovn-vpc-nat-gw-conformance-e2e-events.tar.gz ovn-vpc-nat-gw-conformance-e2e-events.yaml
-
-      - name: Upload k8s events
-        uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure')
-        with:
-          name: ovn-vpc-nat-gw-conformance-e2e-events
-          path: ovn-vpc-nat-gw-conformance-e2e-events.tar.gz
-
-      - name: Collect apiserver audit logs
-        if: failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure')
-        run: |
-          docker cp fabric-control-plane:/var/log/kubernetes/kube-apiserver-audit.log .
-          tar zcf ovn-vpc-nat-gw-conformance-e2e-audit-log.tar.gz kube-apiserver-audit.log
-
-      - name: Upload apiserver audit logs
-        uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure')
-        with:
-          name: ovn-vpc-nat-gw-conformance-e2e-audit-log
-          path: ovn-vpc-nat-gw-conformance-e2e-audit-log.tar.gz
-
-
-      - name: Check fabric pod restarts
-        id: check-restarts
-        if: ${{ success() || (failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure')) }}
-        run: make check-fabric-pod-restarts
-
-      - name: kubectl ko log
-        if: failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
-        run: |
-          make kubectl-ko-log
-          mv kubectl-ko-log.tar.gz ovn-vpc-nat-gw-conformance-e2e-ko-log.tar.gz
-
-      - name: upload kubectl ko log
-        uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.vip-e2e.conclusion == 'failure' || steps.vpc-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
-        with:
-          name: ovn-vpc-nat-gw-conformance-e2e-ko-log
-          path: ovn-vpc-nat-gw-conformance-e2e-ko-log.tar.gz
-
   fabric-ipsec-e2e:
     name: OVN IPSEC E2E
     if: contains(fromJSON(needs.e2e-selection.outputs.executionJobIds || '[]'), 'fabric-ipsec-e2e')
@@ -4023,124 +3897,6 @@ jobs:
           name: fabric-underlay-metallb-${{ matrix.ip-family }}-e2e-ko-log
           path: fabric-underlay-metallb-${{ matrix.ip-family }}-e2e-ko-log.tar.gz
 
-  router-lb-rule-e2e:
-    name: Router LB Rule E2E
-    if: contains(fromJSON(needs.e2e-selection.outputs.executionJobIds || '[]'), 'router-lb-rule-e2e')
-    needs:
-      - e2e-selection
-      - build-fabric
-      - build-e2e-binaries
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Free disk space
-        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup >/dev/null 2>&1 &
-
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.headSHA || github.sha }}
-          persist-credentials: false
-
-      - *checkout-producer-source
-
-      - uses: actions/setup-go@v7
-        id: setup-go
-        env: *base-go-environment
-        with:
-          go-version-file: ${{ env.E2E_DIR }}/go.mod
-          check-latest: true
-          cache: false
-
-      - name: Export Go full version
-        run: echo "GO_VERSION=${{ steps.setup-go.outputs.go-version }}" >> "$GITHUB_ENV"
-
-      - *restore-e2e-binaries
-      - name: Go cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-${{ hashFiles(format('{0}/**/go.sum', env.E2E_DIR)) }}
-          restore-keys: |
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.ref_name }}-
-            ${{ runner.os }}-e2e-go-${{ env.GO_VERSION }}-x86-${{ github.base_ref }}-
-
-      - name: Install kind
-        uses: helm/kind-action@v1.15.2
-        with:
-          version: ${{ env.KIND_VERSION }}
-          install_only: true
-
-      - name: Download fabric image
-        uses: actions/download-artifact@v8
-        with:
-          name: fabric
-
-      - name: Load images
-        run: docker load -i fabric.tar
-
-      - name: Create kind cluster
-        run: |
-          pipx install jinjanator
-          make kind-init
-
-      - name: Install fabric
-        id: install
-        run: make kind-install
-
-      - name: Run Router LB Rule E2E
-        id: rlr-e2e
-        working-directory: ${{ env.E2E_DIR }}
-        env:
-          GOWORK: 'off'
-          E2E_BRANCH: ${{ needs.e2e-selection.outputs.baseRef }}
-        run: make fabric-rlr-e2e
-
-      - name: Collect k8s events
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
-        run: |
-          kubectl get events -A -o yaml > router-lb-rule-e2e-events.yaml
-          tar zcf router-lb-rule-e2e-events.tar.gz router-lb-rule-e2e-events.yaml
-
-      - name: Upload k8s events
-        uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
-        with:
-          name: router-lb-rule-e2e-events
-          path: router-lb-rule-e2e-events.tar.gz
-
-      - name: Collect apiserver audit logs
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
-        run: |
-          docker cp fabric-control-plane:/var/log/kubernetes/kube-apiserver-audit.log .
-          tar zcf router-lb-rule-e2e-audit-log.tar.gz kube-apiserver-audit.log
-
-      - name: Upload apiserver audit logs
-        uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
-        with:
-          name: router-lb-rule-e2e-audit-log
-          path: router-lb-rule-e2e-audit-log.tar.gz
-
-      - name: Check fabric pod restarts
-        id: check-restarts
-        if: ${{ success() || (failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')) }}
-        run: make check-fabric-pod-restarts
-
-      - name: kubectl ko log
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
-        run: |
-          make kubectl-ko-log
-          mv kubectl-ko-log.tar.gz router-lb-rule-e2e-ko-log.tar.gz
-
-      - name: upload kubectl ko log
-        uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
-        with:
-          name: router-lb-rule-e2e-ko-log
-          path: router-lb-rule-e2e-ko-log.tar.gz
-
   dns-zone-e2e:
     name: DNS Zone E2E
     if: contains(fromJSON(needs.e2e-selection.outputs.executionJobIds || '[]'), 'dns-zone-e2e')
@@ -4208,7 +3964,7 @@ jobs:
         run: make kind-install
 
       - name: Run DNS Zone E2E
-        id: rlr-e2e
+        id: dns-zone-e2e
         working-directory: ${{ env.E2E_DIR }}
         env:
           GOWORK: 'off'
@@ -4216,45 +3972,45 @@ jobs:
         run: make fabric-dns-zone-e2e
 
       - name: Collect k8s events
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
+        if: failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure')
         run: |
           kubectl get events -A -o yaml > dns-zone-e2e-events.yaml
           tar zcf dns-zone-e2e-events.tar.gz dns-zone-e2e-events.yaml
 
       - name: Upload k8s events
         uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
+        if: failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure')
         with:
           name: dns-zone-e2e-events
           path: dns-zone-e2e-events.tar.gz
 
       - name: Collect apiserver audit logs
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
+        if: failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure')
         run: |
           docker cp fabric-control-plane:/var/log/kubernetes/kube-apiserver-audit.log .
           tar zcf dns-zone-e2e-audit-log.tar.gz kube-apiserver-audit.log
 
       - name: Upload apiserver audit logs
         uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')
+        if: failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure')
         with:
           name: dns-zone-e2e-audit-log
           path: dns-zone-e2e-audit-log.tar.gz
 
       - name: Check fabric pod restarts
         id: check-restarts
-        if: ${{ success() || (failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure')) }}
+        if: ${{ success() || (failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure')) }}
         run: make check-fabric-pod-restarts
 
       - name: kubectl ko log
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
+        if: failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
         run: |
           make kubectl-ko-log
           mv kubectl-ko-log.tar.gz dns-zone-e2e-ko-log.tar.gz
 
       - name: upload kubectl ko log
         uses: actions/upload-artifact@v7
-        if: failure() && (steps.install.conclusion == 'failure' || steps.rlr-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
+        if: failure() && (steps.install.conclusion == 'failure' || steps.dns-zone-e2e.conclusion == 'failure' || steps.check-restarts.conclusion == 'failure')
         with:
           name: dns-zone-e2e-ko-log
           path: dns-zone-e2e-ko-log.tar.gz
@@ -4410,9 +4166,7 @@ jobs:
       - no-np-test
       - no-ovn-lb-test
       - non-primary-cni-e2e
-      - ovn-vpc-nat-gw-conformance-e2e
       - dns-zone-e2e
-      - router-lb-rule-e2e
       - underlay-logical-gateway-installation-test
       - vpc-dynamic-routing-e2e
       - webhook-e2e

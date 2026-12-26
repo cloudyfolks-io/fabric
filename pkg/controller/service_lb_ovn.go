@@ -319,20 +319,6 @@ func vpcAdvertisesLoadBalancerVips(vpc *fabricv1.Vpc) bool {
 	return dr.IsEnabled() && slices.Contains(dr.Redistribute, fabricv1.RedistributeLB)
 }
 
-func (c *Controller) checkEipAnnouncePath(eip *fabricv1.OvnEip, vpcName string) string {
-	if vpc, err := c.vpcsLister.Get(vpcName); err == nil && vpcAdvertisesLoadBalancerVips(vpc) {
-		return ""
-	}
-	network, err := c.bgpNetworkOnSubnet(context.Background(), eip.Spec.ExternalSubnet)
-	if err != nil {
-		return err.Error()
-	}
-	if network != nil {
-		return c.checkBgpAnnouncePath(network.Name, vpcName)
-	}
-	return c.checkLrpAnnouncePath(vpcName, eip.Spec.ExternalSubnet)
-}
-
 func (c *Controller) checkBgpAnnouncePath(network, vpcName string) string {
 	vpc, err := c.vpcsLister.Get(vpcName)
 	if err != nil {
@@ -340,19 +326,6 @@ func (c *Controller) checkBgpAnnouncePath(network, vpcName string) string {
 	}
 	if !vpcAdvertisesLoadBalancerVips(vpc) {
 		return fmt.Sprintf("vpc %s does not advertise loadbalancer vips: enable dynamicRouting and add lb to redistribute", vpcName)
-	}
-	return ""
-}
-
-func (c *Controller) checkLrpAnnouncePath(vpcName, subnet string) string {
-	if vpc, err := c.vpcsLister.Get(vpcName); err == nil {
-		if _, ok := vpcExternalPort(vpc, subnet); ok {
-			return ""
-		}
-	}
-	lrpEip, err := c.ovnEipsLister.Get(fmt.Sprintf("%s-%s", vpcName, subnet))
-	if err != nil || !lrpEip.Status.Ready || lrpEip.Spec.Type != util.OvnEipTypeLRP {
-		return fmt.Sprintf("vpc %s has no ready LRP on external subnet %s: ensure the subnet is in the vpc external subnets", vpcName, subnet)
 	}
 	return ""
 }
@@ -578,11 +551,15 @@ func (c *Controller) detachVpcLBsFromRouterIfUnused(vpcName, excludeKey string, 
 	if vpcLBNames == nil || vpcLBNames.Len() == 0 || c.hasOvnLbSvcInVpc(vpcName, excludeKey) {
 		return nil
 	}
-	rlrs, err := c.routerLBRuleLister.List(labels.Everything())
+	// The headless Service of an old RouterLBRule keeps its address on these rows.
+	svcs, err := c.servicesLister.List(labels.Everything())
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(rlrs, func(r *fabricv1.RouterLBRule) bool { return r.Spec.Vpc == vpcName }) {
+	if slices.ContainsFunc(svcs, func(svc *corev1.Service) bool {
+		return svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" && c.ovnLbSvcVpc(svc) == vpcName &&
+			cache.MetaObjectToName(svc).String() != excludeKey
+	}) {
 		return nil
 	}
 	klog.Infof("detach LBs from router %s after last ovn lb service released", vpcName)
