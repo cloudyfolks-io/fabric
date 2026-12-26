@@ -29,7 +29,7 @@ import (
 // The public ExternalNetwork is untagged on a docker network of its own, the shared
 // services network is a VLAN on it, and a container on the docker network is the
 // internet. It answers on the blocked port too.
-var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, ginkgo.Ordered, func() {
+var _ = framework.SerialDescribe("[group:network] EgressGateway", func() {
 	f := framework.NewDefaultFramework("egress-gateway")
 
 	var (
@@ -60,10 +60,7 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 
 	ginkgo.AfterEach(func() {
 		for _, obj := range slices.Backward(created) {
-			framework.ExpectNoError(client.IgnoreNotFound(api.Delete(context.Background(), obj)))
-			gomega.Eventually(func() error {
-				return api.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)
-			}, 2*time.Minute, time.Second).ShouldNot(gomega.Succeed())
+			framework.DeleteNetSync(api, obj)
 		}
 		created = nil
 		if peerID != "" {
@@ -145,7 +142,7 @@ var _ = ginkgo.Describe("[group:network-api] EgressGateway", ginkgo.Serial, gink
 			}})
 			pod := framework.MakePod(ns.Name, "client", nil, map[string]string{util.LogicalSwitchAnnotation: ns.Name + "/sub"},
 				framework.AgnhostImage, nil, []string{"pause"})
-			f.PodClientNS(ns.Name).CreateSync(pod)
+			created = append(created, f.PodClientNS(ns.Name).CreateSync(pod))
 			return ns.Name
 		}
 		first := workload("first", netv1.InternetAccessShared)

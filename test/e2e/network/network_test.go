@@ -26,7 +26,7 @@ const (
 	networkSpecPeer    = "10.0.1.50"
 )
 
-var _ = ginkgo.Describe("[group:network] Network", func() {
+var _ = framework.Describe("[group:network] Network", func() {
 	f := framework.NewDefaultFramework("netapi-network")
 
 	ginkgo.It("keeps two Networks with the same CIDR apart", func(ctx context.Context) {

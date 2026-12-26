@@ -1,62 +1,50 @@
 package network
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
 )
 
-var _ = ginkgo.Describe("[network] health check source", func() {
-	f := framework.NewDefaultFramework("network-vip")
+var _ = framework.Describe("[group:network] health check source", func() {
+	f := framework.NewDefaultFramework("network-health-check")
 
-	ginkgo.It("probes a Service from an address recorded on the Subnet, the engine chose", func(_ context.Context) {
+	ginkgo.It("probes a Service backend from the address recorded on its Subnet", func() {
 		ns := f.Namespace.Name
-		e2ekubectl.RunKubectlOrDieInput(ns, fmt.Sprintf(`apiVersion: v1
-kind: Pod
-metadata:
-  name: vip-backend
-  labels: {app: vip-backend}
-spec:
-  containers: [{name: pause, image: %q}]
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: vip-checked
-  annotations:
-    %s: 10.96.199.10
-    %s: %s
-    %s: %s
-    %s: %s
-spec:
-  clusterIP: None
-  selector: {app: vip-backend}
-  ports: [{port: 80}]
-`, framework.PauseImage,
-			util.SwitchLBRuleVipsAnnotation,
-			util.LogicalSwitchAnnotation, util.DefaultSubnet,
-			util.LogicalRouterAnnotation, util.DefaultVpc,
-			util.VpcAnnotation, util.DefaultVpc), "apply", "-f", "-")
+		labels := map[string]string{"app": "vip-backend"}
+		pod := f.PodClient().CreateSync(framework.MakePod(ns, "vip-backend", labels, nil,
+			framework.AgnhostImage, nil, []string{"netexec", "--http-port=80"}))
+		service := framework.MakeService("vip-checked", corev1.ServiceTypeClusterIP, map[string]string{
+			util.SwitchLBRuleVipsAnnotation: "10.96.199.10",
+			util.LogicalSwitchAnnotation:    util.DefaultSubnet,
+			util.LogicalRouterAnnotation:    util.DefaultVpc,
+			util.VpcAnnotation:              util.DefaultVpc,
+		}, labels, []corev1.ServicePort{{Name: "http", Port: 80}}, corev1.ServiceAffinityNone)
+		service.Spec.ClusterIP = corev1.ClusterIPNone
+		_ = f.ServiceClient().Create(service)
 
 		var source string
 		gomega.Eventually(func() string {
-			source = e2ekubectl.RunKubectlOrDie("", "get", "subnet", util.DefaultSubnet, "-o",
-				`jsonpath={.metadata.annotations.fabric\.cloudyfolks\.io/health_check_source}`)
+			record := f.SubnetClient().Get(util.DefaultSubnet)
+			source, _, _ = strings.Cut(record.Annotations[util.HealthCheckSourceAnnotation], ",")
 			return source
-		}).WithTimeout(2 * time.Minute).ShouldNot(gomega.BeEmpty())
+		}).WithTimeout(2 * time.Minute).WithPolling(time.Second).ShouldNot(gomega.BeEmpty())
 
-		gomega.Eventually(func() string {
-			out, _, err := framework.NBExec("ovn-nbctl --format=csv --data=bare --no-heading --columns=ip_port_mappings list Load_Balancer")
-			framework.ExpectNoError(err)
-			return string(out)
-		}).WithTimeout(2 * time.Minute).Should(gomega.ContainSubstring(":" + strings.Split(source, ",")[0]))
+		// Other Services share this source. Check this backend's mapping on its own row.
+		lb := f.VpcClient().Get(util.DefaultVpc).Status.TCPLoadBalancer
+		framework.ExpectNotEmpty(lb)
+		want := fmt.Sprintf(util.HealthCheckNamedVipTemplate, pod.Name+"."+ns, source)
+		gomega.Eventually(func() (string, error) {
+			out, _, err := framework.NBExec("ovn-nbctl", "--if-exists", "get", "Load_Balancer", lb,
+				fmt.Sprintf(`'ip_port_mappings:"%s"'`, pod.Status.PodIP))
+			return strings.Trim(strings.TrimSpace(string(out)), `"`), err
+		}).WithTimeout(2 * time.Minute).WithPolling(time.Second).Should(gomega.Equal(want))
 	})
 })

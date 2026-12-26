@@ -11,14 +11,11 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	"k8s.io/utils/ptr"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
 )
@@ -27,7 +24,8 @@ var _ = framework.SerialDescribe("[group:service-lb]", func() {
 	f := framework.NewDefaultFramework("service-lb")
 
 	framework.ConformanceIt("should give a loadbalancer service an address of an external network and keep it over a restart", func() {
-		externalNetwork := serviceLBExternalNetwork()
+		externalNetwork := externalNetworkSpecWaitReady(framework.NewNetClient(), externalNetworkName)
+		serviceLBAttachRouter(f, externalNetwork.Status.OVNName)
 		namespace := f.Namespace.Name
 		suffix := framework.RandomSuffix()
 		labels := map[string]string{"app": "backend-" + suffix}
@@ -44,6 +42,7 @@ var _ = framework.SerialDescribe("[group:service-lb]", func() {
 		svc := framework.MakeService("lb-"+suffix, corev1.ServiceTypeLoadBalancer,
 			map[string]string{util.LoadBalancerPoolAnnotation: externalNetwork.Name}, labels, ports, "")
 		svc.Spec.LoadBalancerClass = ptr.To(util.LoadBalancerClass)
+		ginkgo.DeferCleanup(func() { f.ServiceClient().DeleteSync(svc.Name) })
 		svc = f.ServiceClient().CreateSync(svc, func(s *corev1.Service) (bool, error) {
 			return len(s.Status.LoadBalancer.Ingress) != 0, nil
 		}, "the service has an address")
@@ -69,28 +68,35 @@ var _ = framework.SerialDescribe("[group:service-lb]", func() {
 			return i.IP == vip
 		}), "the address changed")
 		framework.WaitUntil(2*time.Second, 2*time.Minute, reaches, "the address answers after the restart")
-
-		ginkgo.By("Deleting the service")
-		f.ServiceClient().DeleteSync(svc.Name)
 	})
 })
 
-// serviceLBExternalNetwork returns an external network for addresses of the cluster, to
-// which the default VPC is attached. It skips the spec without one.
-func serviceLBExternalNetwork() netv1.ExternalNetwork {
-	config, err := k8sframework.LoadConfig()
-	framework.ExpectNoError(err)
-	scheme := runtime.NewScheme()
-	framework.ExpectNoError(netv1.AddToScheme(scheme))
-	reader, err := ctrlclient.New(config, ctrlclient.Options{Scheme: scheme})
-	framework.ExpectNoError(err)
-	list := &netv1.ExternalNetworkList{}
-	framework.ExpectNoError(reader.List(context.TODO(), list))
-	for _, network := range list.Items {
-		if network.Spec.Default && network.Status.OVNName != "" {
-			return network
-		}
+// The service advertises its L2 address through a port of the cluster router.
+// A fresh kind installation has no port on the network that the suite adds.
+func serviceLBAttachRouter(f *framework.Framework, subnet string) {
+	ginkgo.GinkgoHelper()
+	_ = recordAdmin(f)
+	vpcs := f.VpcClient()
+	before := vpcs.Get(util.DefaultVpc)
+	desired := before.DeepCopy()
+	desired.Spec.EnableExternal = true
+	if !slices.Contains(desired.Spec.ExtraExternalSubnets, subnet) {
+		desired.Spec.ExtraExternalSubnets = append(desired.Spec.ExtraExternalSubnets, subnet)
 	}
-	ginkgo.Skip("there is no default external network")
-	return netv1.ExternalNetwork{}
+	connected := func() bool {
+		return slices.ContainsFunc(vpcs.Get(util.DefaultVpc).Status.ExternalPorts, func(port fabricv1.VpcExternalPort) bool {
+			return port.Subnet == subnet && port.IP != ""
+		})
+	}
+	wasConnected := connected()
+	ginkgo.DeferCleanup(func() {
+		vpcs.Patch(desired, before)
+		framework.WaitUntil(time.Second, 2*time.Minute, func(context.Context) (bool, error) {
+			return connected() == wasConnected, nil
+		}, "the cluster router has its original ports")
+	})
+	vpcs.Patch(before, desired)
+	framework.WaitUntil(time.Second, 2*time.Minute, func(context.Context) (bool, error) {
+		return connected(), nil
+	}, "the cluster router has a port on "+subnet)
 }

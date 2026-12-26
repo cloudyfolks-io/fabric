@@ -25,7 +25,7 @@ func isolatedAnswers(f *framework.Framework, namespace, from, ip string) bool {
 	return err == nil
 }
 
-var _ = ginkgo.Describe("[group:network] isolated subnet", func() {
+var _ = framework.Describe("[group:network] isolated subnet", func() {
 	f := framework.NewDefaultFramework("isolated-subnet")
 
 	framework.ConformanceIt("should pass only the connections of its exceptions", func() {

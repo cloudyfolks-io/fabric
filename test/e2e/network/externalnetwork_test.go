@@ -52,13 +52,17 @@ func externalNetworkSpecWaitReady(c client.Client, name string) *netv1.ExternalN
 func externalNetworkSpecPod(f *framework.Framework, name, ovnName string) *corev1.Pod {
 	ginkgo.GinkgoHelper()
 
-	pod := framework.MakePrivilegedPod(f.Namespace.Name, name, nil,
+	// The physical network is reserved for platform workloads.
+	pods := f.PodClientNS(framework.FabricNamespace)
+	name += "-" + framework.RandomSuffix()
+	ginkgo.DeferCleanup(func() { pods.DeleteSync(name) })
+	pod := framework.MakePod(framework.FabricNamespace, name, nil,
 		map[string]string{util.LogicalSwitchAnnotation: ovnName},
 		framework.AgnhostImage, nil, []string{"pause"})
-	return f.PodClient().CreateSync(pod)
+	return pods.CreateSync(pod)
 }
 
-var _ = ginkgo.Describe("ExternalNetwork", func() {
+var _ = framework.Describe("[group:network] ExternalNetwork", func() {
 	f := framework.NewDefaultFramework("external-network")
 
 	var c client.Client
@@ -92,8 +96,8 @@ var _ = ginkgo.Describe("ExternalNetwork", func() {
 			framework.ExpectNoError(client.IgnoreNotFound(c.Delete(ctx, en)))
 		})
 		name := en.Name
-		externalNetworkSpecWaitReady(c, name)
-		pod := externalNetworkSpecPod(f, "on-tagged", name)
+		en = externalNetworkSpecWaitReady(c, name)
+		pod := externalNetworkSpecPod(f, "on-tagged", en.Status.OVNName)
 
 		ginkgo.By("Deleting the ExternalNetwork of a pod")
 		framework.ExpectNoError(c.Delete(ctx, en))
@@ -105,7 +109,7 @@ var _ = ginkgo.Describe("ExternalNetwork", func() {
 			g.Expect(strings.Contains(ready.Message, name)).To(gomega.BeTrue(), ready.Message)
 		}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(gomega.Succeed())
 
-		f.PodClient().DeleteSync(pod.Name)
+		f.PodClientNS(pod.Namespace).DeleteSync(pod.Name)
 		gomega.Eventually(func() bool {
 			err := c.Get(ctx, types.NamespacedName{Name: name}, &netv1.ExternalNetwork{})
 			return k8serrors.IsNotFound(err)

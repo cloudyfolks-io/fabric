@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -26,20 +25,18 @@ import (
 
 // The services network is a docker network. A container on it is the service, and
 // reachableCIDRs opens that one address.
-var _ = ginkgo.Describe("[shared services]", ginkgo.Serial, func() {
+var _ = framework.SerialDescribe("[group:network] shared services", func() {
 	f := framework.NewDefaultFramework("shared-services")
 
-	const (
-		dockerNetworkName = "fabric-shared-services"
-		serverName        = "fabric-shared-services-server"
-		externalName      = "shared-services-e2e"
-	)
+	const externalName = "shared-services-e2e"
 	var (
-		c       client.Client
-		cluster string
-		nodes   []kind.Node
-		network string
-		objects []client.Object
+		dockerNetworkName string
+		serverID          string
+		c                 client.Client
+		cluster           string
+		nodes             []kind.Node
+		network           string
+		objects           []client.Object
 	)
 
 	create := func(objs ...client.Object) {
@@ -63,7 +60,8 @@ var _ = ginkgo.Describe("[shared services]", ginkgo.Serial, func() {
 		if !ok {
 			ginkgo.Skip("the shared services network needs a kind cluster")
 		}
-		dockerNetwork, err := docker.NetworkCreate(dockerNetworkName, true, true)
+		dockerNetworkName = cluster + "-shared-services"
+		dockerNetwork, err := docker.NetworkCreate(dockerNetworkName, true, false)
 		framework.ExpectNoError(err)
 		network = dockerNetwork.ID
 		nodes, err = kind.ListNodes(cluster, "")
@@ -80,7 +78,9 @@ var _ = ginkgo.Describe("[shared services]", ginkgo.Serial, func() {
 				return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(obj), obj)), nil
 			}, fmt.Sprintf("%T %s is gone", obj, obj.GetName()))
 		}
-		_ = docker.ContainerRemove(serverName)
+		if serverID != "" {
+			framework.ExpectNoError(docker.ContainerRemove(serverID))
+		}
 		if network != "" {
 			framework.ExpectNoError(kind.NetworkDisconnect(network, nodes))
 			framework.ExpectNoError(docker.NetworkRemove(network))
@@ -89,10 +89,9 @@ var _ = ginkgo.Describe("[shared services]", ginkgo.Serial, func() {
 
 	ginkgo.It("gives each network an identity that a service sees as the source", func() {
 		ginkgo.By("Starting the service")
-		out, err := exec.Command("docker", "pull", framework.AgnhostImage).CombinedOutput()
-		framework.ExpectNoError(err, string(out))
-		server, err := docker.ContainerCreate(serverName, framework.AgnhostImage, dockerNetworkName, []string{"netexec", "--http-port=8080"})
+		server, err := docker.ContainerCreate(dockerNetworkName+"-server", framework.AgnhostImage, dockerNetworkName, []string{"netexec", "--http-port=8080"})
 		framework.ExpectNoError(err)
+		serverID = server.ID
 		serverIP := server.NetworkSettings.Networks[dockerNetworkName].IPAddress
 
 		inspect, err := docker.NetworkInspect(dockerNetworkName)
@@ -179,6 +178,7 @@ var _ = ginkgo.Describe("[shared services]", ginkgo.Serial, func() {
 
 			annotations := map[string]string{util.LogicalSwitchAnnotation: ns + "/" + n.Name}
 			pods[i] = f.PodClient().CreateSync(framework.MakePod(ns, "client-"+n.Name, nil, annotations, framework.AgnhostImage, nil, []string{"pause"}))
+			objects = append(objects, pods[i])
 		}
 		framework.ExpectNotEqual(identity[0], identity[1])
 

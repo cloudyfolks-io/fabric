@@ -22,7 +22,7 @@ func programNATRows(address string) string {
 	return strings.TrimSpace(string(out))
 }
 
-var _ = ginkgo.Describe("[network] rows of public objects", func() {
+var _ = framework.SerialDescribe("[group:network] rows of public objects", func() {
 	f := framework.NewDefaultFramework("network-program")
 
 	ginkgo.It("keeps the NAT row of an ElasticIP over a restart of fabric-controller", func(_ context.Context) {
