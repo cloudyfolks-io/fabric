@@ -19,9 +19,10 @@ cluster.
 (`network.cloudyfolks.io`) replaces them. A cluster that has such objects
 moves them with `netconvert`: `netconvert plan` writes a runbook with the order.
 
-- Convert before the new `fabric-controller` starts. It reads none of these
-  objects to program traffic, and it holds only the addresses of the router
-  ports and of the public objects.
+- Convert before the new `fabric-controller` starts. The controller reads
+  existing `Vip` objects to reserve their addresses and `OvnEip` objects to
+  recover router ports. It no longer reconciles the old rules, so other
+  addresses need their public objects before the allocator starts.
 - The controller does not delete the rows of these objects. The headless
   Services of old balancer rules keep their frontends until somebody deletes
   them.

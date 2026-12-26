@@ -41,14 +41,17 @@ func newExternalPortController(t *testing.T, vpc *fabricv1.Vpc) *fakeController 
 	return fc
 }
 
-func createLegacyLrpEip(t *testing.T, c *Controller, name, address, mac string) {
-	t.Helper()
-	eip := &unstructured.Unstructured{Object: map[string]any{
+func legacyEip(name, subnet, kind, address, mac string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": fabricv1.SchemeGroupVersion.String(),
 		"kind":       "OvnEip",
-		"metadata":   map[string]any{"name": name, "labels": map[string]any{util.OvnEipTypeLabel: util.OvnEipTypeLRP}},
-		"spec":       map[string]any{"externalSubnet": "public", "v4Ip": address, "macAddress": mac, "type": util.OvnEipTypeLRP},
+		"metadata":   map[string]any{"name": name, "labels": map[string]any{util.OvnEipTypeLabel: kind}},
+		"spec":       map[string]any{"externalSubnet": subnet, "v4Ip": address, "macAddress": mac, "type": kind},
 	}}
+}
+
+func createLegacyEip(t *testing.T, c *Controller, eip *unstructured.Unstructured) {
+	t.Helper()
 	_, err := c.config.DynamicClient.Resource(ovnEipResource).Create(t.Context(), eip, metav1.CreateOptions{})
 	require.NoError(t, err)
 }
@@ -94,7 +97,7 @@ func TestAddVpcExternalSubnetStoresTheAddressInTheVpc(t *testing.T) {
 func TestAddVpcExternalSubnetKeepsTheAddressOfAnOldEip(t *testing.T) {
 	fc := newExternalPortController(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}})
 	c := fc.fakeController
-	createLegacyLrpEip(t, c, "vpc1-public", "192.0.2.77", externalPortMAC)
+	createLegacyEip(t, c, legacyEip("vpc1-public", "public", util.OvnEipTypeLRP, "192.0.2.77", externalPortMAC))
 	fc.mockOvnClient.EXPECT().CreateLogicalPatchPort("public", "vpc1", "public-vpc1", "vpc1-public", "192.0.2.77/24", externalPortMAC, "chassis-gw").Return(nil)
 
 	require.NoError(t, c.handleAddVpcExternalSubnet("vpc1", "public"))
@@ -139,7 +142,7 @@ func TestDelVpcExternalSubnetReleasesTheAddress(t *testing.T) {
 		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
 	})
 	c := fc.fakeController
-	createLegacyLrpEip(t, c, "vpc1-public", "192.0.2.66", externalPortMAC)
+	createLegacyEip(t, c, legacyEip("vpc1-public", "public", util.OvnEipTypeLRP, "192.0.2.66", externalPortMAC))
 	_, _, _, err := c.ipam.GetStaticAddress("vpc1-public", "vpc1-public", "192.0.2.66", nil, "public", true)
 	require.NoError(t, err)
 	fc.mockOvnClient.EXPECT().RemoveLogicalPatchPort("public-vpc1", "vpc1-public").Return(nil)
@@ -153,13 +156,51 @@ func TestDelVpcExternalSubnetReleasesTheAddress(t *testing.T) {
 	require.True(t, k8serrors.IsNotFound(err))
 }
 
+// A name alone does not establish that the address belongs to the port.
+func TestLegacyEipNameCollision(t *testing.T) {
+	for _, tc := range []struct{ kind, subnet string }{
+		{util.OvnEipTypeNAT, "public"},
+		{util.OvnEipTypeLRP, "another"},
+	} {
+		t.Run(tc.kind+"-"+tc.subnet, func(t *testing.T) {
+			vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}}
+			fc := newExternalPortController(t, vpc)
+			c := fc.fakeController
+			eips := c.config.DynamicClient.Resource(ovnEipResource)
+			eip := legacyEip("vpc1-public", tc.subnet, tc.kind, "192.0.2.77", externalPortMAC)
+			createLegacyEip(t, c, eip)
+
+			fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc1-public", true).Return(nil, nil)
+			_, known, err := c.knownExternalPort(vpc, "public")
+			require.NoError(t, err)
+			require.False(t, known)
+
+			fc.mockOvnClient.EXPECT().RemoveLogicalPatchPort("public-vpc1", "vpc1-public").Return(nil)
+			fc.mockOvnClient.EXPECT().DeleteBFDByDstIP("vpc1-public", "").Return(nil)
+			require.NoError(t, c.handleDelVpcExternalSubnet("vpc1", "public"))
+			kept, err := eips.Get(t.Context(), eip.GetName(), metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Nil(t, kept.GetDeletionTimestamp())
+		})
+	}
+}
+
 func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 	fc := newExternalPortController(t, &fabricv1.Vpc{
 		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
 		Status:     fabricv1.VpcStatus{ExternalPorts: []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.66", MAC: externalPortMAC}}},
 	})
 	c := fc.fakeController
-	createLegacyLrpEip(t, c, "vpc2-public", "192.0.2.67", "00:00:00:00:00:11")
+	createLegacyEip(t, c, legacyEip("vpc2-public", "public", util.OvnEipTypeLRP, "192.0.2.67", "00:00:00:00:00:11"))
+	// A stale label on an address and a port that is being deleted must
+	// not reserve addresses at the next start.
+	other := legacyEip("not-a-port", "public", util.OvnEipTypeNAT, "192.0.2.69", "00:00:00:00:00:13")
+	other.SetLabels(map[string]string{util.OvnEipTypeLabel: util.OvnEipTypeLRP})
+	createLegacyEip(t, c, other)
+	removed := legacyEip("deleted-port", "public", util.OvnEipTypeLRP, "192.0.2.70", "00:00:00:00:00:14")
+	now := metav1.Now()
+	removed.SetDeletionTimestamp(&now)
+	createLegacyEip(t, c, removed)
 	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return([]ovnnb.LogicalRouterPort{{
 		Name: "egw-public", MAC: "00:00:00:00:00:12", Networks: []string{"192.0.2.68/24"},
 		ExternalIDs: map[string]string{util.RouterPortKey: "public"},
@@ -170,6 +211,8 @@ func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 	requirePortAddress(t, c, "vpc1-public", "192.0.2.66")
 	requirePortAddress(t, c, "vpc2-public", "192.0.2.67")
 	requirePortAddress(t, c, "egw-public", "192.0.2.68")
+	require.Empty(t, c.ipam.GetPodAddress("not-a-port"))
+	require.Empty(t, c.ipam.GetPodAddress("deleted-port"))
 }
 
 func TestSubnetUsageCountsRouterPorts(t *testing.T) {

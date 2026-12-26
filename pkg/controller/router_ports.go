@@ -55,14 +55,14 @@ func (c *Controller) knownExternalPort(vpc *fabricv1.Vpc, subnet string) (fabric
 		return port, true, nil
 	}
 	name := vpc.Name + "-" + subnet
-	eip, err := c.config.DynamicClient.Resource(ovnEipResource).Get(context.Background(), name, metav1.GetOptions{})
-	switch {
-	case err == nil && eip.GetDeletionTimestamp() == nil:
+	eip, err := c.legacyLrpEip(name, subnet)
+	if err != nil {
+		return fabricv1.VpcExternalPort{}, false, err
+	}
+	if eip != nil {
 		if ip, mac := legacyEipAddress(eip); ip != "" && mac != "" {
 			return fabricv1.VpcExternalPort{Subnet: subnet, IP: ip, MAC: mac}, true, nil
 		}
-	case err != nil && !k8serrors.IsNotFound(err):
-		return fabricv1.VpcExternalPort{}, false, fmt.Errorf("get ovn eip %s: %w", name, err)
 	}
 
 	lrp, err := c.OVNNbClient.GetLogicalRouterPort(name, true)
@@ -86,8 +86,37 @@ func legacyEipAddress(eip *unstructured.Unstructured) (ip, mac string) {
 	return util.GetStringIP(field("v4Ip", "v4Ip"), field("v6Ip", "v6Ip")), field("macAddress", "macAddress")
 }
 
-func (c *Controller) deleteLegacyLrpEip(name string) error {
-	err := c.config.DynamicClient.Resource(ovnEipResource).Delete(context.Background(), name, metav1.DeleteOptions{})
+func legacyLrpSubnet(eip *unstructured.Unstructured) string {
+	kind, _, _ := unstructured.NestedString(eip.Object, "spec", "type")
+	if kind != util.OvnEipTypeLRP || eip.GetDeletionTimestamp() != nil {
+		return ""
+	}
+	subnet, _, _ := unstructured.NestedString(eip.Object, "spec", "externalSubnet")
+	return subnet
+}
+
+// A NAT address or a port of another subnet can have the same name.
+func (c *Controller) legacyLrpEip(name, subnet string) (*unstructured.Unstructured, error) {
+	eip, err := c.config.DynamicClient.Resource(ovnEipResource).Get(context.Background(), name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get ovn eip %s: %w", name, err)
+	}
+	if external := legacyLrpSubnet(eip); external == "" || external != subnet {
+		return nil, nil
+	}
+	return eip, nil
+}
+
+func (c *Controller) deleteLegacyLrpEip(name, subnet string) error {
+	eip, err := c.legacyLrpEip(name, subnet)
+	if err != nil || eip == nil {
+		return err
+	}
+	options := metav1.NewRVDeletionPrecondition(eip.GetResourceVersion())
+	err = c.config.DynamicClient.Resource(ovnEipResource).Delete(context.Background(), name, *options)
 	if k8serrors.IsNotFound(err) {
 		return nil
 	}
@@ -215,7 +244,7 @@ func (c *Controller) restoreRouterPorts(ctx context.Context) error {
 	}
 	if err == nil {
 		for _, eip := range eips.Items {
-			subnet, _, _ := unstructured.NestedString(eip.Object, "spec", "externalSubnet")
+			subnet := legacyLrpSubnet(&eip)
 			if ip, mac := legacyEipAddress(&eip); subnet != "" && ip != "" {
 				claim(eip.GetName(), subnet, ip, mac)
 			}

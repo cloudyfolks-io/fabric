@@ -404,7 +404,7 @@ func (c *Controller) handleDelVpcExternalSubnet(key, subnet string) error {
 		klog.Errorf("failed to disconnect router '%s' to external, %v", key, err)
 		return err
 	}
-	if err := c.deleteLegacyLrpEip(lrpName); err != nil {
+	if err := c.deleteLegacyLrpEip(lrpName, subnet); err != nil {
 		klog.Errorf("failed to delete ovn eip %s, %v", lrpName, err)
 		return err
 	}
