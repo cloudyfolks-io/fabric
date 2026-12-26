@@ -28,7 +28,7 @@ import (
 var _ = framework.SerialDescribe("[group:network] shared services", func() {
 	f := framework.NewDefaultFramework("shared-services")
 
-	const externalName = "shared-services-e2e"
+	const externalName = "shared-e2e" // Leave room for the provider bridge prefix.
 	var (
 		dockerNetworkName string
 		serverID          string
@@ -146,6 +146,7 @@ var _ = framework.SerialDescribe("[group:network] shared services", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: externalName},
 			Spec:       netv1.ProviderNetworkSpec{DefaultInterface: iface},
 		}, ext)
+		framework.WaitNetReady(c, ext, &ext.Status.Status)
 
 		ns := f.Namespace.Name
 		networks := make([]*netv1.Network, 2)
