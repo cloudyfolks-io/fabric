@@ -708,9 +708,12 @@ kind-install-ovn-ipsec-cert-manager:
 .PHONY: kind-install-anp
 kind-install-anp: kind-load-image
 	$(call kind_load_image,fabric,$(ANP_TEST_IMAGE),1)
-	kubectl apply -f "$(ANP_CR_YAML)"
-	kubectl apply -f "$(BANP_CR_YAML)"
-	kubectl apply -f "$(CNP_CR_YAML)"
+	@set -eu; crd=$$(mktemp); trap 'rm -f "$$crd"' EXIT; \
+	for url in "$(ANP_CR_YAML)" "$(BANP_CR_YAML)" "$(CNP_CR_YAML)"; do \
+		curl --fail --silent --show-error --location --retry 5 --retry-max-time 120 \
+			--connect-timeout 10 --max-time 30 --output "$$crd" "$$url"; \
+		kubectl apply -f "$$crd"; \
+	done
 	@$(MAKE) ENABLE_ANP=true kind-install
 
 .PHONY: kind-reload
