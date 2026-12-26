@@ -135,17 +135,17 @@ class E2ESelectorTest(unittest.TestCase):
         plan = self.select(
             ["test/e2e/cnp-domain/e2e_test.go"],
             labels=["e2e:multi-cni"],
-            requestedGroups=["nat-egress"],
+            requestedGroups=["bgp-routing"],
         )
 
         self.assertFalse(plan["full"])
         self.assertEqual(
             plan["selectedGroups"],
-            ["multi-cni", "nat-egress", "policy"],
+            ["bgp-routing", "multi-cni", "policy"],
         )
         self.assertEqual(plan["automaticGroups"], [])
         self.assertEqual(plan["recommendedGroups"], ["multi-cni", "policy"])
-        self.assertEqual(plan["requestedGroups"], ["nat-egress"])
+        self.assertEqual(plan["requestedGroups"], ["bgp-routing"])
         self.assertTrue(plan["approvalRequired"])
         self.assertEqual(len(plan["matrix"]), 3 + 6 + 1 + 15)
         self.assertTrue(any(reason["source"] == "path" for reason in plan["reasons"]))
@@ -181,16 +181,34 @@ class E2ESelectorTest(unittest.TestCase):
         self.assertEqual(plan["recommendedGroups"], [])
         self.assertFalse(plan["approvalRequired"])
 
-    def testClassifiedControllersSelectOnlyTheirAffectedGroup(self):
-        for path, group in [
-            ("pkg/controller/network_policy.go", "policy"),
-            ("pkg/controller/service.go", "service-lb-underlay"),
-            ("pkg/controller/service_test.go", "service-lb-underlay"),
+    def testNetworkJobsCoverThePublicAPIAndTheSupportedFloor(self):
+        workflows = repoRoot / ".github/workflows"
+        scheduled = (workflows / "scheduled-e2e.yaml").read_text()
+        self.assertIn("K8S_VERSION=v1.31.14 make kind-init", scheduled)
+        for workflow in (scheduled, (workflows / "build-x86-image.yaml").read_text()):
+            network = workflow.split("\n  fabric-network-e2e:", 1)[1]
+            network = re.split(r"\n  [a-z0-9-]+:", network, maxsplit=1)[0]
+            self.assertIn("make fabric-network-e2e", network)
+            self.assertIn("make kind-install-multus", network)
+            self.assertIn("features.enableOvnLbSvc=true", network)
+        # Kubernetes imports also register upstream cases in this binary.
+        recipe = (repoRoot / "makefiles/e2e.mk").read_text().split("\nfabric-network-e2e:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("--focus=CNI:fabric", recipe)
+        self.assertIn("--fail-on-empty", recipe)
+        for source in (repoRoot / "test/e2e/network").glob("*_test.go"):
+            with self.subTest(source=source.name):
+                self.assertNotRegex(source.read_text(), r"(?m)^var _ = ginkgo\.(?:F|P|X)?Describe\(")
+
+    def testClassifiedControllersSelectOnlyTheirAffectedGroups(self):
+        for path, groups in [
+            ("pkg/controller/network_policy.go", ["policy"]),
+            ("pkg/controller/service.go", ["network-api", "service-lb-underlay"]),
+            ("pkg/controller/service_test.go", ["network-api", "service-lb-underlay"]),
         ]:
             with self.subTest(path=path):
                 plan = self.select([path])
                 self.assertFalse(plan["full"])
-                self.assertEqual(plan["selectedGroups"], [group])
+                self.assertEqual(plan["selectedGroups"], groups)
                 self.assertLess(len(plan["matrix"]), 72)
                 self.assertTrue(plan["approvalRequired"])
 
@@ -200,6 +218,9 @@ class E2ESelectorTest(unittest.TestCase):
             "pkg/controller/new_shared.go",
             "pkg/controller/pki.go",
             "pkg/controller/signer.go",
+            # The engine calls the shared code of the network API, for example in gc.
+            "pkg/netapi/owner.go",
+            "pkg/netapi/subnet/setup.go",
         ]:
             with self.subTest(path=path):
                 plan = self.select([path])
@@ -584,12 +605,11 @@ class E2ESelectorTest(unittest.TestCase):
             ("test/e2e/ha/e2e_test.go", "ha-hosted"),
             ("test/e2e/ovn-ic/e2e_test.go", "multi-cluster"),
             ("pkg/ovn_ic_controller/ovn_ic_controller.go", "multi-cluster"),
-            ("pkg/controller/ovn_snat.go", "nat-egress"),
-            ("test/e2e/ovn-vpc-nat-gw/e2e_test.go", "nat-egress"),
             ("test/e2e/metallb/e2e_test.go", "service-lb-underlay"),
             ("test/e2e/webhook/e2e_test.go", "security-webhook"),
             ("test/e2e/security/e2e_test.go", "ha-hosted"),
             ("pkg/webhook/webhook.go", "security-webhook"),
+            ("api/network/v1/subnet_types.go", "network-api"),
         ]
         self.assertEqual(len(cases), len(self.catalog["pathRules"]))
 

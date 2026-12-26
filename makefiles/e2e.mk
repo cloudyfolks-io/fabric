@@ -67,9 +67,7 @@ e2e-build:
 	$(GINKGO_E2E_BUILD) ./test/e2e/ovn-ic
 	$(GINKGO_E2E_BUILD) ./test/e2e/multus
 	$(GINKGO_E2E_BUILD) ./test/e2e/non-primary-cni
-	$(GINKGO_E2E_BUILD) ./test/e2e/vip
 	$(GINKGO_E2E_BUILD) ./test/e2e/vpc-dynamic-routing
-	$(GINKGO_E2E_BUILD) ./test/e2e/ovn-vpc-nat-gw
 	$(GINKGO_E2E_BUILD) ./test/e2e/ha
 	$(GINKGO_E2E_BUILD) ./test/e2e/security
 	$(GINKGO_E2E_BUILD) ./test/e2e/kubevirt
@@ -81,6 +79,7 @@ e2e-build:
 	$(GINKGO_E2E_BUILD) ./test/e2e/single-replica
 	$(GINKGO_E2E_BUILD) ./test/e2e/kamaji
 	$(GINKGO_E2E_BUILD) ./test/e2e/ipsec
+	$(GINKGO_E2E_BUILD) ./test/e2e/network
 
 .PHONY: k8s-conformance-e2e
 k8s-conformance-e2e:
@@ -163,14 +162,6 @@ fabric-non-primary-cni-e2e:
 	$(GINKGO_E2E_RUN_PARALLEL) --timeout=15m \
 		--focus="group:non-primary-cni" ./test/e2e/non-primary-cni/non-primary-cni.test -- $(TEST_BIN_ARGS)
 
-.PHONY: vip-conformance-e2e
-vip-conformance-e2e:
-	$(GINKGO_E2E_BUILD) ./test/e2e/vip
-	E2E_BRANCH=$(E2E_BRANCH) \
-	E2E_IP_FAMILY=$(E2E_IP_FAMILY) \
-	E2E_NETWORK_MODE=$(E2E_NETWORK_MODE) \
-	$(GINKGO_E2E_RUN_PARALLEL) --focus=CNI:fabric ./test/e2e/vip/vip.test -- $(TEST_BIN_ARGS)
-
 .PHONY: vpc-dynamic-routing-e2e
 vpc-dynamic-routing-e2e:
 	$(call kind_load_image,fabric,quay.io/frrouting/frr:10.7.0,1)
@@ -181,14 +172,17 @@ vpc-dynamic-routing-e2e:
 	$(GINKGO_E2E_RUN_PARALLEL) --timeout=30m --fail-on-empty \
 		--focus=CNI:fabric ./test/e2e/vpc-dynamic-routing/vpc-dynamic-routing.test -- $(TEST_BIN_ARGS)
 
-.PHONY: ovn-vpc-nat-gw-conformance-e2e
-ovn-vpc-nat-gw-conformance-e2e:
-	$(GINKGO_E2E_BUILD) ./test/e2e/ovn-vpc-nat-gw
+.PHONY: fabric-network-e2e
+fabric-network-e2e:
+	$(call kind_load_image,fabric,quay.io/frrouting/frr:10.7.0,1)
+	$(call kind_load_image,fabric,$(AGNHOST_IMAGE),1)
+	$(call kind_load_image,fabric,$(PAUSE_IMAGE),1)
+	$(GINKGO_E2E_BUILD) ./test/e2e/network
 	E2E_BRANCH=$(E2E_BRANCH) \
-	E2E_IP_FAMILY=$(E2E_IP_FAMILY) \
-	E2E_NETWORK_MODE=$(E2E_NETWORK_MODE) \
-	$(GINKGO_E2E_RUN_PARALLEL) \
-		--focus=CNI:fabric ./test/e2e/ovn-vpc-nat-gw/ovn-vpc-nat-gw.test -- $(TEST_BIN_ARGS)
+	E2E_IP_FAMILY=ipv4 \
+	E2E_NETWORK_MODE=overlay \
+	$(GINKGO_E2E_RUN_PARALLEL) --timeout=40m --fail-on-empty \
+		--focus=CNI:fabric ./test/e2e/network/network.test -- $(TEST_BIN_ARGS)
 
 .PHONY: fabric-ha-e2e
 fabric-ha-e2e:
@@ -308,13 +302,3 @@ fabric-dns-zone-e2e:
 	E2E_NETWORK_MODE=$(E2E_NETWORK_MODE) \
 	$(GINKGO_E2E_RUN) --timeout=20m \
 		--focus="\[group:dns-zone\]" ./test/e2e/fabric/fabric.test -- $(TEST_BIN_ARGS)
-
-.PHONY: fabric-rlr-e2e
-fabric-rlr-e2e:
-	$(call kind_load_image,fabric,$(AGNHOST_IMAGE),1)
-	$(GINKGO_E2E_BUILD) ./test/e2e/fabric
-	E2E_BRANCH=$(E2E_BRANCH) \
-	E2E_IP_FAMILY=$(E2E_IP_FAMILY) \
-	E2E_NETWORK_MODE=$(E2E_NETWORK_MODE) \
-	$(GINKGO_E2E_RUN) --timeout=20m \
-		--focus="\[group:rlr\]" ./test/e2e/fabric/fabric.test -- $(TEST_BIN_ARGS)

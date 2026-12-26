@@ -131,7 +131,7 @@ require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "    clusterCIDR: 10.16.0.
 require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "      maxPerCore: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "      min: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "  name: kube-proxy-hcp-e2e"
-require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "          image: registry.k8s.io/kube-proxy:v1.30.2"
+require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "          image: registry.k8s.io/kube-proxy:v1.31.4"
 
 require_line "$TMP_DIR/mgmt-values-ipv6.yaml" "  stack: IPv4"
 require_line "$TMP_DIR/tenant-values-ipv6.yaml" "  stack: IPv6"
@@ -145,7 +145,7 @@ require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "    clusterCIDR: 10.16.0.
 require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "      maxPerCore: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "      min: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "  name: kube-proxy-hcp-e2e"
-require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "          image: registry.k8s.io/kube-proxy:v1.30.2"
+require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "          image: registry.k8s.io/kube-proxy:v1.31.4"
 
 require_line "$TMP_DIR/mgmt-values-dual.yaml" "  stack: IPv4"
 require_line "$TMP_DIR/tenant-values-dual.yaml" "  stack: Dual"
@@ -159,7 +159,7 @@ require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "    clusterCIDR: 10.16.0.
 require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "      maxPerCore: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "      min: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "  name: kube-proxy-hcp-e2e"
-require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "          image: registry.k8s.io/kube-proxy:v1.30.2"
+require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "          image: registry.k8s.io/kube-proxy:v1.31.4"
 
 if E2E_IP_FAMILY=bad "$SCRIPT" render-mgmt-values > "$TMP_DIR/bad-values.yaml" 2> "$TMP_DIR/bad-values.err"; then
   echo "invalid E2E_IP_FAMILY should fail" >&2
