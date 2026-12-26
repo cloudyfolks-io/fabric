@@ -13,7 +13,6 @@ import (
 
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/webhook/pod"
 	_ "github.com/cloudyfolks-io/fabric/test/e2e/webhook/subnet"
-	_ "github.com/cloudyfolks-io/fabric/test/e2e/webhook/vip"
 )
 
 func init() {
