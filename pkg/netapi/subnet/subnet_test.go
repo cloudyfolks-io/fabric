@@ -25,6 +25,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/subnet"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 func TestMain(m *testing.M) { netapitest.Main(m) }
@@ -325,6 +326,35 @@ func TestIsolated(t *testing.T) {
 
 	h.update(t, s, func() { s.Spec.Isolated, s.Spec.IsolationExceptions = false, nil })
 	require.Eventually(t, func() bool { _, ok := h.libs.of(name); return !ok }, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestDeleteLetsTheEngineReleaseTheHealthCheckSource(t *testing.T) {
+	h := start(t)
+	ctx := context.Background()
+	s := netapitest.Subnet(h.ns, "checked", "n", "10.0.1.0/24")
+	h.Create(t, s)
+	name := netv1.RecordName(h.ns, s.Name)
+	h.engine(t, name, 1, 200)
+	h.Eventually(t, s, func() bool { return ready(s) })
+	record := h.record(t, name)
+	before := record.DeepCopy()
+	metav1.SetMetaDataAnnotation(&record.ObjectMeta, util.HealthCheckSourceAnnotation, "10.0.1.6")
+	require.NoError(t, h.Client.Patch(ctx, record, client.MergeFrom(before)))
+
+	// The engine's asynchronous counter does not yet include this pod.
+	ip := &fabricv1.IP{ObjectMeta: metav1.ObjectMeta{Name: "pod." + h.ns},
+		Spec: fabricv1.IPSpec{Subnet: name, PodName: "pod", Namespace: h.ns}}
+	h.Create(t, ip)
+	require.NoError(t, h.Client.Delete(ctx, s))
+	h.Eventually(t, s, func() bool {
+		c := meta.FindStatusCondition(s.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonInUse
+	})
+	h.record(t, name)
+	require.NoError(t, h.Client.Delete(ctx, ip))
+	require.Eventually(t, func() bool {
+		return k8serrors.IsNotFound(h.Client.Get(ctx, client.ObjectKeyFromObject(record), record))
+	}, 20*time.Second, 100*time.Millisecond, "the engine releases its health check source only when its record is deleted")
 }
 
 func TestDeleteWaitsForAddresses(t *testing.T) {

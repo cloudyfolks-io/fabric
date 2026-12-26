@@ -477,7 +477,13 @@ func (r *reconciler) users(ctx context.Context, record *fabricv1.Subnet) (int64,
 			listed++
 		}
 	}
-	return max(listed, count(record.Status.V4UsingIPs), count(record.Status.V6UsingIPs)), nil
+	used := max(count(record.Status.V4UsingIPs), count(record.Status.V6UsingIPs))
+	// The engine counts its health check source once per family and releases it
+	// only when the record is deleting. It never has a pod IP record of its own.
+	if record.Annotations[util.HealthCheckSourceAnnotation] != "" {
+		used--
+	}
+	return max(listed, used), nil
 }
 
 // claimers names the public objects that hold or show an address of the Subnet.
