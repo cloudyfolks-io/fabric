@@ -203,6 +203,15 @@ var _ = framework.OrderedDescribe("[group:node]", func() {
 		ginkgo.By("Validating client ip")
 		nodeIPs := util.PodIPs(*hostPod)
 		service = serviceClient.Get(serviceName)
+		node, err := cs.CoreV1().Nodes().Get(context.TODO(), hostPod.Spec.NodeName, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		// Service traffic can use the host's Fabric join address as its
+		// source instead of the primary IP reported for a host-network pod.
+		for _, ip := range strings.Split(node.Annotations[util.IPAddressAnnotation], ",") {
+			if parsed := net.ParseIP(ip); parsed != nil {
+				nodeIPs = append(nodeIPs, parsed.String())
+			}
+		}
 		for _, ip := range util.ServiceClusterIPs(*service) {
 			protocol := strings.ToLower(util.CheckProtocol(ip))
 			ginkgo.By("Checking connection from " + hostPodName + " to " + serviceName + " via " + protocol)
