@@ -3,9 +3,11 @@ package vpc_dynamic_routing
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	commontest "k8s.io/kubernetes/test/e2e/common"
 	k8sframework "k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/config"
+	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	"k8s.io/utils/ptr"
@@ -48,7 +51,11 @@ const (
 	agentVrfID       = 1002
 	lbVrfName        = "ovnvrf1004"
 	lbVrfID          = 1004
+	providerName     = "external"
+	externalNetworks = "externalnetworks.network.cloudyfolks.io"
 	lbPoolCIDR       = "203.0.113.0/24"
+	lbTransitCIDR    = "198.51.100.0/24"
+	lbTransitGateway = "198.51.100.1"
 	remoteLoopbackIP = "198.51.100.1"
 	chassisContainer = "container"
 )
@@ -106,6 +113,7 @@ type drTopology struct {
 	externalSubnetName string
 	externalCIDR       string
 	externalGateway    string
+	floatingIPs        []string
 }
 
 type drWorkload struct {
@@ -116,11 +124,8 @@ type drWorkload struct {
 	workloadPodName    string
 	workloadIP         string
 	lrpIP              string
-	eipName            string
 	eipV4              string
-	fipName            string
-	eipCreated         bool
-	fipCreated         bool
+	natCreated         bool
 }
 
 var _ = framework.SerialDescribe("[group:vpc-dynamic-routing]", func() {
@@ -132,7 +137,7 @@ var _ = framework.SerialDescribe("[group:vpc-dynamic-routing]", func() {
 			ginkgo.Skip("dynamic routing e2e test requires IPv4 support")
 		}
 
-		topo := setupTopology(f, 1)
+		topo := setupTopology(f, 1, false)
 		gwNodeName := topo.gwNodeNames[0]
 		w := setupVpcWorkload(f, topo, "vpc-"+framework.RandomSuffix(), vrfName, vrfID, true, framework.RandomCIDR(f.ClusterIPFamily), "", []apiv1.RedistributeType{apiv1.RedistributeNAT})
 
@@ -240,7 +245,7 @@ ip protocol bgp route-map OVN-NO-FIB
 			return strings.Contains(string(stdout), " 0% packet loss"), nil
 		}, "fabric reaches EIP via advertised route")
 
-		deleteNatAndVerifyWithdrawal(f, topo, w, func() (string, error) {
+		deleteNatAndVerifyWithdrawal(topo, w, func() (string, error) {
 			stdout, _, err := gwNode.Exec("ip", "route", "show", "vrf", vrfName)
 			return string(stdout), err
 		})
@@ -252,7 +257,7 @@ ip protocol bgp route-map OVN-NO-FIB
 			ginkgo.Skip("dynamic routing e2e test requires IPv4 support")
 		}
 
-		topo := setupTopology(f, 2)
+		topo := setupTopology(f, 2, false)
 		if len(topo.gwNodeNames) < 2 {
 			ginkgo.Skip("gateway failover requires two gateway nodes")
 		}
@@ -331,7 +336,7 @@ ip protocol bgp route-map OVN-NO-FIB
 		ginkgo.By("Verifying the ToR keeps the EIP through the failover")
 		waitTorLearnsEip(topo, w)
 
-		deleteNatAndVerifyWithdrawal(f, topo, w, nil)
+		deleteNatAndVerifyWithdrawal(topo, w, nil)
 	})
 
 	framework.ConformanceIt("should announce a loadbalancer service vip over BGP", func() {
@@ -343,7 +348,8 @@ ip protocol bgp route-map OVN-NO-FIB
 			ginkgo.Skip("the ovn loadbalancer service mode is disabled on this cluster")
 		}
 
-		topo := setupTopology(f, 1)
+		useExternalNetworks := e2ekubectl.RunKubectlOrDie("", "get", "crd", externalNetworks, "--ignore-not-found", "-o", "name") != ""
+		topo := setupTopology(f, 1, useExternalNetworks)
 		w := setupVpcWorkload(f, topo, "vpc-"+framework.RandomSuffix(), lbVrfName, lbVrfID, false, framework.RandomCIDR(f.ClusterIPFamily), "",
 			[]apiv1.RedistributeType{apiv1.RedistributeNAT, apiv1.RedistributeLB})
 		deployAgent(f, topo)
@@ -361,32 +367,7 @@ ip protocol bgp route-map OVN-NO-FIB
 			f.PodClient().DeleteSync(backendName)
 		})
 
-		poolSubnetName := "lbpool-" + framework.RandomSuffix()
-		ginkgo.By("Creating the provider-less pool subnet " + poolSubnetName)
-		poolSubnet := framework.MakeSubnet(poolSubnetName, "", lbPoolCIDR, "", "", "lb-pool.default", nil, nil, nil)
-		_ = f.SubnetClient().CreateSync(poolSubnet)
-		ginkgo.DeferCleanup(func() {
-			ginkgo.By("Deleting pool subnet " + poolSubnetName)
-			f.SubnetClient().DeleteSync(poolSubnetName)
-		})
-
-		poolName := "lbpool-" + framework.RandomSuffix()
-		ginkgo.By("Creating loadbalancer pool " + poolName + " with announce bgp")
-		pool := &apiv1.LoadBalancerPool{
-			ObjectMeta: metav1.ObjectMeta{Name: poolName},
-			Spec: apiv1.LoadBalancerPoolSpec{
-				Subnet:   poolSubnetName,
-				Announce: apiv1.LoadBalancerPoolAnnounceBGP,
-				Default:  true,
-			},
-		}
-		_, err := f.FabricClientSet.FabricV1().LoadBalancerPools().Create(context.TODO(), pool, metav1.CreateOptions{})
-		framework.ExpectNoError(err, "creating loadbalancer pool "+poolName)
-		ginkgo.DeferCleanup(func() {
-			ginkgo.By("Deleting loadbalancer pool " + poolName)
-			err := f.FabricClientSet.FabricV1().LoadBalancerPools().Delete(context.TODO(), poolName, metav1.DeleteOptions{})
-			framework.ExpectNoError(err)
-		})
+		createBGPPool(f, useExternalNetworks)
 
 		svcName := "lb-svc-" + framework.RandomSuffix()
 		ginkgo.By("Creating loadbalancer service " + svcName)
@@ -409,7 +390,7 @@ ip protocol bgp route-map OVN-NO-FIB
 
 		vip := svc.Status.LoadBalancer.Ingress[0].IP
 		framework.Logf("loadbalancer service VIP: %s", vip)
-		framework.ExpectTrue(strings.HasPrefix(vip, "203.0.113."), "the VIP must come from the pool subnet, got "+vip)
+		framework.ExpectTrue(util.CIDRContainIP(lbPoolCIDR, vip), "the VIP must come from the BGP pool, got "+vip)
 
 		ginkgo.By("Verifying the service keeps its cluster ip programmed next to the vip")
 		framework.ExpectNotEmpty(svc.Spec.ClusterIP)
@@ -451,7 +432,7 @@ ip protocol bgp route-map OVN-NO-FIB
 			ginkgo.Skip("dynamic routing e2e test requires IPv4 support")
 		}
 
-		topo := setupTopology(f, 2)
+		topo := setupTopology(f, 2, false)
 		if len(topo.gwNodeNames) < 2 {
 			ginkgo.Skip("multi-vpc isolation test requires at least 2 gateway nodes")
 		}
@@ -582,10 +563,7 @@ ip protocol bgp route-map OVN-NO-FIB
 
 		ginkgo.By("Withdrawing " + wc.vpcName + ", the VPC native to " + toNode)
 		setVpcStaticRoutes(f, wc.vpcName, nil)
-		f.OvnFipClient().DeleteSync(wc.fipName)
-		wc.fipCreated = false
-		f.OvnEipClient().DeleteSync(wc.eipName)
-		wc.eipCreated = false
+		deleteFloatingIP(wc)
 		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
 			stdout, _, err := docker.Exec(topo.torID, nil, "vtysh", "-c", "show ip route bgp")
 			if err != nil {
@@ -619,7 +597,7 @@ ip protocol bgp route-map OVN-NO-FIB
 			ginkgo.Skip("dynamic routing e2e test requires IPv4 support")
 		}
 
-		topo := setupTopology(f, 2)
+		topo := setupTopology(f, 2, false)
 		if len(topo.gwNodeNames) < 2 {
 			ginkgo.Skip("the ovs-ovn restart test requires at least 2 gateway nodes")
 		}
@@ -674,11 +652,83 @@ ip protocol bgp route-map OVN-NO-FIB
 		framework.ExpectTrue(bgpPathFromPeer(string(stdout), topo.nodeIPMap[peerNode]),
 			"ToR path for EIP of "+wb.vpcName+" must come from "+peerNode)
 
-		deleteNatAndVerifyWithdrawal(f, topo, wa, nil)
+		deleteNatAndVerifyWithdrawal(topo, wa, nil)
 	})
 })
 
-func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
+// Create each resource separately so a failure creating the pool still cleans
+// up its transit network. Ginkgo deletes them in reverse dependency order.
+func createNetworkResource(manifest string) {
+	ginkgo.GinkgoHelper()
+
+	e2ekubectl.RunKubectlOrDieInput("", manifest, "create", "-f", "-")
+	ginkgo.DeferCleanup(func() {
+		e2ekubectl.RunKubectlOrDieInput("", manifest, "delete", "-f", "-", "--ignore-not-found", "--timeout=2m")
+	})
+}
+
+func createBGPPool(f *framework.Framework, useExternalNetworks bool) {
+	ginkgo.GinkgoHelper()
+
+	poolName := "lbpool-" + framework.RandomSuffix()
+	if !useExternalNetworks {
+		subnetName := poolName + "-subnet"
+		ginkgo.By("Creating the provider-less pool subnet " + subnetName)
+		subnet := framework.MakeSubnet(subnetName, "", lbPoolCIDR, "", "", "lb-pool.default", nil, nil, nil)
+		_ = f.SubnetClient().CreateSync(subnet)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Deleting pool subnet " + subnetName)
+			f.SubnetClient().DeleteSync(subnetName)
+		})
+
+		ginkgo.By("Creating BGP LoadBalancerPool " + poolName)
+		createNetworkResource(fmt.Sprintf(`apiVersion: fabric.cloudyfolks.io/v1
+kind: LoadBalancerPool
+metadata:
+  name: %s
+spec:
+  subnet: %s
+  announce: bgp
+  default: true
+`, poolName, subnetName))
+		return
+	}
+
+	transitName := poolName + "-transit"
+	ginkgo.By("Creating transit network " + transitName)
+	createNetworkResource(fmt.Sprintf(`apiVersion: network.cloudyfolks.io/v1
+kind: ExternalNetwork
+metadata:
+  name: %s
+spec:
+  providerNetworkRef:
+    name: %s
+  cidrs: [%s]
+  gateways: [%s]
+  purpose: Transit
+`, transitName, providerName, lbTransitCIDR, lbTransitGateway))
+
+	ginkgo.By("Creating BGP ExternalNetwork " + poolName)
+	createNetworkResource(fmt.Sprintf(`apiVersion: network.cloudyfolks.io/v1
+kind: ExternalNetwork
+metadata:
+  name: %s
+spec:
+  cidrs: [%s]
+  announce: BGP
+  bgpTransitRef:
+    name: %s
+  default: true
+`, poolName, lbPoolCIDR, transitName))
+	for _, network := range []string{transitName, poolName} {
+		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+			name := e2ekubectl.RunKubectlOrDie("", "get", externalNetworks, network, "-o", "jsonpath={.status.ovnName}")
+			return name != "", nil
+		}, "external network "+network+" has its OVN record")
+	}
+}
+
+func setupTopology(f *framework.Framework, gwNodeCount int, useExternalNetworks bool) *drTopology {
 	ginkgo.GinkgoHelper()
 
 	ginkgo.By("Checking VRF kernel support")
@@ -692,7 +742,6 @@ func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
 
 	subnetClient := f.SubnetClient()
 	vlanClient := f.VlanClient()
-	providerNetworkClient := f.ProviderNetworkClient()
 
 	dockerNetworkName := clusterName + "-dynamic-routing"
 	ginkgo.By("Ensuring docker network " + dockerNetworkName + " exists")
@@ -735,8 +784,7 @@ func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
 		gwNodeNames = append(gwNodeNames, gwNodeName)
 	}
 
-	providerNetworkName := "external"
-	ginkgo.By("Creating provider network " + providerNetworkName)
+	ginkgo.By("Creating provider network " + providerName)
 	var defaultInterface string
 	customInterfaces := make(map[string][]string)
 	for node, link := range linkMap {
@@ -746,16 +794,30 @@ func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
 			customInterfaces[link.IfName] = append(customInterfaces[link.IfName], node)
 		}
 	}
-	pn := framework.MakeProviderNetwork(providerNetworkName, false, defaultInterface, customInterfaces, nil)
-	_ = providerNetworkClient.CreateSync(pn)
-	ginkgo.DeferCleanup(func() {
-		ginkgo.By("Deleting provider network " + providerNetworkName)
-		providerNetworkClient.DeleteSync(providerNetworkName)
-	})
+	pn := framework.MakeProviderNetwork(providerName, false, defaultInterface, customInterfaces, nil)
+	if useExternalNetworks {
+		// The transit network references a network v1 ProviderNetwork. Its
+		// controller creates the fabric ProviderNetwork with the same name.
+		spec, err := json.Marshal(pn.Spec)
+		framework.ExpectNoError(err)
+		createNetworkResource(fmt.Sprintf(`apiVersion: network.cloudyfolks.io/v1
+kind: ProviderNetwork
+metadata:
+  name: %s
+spec: %s
+`, pn.Name, spec))
+		e2ekubectl.RunKubectlOrDie("", "wait", "providernetworks.network.cloudyfolks.io", pn.Name, "--for=condition=Ready", "--timeout=2m")
+	} else {
+		_ = f.ProviderNetworkClient().CreateSync(pn)
+		ginkgo.DeferCleanup(func() {
+			ginkgo.By("Deleting provider network " + providerName)
+			f.ProviderNetworkClient().DeleteSync(providerName)
+		})
+	}
 
 	vlanName := "vlan-" + framework.RandomSuffix()
 	ginkgo.By("Creating vlan " + vlanName)
-	vlan := framework.MakeVlan(vlanName, providerNetworkName, 0)
+	vlan := framework.MakeVlan(vlanName, providerName, 0)
 	_ = vlanClient.Create(vlan)
 	ginkgo.DeferCleanup(func() {
 		ginkgo.By("Deleting vlan " + vlanName)
@@ -780,6 +842,7 @@ func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
 	ginkgo.By("Creating external subnet " + externalSubnetName)
 	externalSubnet := generateSubnetFromDockerNetwork(externalSubnetName, network)
 	externalSubnet.Spec.Vlan = vlanName
+	floatingIPs := reserveFloatingIPs(externalSubnet)
 	_ = subnetClient.CreateSync(externalSubnet)
 	ginkgo.DeferCleanup(func() {
 		ginkgo.By("Deleting external subnet " + externalSubnetName)
@@ -788,7 +851,7 @@ func setupTopology(f *framework.Framework, gwNodeCount int) *drTopology {
 
 	ginkgo.By("Ensuring node addresses are present on the external bridge")
 	prefixLen := strings.Split(externalSubnet.Spec.CIDRBlock, "/")[1]
-	bridgeName := "br-" + providerNetworkName
+	bridgeName := "br-" + providerName
 	for _, node := range kindNodes {
 		nodeAddr := nodeIPMap[node.Name()] + "/" + prefixLen
 		framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
@@ -827,7 +890,49 @@ router bgp %d
 		externalSubnetName: externalSubnetName,
 		externalCIDR:       externalSubnet.Spec.CIDRBlock,
 		externalGateway:    externalSubnet.Spec.Gateway,
+		floatingIPs:        floatingIPs,
 	}
+}
+
+// Reserve one address per concurrent workload before IPAM assigns router ports.
+// The gateway and attached Docker containers are already in excludeIps.
+func reserveFloatingIPs(subnet *apiv1.Subnet) []string {
+	ginkgo.GinkgoHelper()
+
+	const count = 3 // The overlapping-subnets spec creates three VPCs.
+	last, err := util.LastIP(subnet.Spec.CIDRBlock)
+	framework.ExpectNoError(err)
+	base := netip.MustParsePrefix(subnet.Spec.CIDRBlock).Masked().Addr()
+	ips := make([]string, 0, count)
+	for ip := netip.MustParseAddr(last); ip.Compare(base) > 0 && len(ips) < count; ip = ip.Prev() {
+		if !slices.Contains(subnet.Spec.ExcludeIps, ip.String()) {
+			ips = append(ips, ip.String())
+		}
+	}
+	framework.ExpectHaveLen(ips, count, "free floating IPs in "+subnet.Spec.CIDRBlock)
+	subnet.Spec.ExcludeIps = append(subnet.Spec.ExcludeIps, ips...)
+	return ips
+}
+
+// The base branch builds the suite even when the cluster runs a newer API.
+// Check the schema, since a new VPC may not have published its ports yet.
+func waitForRouterPortIP(vpcName, subnetName string) string {
+	ginkgo.GinkgoHelper()
+
+	portType := e2ekubectl.RunKubectlOrDie("", "get", "crd", "vpcs.fabric.cloudyfolks.io", "-o",
+		`jsonpath={.spec.versions[?(@.name=="v1")].schema.openAPIV3Schema.properties.status.properties.externalPorts.type}`)
+	args := []string{"get", "vpc", vpcName, "-o", fmt.Sprintf(`jsonpath={.status.externalPorts[?(@.subnet==%q)].ip}`, subnetName)}
+	if portType == "" {
+		args = []string{"get", "ovn-eips.fabric.cloudyfolks.io", vpcName + "-" + subnetName, "--ignore-not-found", "-o", "jsonpath={.status.v4Ip}"}
+	}
+
+	var ip string
+	framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
+		address := e2ekubectl.RunKubectlOrDie("", args...)
+		ip, _ = util.SplitStringIP(strings.TrimSpace(address))
+		return ip != "", nil
+	}, "VPC "+vpcName+" has an IPv4 router port on "+subnetName)
+	return ip
 }
 
 func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf string, tableID uint32, maintainVrf bool, cidr, podIP string, redistribute []apiv1.RedistributeType) *drWorkload {
@@ -836,8 +941,6 @@ func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf str
 	namespaceName := f.Namespace.Name
 	vpcClient := f.VpcClient()
 	subnetClient := f.SubnetClient()
-	ovnEipClient := f.OvnEipClient()
-	ovnFipClient := f.OvnFipClient()
 	podClient := f.PodClient()
 
 	w := &drWorkload{vpcName: vpcName, vrfName: vrf, tableID: tableID}
@@ -888,56 +991,44 @@ func setupVpcWorkload(f *framework.Framework, topo *drTopology, vpcName, vrf str
 	w.workloadIP = workloadPod.Status.PodIP
 	framework.Logf("workload pod IP: %s", w.workloadIP)
 
-	lrpEipName := fmt.Sprintf("%s-%s", w.vpcName, topo.externalSubnetName)
-	ginkgo.By("Waiting for VPC external LRP EIP " + lrpEipName)
-	framework.WaitUntil(2*time.Second, 2*time.Minute, func(_ context.Context) (bool, error) {
-		eip := ovnEipClient.Get(lrpEipName)
-		w.lrpIP = eip.Status.V4Ip
-		return w.lrpIP != "", nil
-	}, "VPC external LRP EIP has an address")
+	ginkgo.By("Waiting for the external router port of VPC " + w.vpcName)
+	w.lrpIP = waitForRouterPortIP(w.vpcName, topo.externalSubnetName)
 	framework.Logf("VPC external LRP IP: %s", w.lrpIP)
 
-	w.eipName = "eip-" + framework.RandomSuffix()
-	ginkgo.By("Creating OvnEip " + w.eipName)
-	eip := framework.MakeOvnEip(w.eipName, topo.externalSubnetName, "", "", "", util.OvnEipTypeNAT)
-	_ = ovnEipClient.CreateSync(eip)
-	w.eipCreated = true
+	framework.ExpectNotEmpty(topo.floatingIPs, "floating addresses left")
+	w.eipV4, topo.floatingIPs = topo.floatingIPs[0], topo.floatingIPs[1:]
+	// Dynamic routing consumes the NAT row directly on both API versions.
+	ginkgo.By("Adding a floating IP " + w.eipV4 + " to " + w.workloadIP)
+	nbctl("--gateway-port="+w.vpcName+"-"+topo.externalSubnetName, "lr-nat-add", w.vpcName, "dnat_and_snat", w.eipV4, w.workloadIP)
+	w.natCreated = true
 	ginkgo.DeferCleanup(func() {
-		if w.eipCreated {
-			ginkgo.By("Deleting OvnEip " + w.eipName)
-			ovnEipClient.DeleteSync(w.eipName)
-		}
-	})
-	w.eipV4 = ovnEipClient.Get(w.eipName).Status.V4Ip
-	framework.ExpectNotEmpty(w.eipV4)
-	framework.Logf("EIP address: %s", w.eipV4)
-
-	w.fipName = "fip-" + framework.RandomSuffix()
-	ginkgo.By("Creating OvnFip " + w.fipName + " mapping " + w.eipV4 + " to " + w.workloadIP)
-	fip := framework.MakeOvnFip(w.fipName, w.eipName, "", "", w.vpcName, w.workloadIP)
-	_ = ovnFipClient.CreateSync(fip)
-	w.fipCreated = true
-	ginkgo.DeferCleanup(func() {
-		if w.fipCreated {
-			ginkgo.By("Deleting OvnFip " + w.fipName)
-			ovnFipClient.DeleteSync(w.fipName)
+		if w.natCreated {
+			deleteFloatingIP(w)
 		}
 	})
 
 	return w
 }
 
-func deleteNatAndVerifyWithdrawal(f *framework.Framework, topo *drTopology, w *drWorkload, vrfRoutes func() (string, error)) {
+func nbctl(args ...string) {
 	ginkgo.GinkgoHelper()
 
-	ovnEipClient := f.OvnEipClient()
-	ovnFipClient := f.OvnFipClient()
+	_, _, err := framework.NBExec(append([]string{"ovn-nbctl"}, args...)...)
+	framework.ExpectNoError(err)
+}
 
-	ginkgo.By("Deleting OvnFip " + w.fipName + " to verify route withdrawal")
-	ovnFipClient.DeleteSync(w.fipName)
-	w.fipCreated = false
-	ovnEipClient.DeleteSync(w.eipName)
-	w.eipCreated = false
+func deleteFloatingIP(w *drWorkload) {
+	ginkgo.GinkgoHelper()
+
+	nbctl("--if-exists", "lr-nat-del", w.vpcName, "dnat_and_snat", w.eipV4)
+	w.natCreated = false
+}
+
+func deleteNatAndVerifyWithdrawal(topo *drTopology, w *drWorkload, vrfRoutes func() (string, error)) {
+	ginkgo.GinkgoHelper()
+
+	ginkgo.By("Deleting the floating IP " + w.eipV4 + " to verify route withdrawal")
+	deleteFloatingIP(w)
 
 	if vrfRoutes != nil {
 		ginkgo.By("Verifying the advertised route is withdrawn from the VRF kernel table")
@@ -1088,6 +1179,10 @@ func deployAgent(f *framework.Framework, topo *drTopology) {
 		Rules: []rbacv1.PolicyRule{{
 			APIGroups: []string{"fabric.cloudyfolks.io"},
 			Resources: []string{"bgp-confs", "vpcs", "ovn-eips", "loadbalancer-pools", "subnets"},
+			Verbs:     []string{"get", "list", "watch"},
+		}, {
+			APIGroups: []string{"network.cloudyfolks.io"},
+			Resources: []string{"externalnetworks"},
 			Verbs:     []string{"get", "list", "watch"},
 		}, {
 			APIGroups: []string{"fabric.cloudyfolks.io"},
