@@ -475,7 +475,10 @@ kind-install-underlay-logical-gateway-dual: kind-disable-hairpin kind-load-image
 .PHONY: kind-install-multus
 kind-install-multus:
 	$(call kind_load_image,fabric,$(MULTUS_IMAGE),1)
-	curl -s "$(MULTUS_YAML)" | sed 's/:snapshot-thick/:$(MULTUS_VERSION)-thick/g' | kubectl apply -f -
+	@set -eu; manifest=$$(mktemp); trap 'rm -f "$$manifest"' EXIT; \
+	curl --fail --silent --show-error --location --retry 5 --retry-max-time 120 \
+		--connect-timeout 10 --max-time 30 --output "$$manifest" "$(MULTUS_YAML)"; \
+	sed 's/:snapshot-thick/:$(MULTUS_VERSION)-thick/g' "$$manifest" | kubectl apply -f -
 	kubectl -n kube-system set resources ds/kube-multus-ds -c kube-multus --limits=cpu=200m,memory=200Mi
 	kubectl -n kube-system rollout status ds kube-multus-ds
 
@@ -711,9 +714,12 @@ kind-install-ovn-ipsec-cert-manager:
 .PHONY: kind-install-anp
 kind-install-anp: kind-load-image
 	$(call kind_load_image,fabric,$(ANP_TEST_IMAGE),1)
-	kubectl apply -f "$(ANP_CR_YAML)"
-	kubectl apply -f "$(BANP_CR_YAML)"
-	kubectl apply -f "$(CNP_CR_YAML)"
+	@set -eu; crd=$$(mktemp); trap 'rm -f "$$crd"' EXIT; \
+	for url in "$(ANP_CR_YAML)" "$(BANP_CR_YAML)" "$(CNP_CR_YAML)"; do \
+		curl --fail --silent --show-error --location --retry 5 --retry-max-time 120 \
+			--connect-timeout 10 --max-time 30 --output "$$crd" "$$url"; \
+		kubectl apply -f "$$crd"; \
+	done
 	@$(MAKE) ENABLE_ANP=true kind-install
 
 .PHONY: kind-reload
