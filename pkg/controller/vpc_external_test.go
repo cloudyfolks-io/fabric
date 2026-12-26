@@ -194,6 +194,10 @@ func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 	// Once the Vpc has the port, an older record cannot overwrite its address.
 	createLegacyEip(t, c, legacyEip("vpc1-public", "public", util.OvnEipTypeLRP, "192.0.2.76", externalPortMAC))
 	createLegacyEip(t, c, legacyEip("vpc2-public", "public", util.OvnEipTypeLRP, "192.0.2.67", "00:00:00:00:00:11"))
+	// The marked port wins before Vpc status exists, including against
+	// a collision on another subnet and against a stale address here.
+	createLegacyEip(t, c, legacyEip("egw-public", "removed", util.OvnEipTypeLRP, "198.51.100.8", externalPortMAC))
+	createLegacyEip(t, c, legacyEip("egw-next", "public", util.OvnEipTypeLRP, "192.0.2.77", "00:00:00:00:00:15"))
 	// A stale label on an address and a port that is being deleted must
 	// not reserve addresses at the next start.
 	other := legacyEip("not-a-port", "public", util.OvnEipTypeNAT, "192.0.2.69", "00:00:00:00:00:13")
@@ -206,6 +210,9 @@ func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return([]ovnnb.LogicalRouterPort{{
 		Name: "egw-public", MAC: "00:00:00:00:00:12", Networks: []string{"192.0.2.68/24"},
 		ExternalIDs: map[string]string{util.RouterPortKey: "public"},
+	}, {
+		Name: "egw-next", MAC: "00:00:00:00:00:15", Networks: []string{"192.0.2.78/24"},
+		ExternalIDs: map[string]string{util.RouterPortKey: "public"},
 	}}, nil)
 
 	require.NoError(t, c.InitIPAM())
@@ -213,6 +220,7 @@ func TestInitIPAMRestoresRouterPorts(t *testing.T) {
 	requirePortAddress(t, c, "vpc1-public", "192.0.2.66")
 	requirePortAddress(t, c, "vpc2-public", "192.0.2.67")
 	requirePortAddress(t, c, "egw-public", "192.0.2.68")
+	requirePortAddress(t, c, "egw-next", "192.0.2.78")
 	require.Empty(t, c.ipam.GetPodAddress("not-a-port"))
 	require.Empty(t, c.ipam.GetPodAddress("deleted-port"))
 }

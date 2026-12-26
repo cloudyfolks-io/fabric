@@ -261,16 +261,18 @@ func (c *Controller) restoreLegacyLsp(eip *unstructured.Unstructured) error {
 
 // restoreRouterPorts reserves external router ports and legacy switch ports in IPAM.
 func (c *Controller) restoreRouterPorts(ctx context.Context) error {
-	// The Vpc status takes precedence over a stale OvnEip or marked OVN row.
+	// Prefer a successfully restored Vpc, then a marked OVN port. An older
+	// EIP can have the same name on a different external network.
 	recorded := make(map[string]bool)
-	claim := func(port, subnet, ip, mac string) {
+	claim := func(port, subnet, ip, mac string) error {
 		if recorded[port] {
-			return
+			return nil
+		}
+		if err := c.claimRouterPort(port, subnet, ip, mac); err != nil {
+			return err
 		}
 		recorded[port] = true
-		if err := c.claimRouterPort(port, subnet, ip, mac); err != nil {
-			klog.Error(err)
-		}
+		return nil
 	}
 
 	vpcs, err := c.vpcsLister.List(labels.Everything())
@@ -279,7 +281,21 @@ func (c *Controller) restoreRouterPorts(ctx context.Context) error {
 	}
 	for _, vpc := range vpcs {
 		for _, port := range vpc.Status.ExternalPorts {
-			claim(vpc.Name+"-"+port.Subnet, port.Subnet, port.IP, port.MAC)
+			if err := claim(vpc.Name+"-"+port.Subnet, port.Subnet, port.IP, port.MAC); err != nil {
+				klog.Error(err)
+			}
+		}
+	}
+
+	lrps, err := c.OVNNbClient.ListLogicalRouterPorts(nil, func(lrp *ovnnb.LogicalRouterPort) bool {
+		return lrp.ExternalIDs[util.RouterPortKey] != ""
+	})
+	if err != nil {
+		return fmt.Errorf("list router ports: %w", err)
+	}
+	for _, lrp := range lrps {
+		if err := claim(lrp.Name, lrp.ExternalIDs[util.RouterPortKey], lrpIPs(&lrp), lrp.MAC); err != nil {
+			return err
 		}
 	}
 
@@ -297,20 +313,13 @@ func (c *Controller) restoreRouterPorts(ctx context.Context) error {
 		}
 		if subnet := legacyLrpSubnet(eip); subnet != "" {
 			if ip, mac := legacyEipAddress(eip); ip != "" {
-				claim(eip.GetName(), subnet, ip, mac)
+				if err := claim(eip.GetName(), subnet, ip, mac); err != nil {
+					klog.Error(err)
+				}
 			}
 		}
 	}
 
-	lrps, err := c.OVNNbClient.ListLogicalRouterPorts(nil, func(lrp *ovnnb.LogicalRouterPort) bool {
-		return lrp.ExternalIDs[util.RouterPortKey] != ""
-	})
-	if err != nil {
-		return fmt.Errorf("list router ports: %w", err)
-	}
-	for _, lrp := range lrps {
-		claim(lrp.Name, lrp.ExternalIDs[util.RouterPortKey], lrpIPs(&lrp), lrp.MAC)
-	}
 	return nil
 }
 
