@@ -5,6 +5,10 @@
 // the Subnet that opens it or that it goes to. Replies always pass, as OVN lets the
 // packets of a connection through that one side has allowed.
 //
+// An open connection to a Service stays open while the exceptions have any range in to, also
+// after the range that admitted it is gone. OVN has no match for the address that a
+// connection was opened to.
+//
 // The exceptions are above the rules of SecurityGroups and of NetworkPolicies, so neither
 // closes them on a port.
 //
@@ -163,6 +167,11 @@ func desired(uplinks, gw4, gw6, from4, from6, to4, to6 []string) []rule {
 		if len(exception.ranges) > 0 {
 			add(exception.direction, netapi.ACLPriorityIsolationAllow, ovnnb.ACLActionAllowRelated, exception.field+" == "+set(exception.ranges))
 		}
+	}
+	// The rules above see a connection to a service before its load balancer, and its
+	// later packets after it, with the address of a backend. The first one has passed.
+	if len(to4)+len(to6) > 0 {
+		add(out, netapi.ACLPriorityIsolationAllow, ovnnb.ACLActionAllowRelated, "ct.est && ct.dnat && !ct.rpl")
 	}
 	add(out, netapi.ACLPriorityIsolationDrop, ovnnb.ACLActionDrop, "ip || arp")
 	add(in, netapi.ACLPriorityIsolationDrop, ovnnb.ACLActionDrop, "ip || arp")

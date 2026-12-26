@@ -44,6 +44,13 @@ func MayForward(namespace string, subnet *netv1.Subnet) bool {
 	return subnet.Namespace == namespace && (from == "" || from == netv1.NamespacesFromSame)
 }
 
+// MayUseSecurityGroup checks the group on one interface. A tenant can
+// use a platform group's rules only on a Subnet owned by that platform.
+func MayUseSecurityGroup(cfg Config, podNS, groupNS, subnetNS string) bool {
+	return groupNS == podNS || (slices.Contains(cfg.PlatformNamespaces, groupNS) &&
+		(slices.Contains(cfg.PlatformNamespaces, podNS) || groupNS == subnetNS))
+}
+
 // MayAttach says whether pods of podNS may attach to the Subnet.
 func MayAttach(ctx context.Context, c client.Reader, cfg Config, podNS string, s *netv1.Subnet) (bool, error) {
 	if slices.Contains(cfg.PlatformNamespaces, podNS) {

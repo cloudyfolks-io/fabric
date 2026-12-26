@@ -6917,8 +6917,9 @@ spec:
                     - message: from takes CIDRs
                       rule: self.all(c, isCIDR(c))
                   to:
-                    description: Ranges that ports of the Subnet may open connections
-                      to.
+                    description: |-
+                      Ranges that ports of the Subnet may open connections to. Removing a range does not close
+                      the open connections to Services that it allowed. They close when no range is left.
                     items:
                       maxLength: 43
                       type: string

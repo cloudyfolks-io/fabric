@@ -83,7 +83,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{RequeueAfter: refusedRequeue}, netapi.Publish(ctx, r.client, network, before)
 	}
 
-	name := netapi.OVNName(network, network.Status.OVNName, netv1.RecordName)
+	name := netapi.OVNName(network, network.Status.OVNName, netv1.NetworkRecordName)
 	if name == util.DefaultVpc {
 		return refuse(netv1.ReasonConflict, name+" is the router of the cluster")
 	}
@@ -247,7 +247,7 @@ func (r *reconciler) holder(ctx context.Context, network *netv1.Network, name st
 	}
 	for i := range all.Items {
 		other := &all.Items[i]
-		if other.UID == network.UID || netapi.OVNName(other, other.Status.OVNName, netv1.RecordName) != name {
+		if other.UID == network.UID || netapi.OVNName(other, other.Status.OVNName, netv1.NetworkRecordName) != name {
 			continue
 		}
 		theirs := other.Status.OVNName == name
@@ -683,7 +683,7 @@ func (r *reconciler) finalize(ctx context.Context, network *netv1.Network, cfg n
 	if cfg.DryRun {
 		return wait("dry run: the Vpc record stays")
 	}
-	name := netapi.OVNName(network, network.Status.OVNName, netv1.RecordName)
+	name := netapi.OVNName(network, network.Status.OVNName, netv1.NetworkRecordName)
 	record := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	if err := netapi.DeleteRecord(ctx, r.client, ownerOf(network), record); err != nil {
 		return ctrl.Result{}, err

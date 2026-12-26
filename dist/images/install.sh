@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REGISTRY="ghcr.io/cloudyfolks-io"
-VERSION="v1.2.9"
+VERSION="v2.0.0-rc.1"
 
 DEL_NON_HOST_NET_POD=${DEL_NON_HOST_NET_POD:-true}
 IPV6=${IPV6:-false}
@@ -7292,8 +7292,9 @@ spec:
                     - message: from takes CIDRs
                       rule: self.all(c, isCIDR(c))
                   to:
-                    description: Ranges that ports of the Subnet may open connections
-                      to.
+                    description: |-
+                      Ranges that ports of the Subnet may open connections to. Removing a range does not close
+                      the open connections to Services that it allowed. They close when no range is left.
                     items:
                       maxLength: 43
                       type: string

@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/cnf/structhash"
 	v1 "k8s.io/api/core/v1"
@@ -448,9 +447,7 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 // separated by commas and without white space or empty names.
 func podSecurityGroups(pod *v1.Pod, provider string) string {
 	annotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, provider)]
-	return strings.Join(strings.FieldsFunc(annotation, func(r rune) bool {
-		return r == ',' || unicode.IsSpace(r)
-	}), ",")
+	return strings.Join(util.SecurityGroupNames(annotation), ",")
 }
 
 func (c *Controller) getPortSg(port *ovnnb.LogicalSwitchPort) ([]string, error) {

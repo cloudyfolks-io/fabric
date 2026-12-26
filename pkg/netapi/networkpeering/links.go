@@ -332,7 +332,7 @@ func (s *snapshot) usable(key types.NamespacedName) (n *netv1.Network, refused b
 }
 
 func vpcName(n *netv1.Network) string {
-	return netapi.OVNName(n, n.Status.OVNName, netv1.RecordName)
+	return netapi.OVNName(n, n.Status.OVNName, netv1.NetworkRecordName)
 }
 
 // recordAddress is the address that the Vpc record of local already has towards remote.

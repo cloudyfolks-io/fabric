@@ -69,7 +69,7 @@ func start(t *testing.T, configure ...func(*netapi.Config)) harness {
 
 func (h harness) record(t *testing.T, network *netv1.Network) *fabricv1.Vpc {
 	t.Helper()
-	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: netapi.OVNName(network, "", netv1.RecordName)}}
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: netapi.OVNName(network, "", netv1.NetworkRecordName)}}
 	h.api.Eventually(t, vpc, func() bool { return true })
 	return vpc
 }
@@ -114,6 +114,15 @@ func condition(status netv1.Status, conditionType string) metav1.Condition {
 func (h harness) waitReason(t *testing.T, network *netv1.Network, conditionType, reason string) {
 	t.Helper()
 	h.api.Eventually(t, network, func() bool { return condition(network.Status.Status, conditionType).Reason == reason })
+}
+
+func TestNetworkAndSubnetOfOneName(t *testing.T) {
+	h := start(t)
+	network := netapitest.Network(h.ns, "default", "10.0.0.0/16")
+	h.api.Create(t, network, netapitest.Subnet(h.ns, "default", "default", "10.0.1.0/24"))
+
+	vpc := h.record(t, network)
+	require.NotEqual(t, netv1.RecordName(h.ns, "default"), vpc.Name, "the engine refuses a router with the name of its switch")
 }
 
 func TestNetworkWritesItsRecord(t *testing.T) {
@@ -579,7 +588,7 @@ func TestNetworkRangesOfThePlatform(t *testing.T) {
 
 	// A router that has Subnets in such a range keeps it: a converted one stays.
 	live := netapitest.Network(h.ns, "live", "203.0.113.0/26")
-	router := netv1.RecordName(h.ns, "live")
+	router := netv1.NetworkRecordName(h.ns, "live")
 	record := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: router + "-s"}, Spec: fabricv1.SubnetSpec{Vpc: router, CIDRBlock: "203.0.113.0/27"}}
 	h.api.Create(t, record, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}})
 	t.Cleanup(func() { require.NoError(t, client.IgnoreNotFound(h.api.Client.Delete(context.Background(), record))) })

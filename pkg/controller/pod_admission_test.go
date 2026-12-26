@@ -188,7 +188,7 @@ func TestPodSecurityGroups(t *testing.T) {
 				Namespace: tc.namespace, Name: "p",
 				Annotations: map[string]string{"fabric.cloudyfolks.io/security_groups": tc.groups},
 			}}
-			groups, err := f.fakeController.fakeController.securityGroupRecords(pod, util.OvnProvider)
+			groups, err := f.fakeController.fakeController.securityGroupRecords(pod, util.OvnProvider, f.record)
 			if tc.reason != "" {
 				requireRefusal(t, err, tc.reason)
 				return

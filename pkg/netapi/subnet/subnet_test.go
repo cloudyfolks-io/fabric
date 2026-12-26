@@ -121,7 +121,7 @@ func (h *harness) network(t *testing.T, namespace, name string, cidrs ...string)
 	t.Helper()
 	n := netapitest.Network(namespace, name, cidrs...)
 	h.Create(t, n)
-	n.Status.OVNName = netv1.RecordName(namespace, name)
+	n.Status.OVNName = netv1.NetworkRecordName(namespace, name)
 	require.NoError(t, h.Client.Status().Update(context.Background(), n))
 	return n
 }
@@ -190,7 +190,7 @@ func TestSubnet(t *testing.T) {
 	require.False(t, ready(s), "ready before the engine made the switch")
 
 	r := h.record(t, name)
-	require.Equal(t, netv1.RecordName(h.ns, "n"), r.Spec.Vpc)
+	require.Equal(t, netv1.NetworkRecordName(h.ns, "n"), r.Spec.Vpc)
 	require.Equal(t, "10.0.1.0/24", r.Spec.CIDRBlock)
 	require.Equal(t, "10.0.1.1", r.Spec.Gateway)
 	require.Equal(t, []string{"10.0.1.1", "10.0.1.20..10.0.1.40", "10.0.1.9"}, r.Spec.ExcludeIps)
@@ -362,7 +362,7 @@ func (h *harness) bedrockRecord(t *testing.T, name string) *fabricv1.Subnet {
 	r := &fabricv1.Subnet{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: fabricv1.SubnetSpec{
-			Vpc: netv1.RecordName(h.ns, "n"), CIDRBlock: "10.0.1.0/24", Gateway: "10.0.1.1", ExcludeIps: []string{"10.0.1.1"},
+			Vpc: netv1.NetworkRecordName(h.ns, "n"), CIDRBlock: "10.0.1.0/24", Gateway: "10.0.1.1", ExcludeIps: []string{"10.0.1.1"},
 			Provider: "s." + h.ns + ".fabric", EnableDHCP: true, DHCPv4Options: "mtu=1400", Mtu: 1400,
 		},
 	}

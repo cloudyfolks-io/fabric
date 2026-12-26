@@ -64,6 +64,7 @@ type converter struct {
 	identity map[string]map[string]string // Vpc -> ExternalNetwork -> address
 
 	subnetObjectsBy map[string]*netv1.Subnet // by Subnet record
+	groupNamespaces map[string]string        // by SecurityGroup record
 	balanced        map[string]bool          // the VIPs of the converted balancers, "<Vpc>/<address>"
 
 	objects []client.Object
@@ -96,8 +97,9 @@ func Convert(dump *Dump, opts Options) (*Plan, error) {
 	}
 	steps := []func() error{
 		c.providerNetworks, c.bgpConfigurations, c.externalNetworks,
-		c.identities, c.networkObjects, c.subnetObjects, c.checkPortSecurity, c.ipPools,
+		c.identities, c.networkObjects, c.subnetObjects, c.ipPools,
 		func() error { return c.securityGroups(opts.ConvertGroups) },
+		c.checkInterfaces,
 		c.elasticIPs, c.internetGateways, c.loadBalancers, c.privateIPs, c.peerings, c.leftovers,
 	}
 	for _, step := range steps {
@@ -156,8 +158,7 @@ func (c *converter) load() error {
 	if err != nil {
 		return err
 	}
-	c.usage, err = readUsage(c.dump)
-	return err
+	return c.readUsage()
 }
 
 // namespaceOf finds the namespace of an old object. A person decides first, then what the

@@ -760,7 +760,7 @@ func (c *Controller) reconcileAllocateSubnets(pod *v1.Pod, needAllocatePodNets [
 				oldSgList, _ = c.getPortSg(existingLsp)
 			}
 
-			securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName)
+			securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName, podNet.Subnet)
 			if err != nil {
 				recordFailure("securityGroupRecords", err)
 				return nil, err
@@ -1363,7 +1363,7 @@ func (c *Controller) handleDeletePod(key string) (err error) {
 		}
 
 		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-		securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName)
+		securityGroups, err := c.securityGroupRecords(pod, podNet.ProviderName, podNet.Subnet)
 		if err != nil {
 			klog.Error(err)
 		}
@@ -1472,7 +1472,7 @@ func (c *Controller) handleUpdatePodSecurity(key string) error {
 		}
 
 		c.syncVirtualPortsQueue.Add(podNet.Subnet.Name)
-		securityGroups, refused, err := c.permittedSecurityGroupRecords(pod, podNet.ProviderName)
+		securityGroups, refused, err := c.permittedSecurityGroupRecords(pod, podNet.ProviderName, podNet.Subnet)
 		if err != nil {
 			return err
 		}

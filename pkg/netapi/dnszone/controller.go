@@ -182,7 +182,7 @@ func (r *reconciler) attachment(ctx context.Context, zone *netv1.DNSZone) (attac
 		case err != nil:
 			return at, err
 		case network.Status.OVNName == "":
-			at.pending[netapi.OVNName(network, "", netv1.RecordName)] = true
+			at.pending[netapi.OVNName(network, "", netv1.NetworkRecordName)] = true
 			at.reason, at.message = netv1.ReasonPending, "waiting for Network "+key.String()
 		default:
 			at.vpcs[network.Status.OVNName] = key

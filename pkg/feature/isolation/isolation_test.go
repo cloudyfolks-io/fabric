@@ -73,6 +73,7 @@ func TestSync(t *testing.T) {
 
 	want := []string{
 		`from-lport 20000 drop ip || arp`,
+		`from-lport 20500 allow-related ct.est && ct.dnat && !ct.rpl`,
 		`from-lport 20500 allow-related ip4.dst == {10.96.0.0/12}`,
 		`from-lport 21000 allow inport == {"ns-subnet-ns-network"}`,
 		`from-lport 21000 allow-related arp && arp.tpa == {10.1.0.1} && arp.spa != {10.1.0.1}`,

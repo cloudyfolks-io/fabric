@@ -86,7 +86,8 @@ type IsolationExceptions struct {
 	// +listType=atomic
 	// +optional
 	From []string `json:"from,omitempty"`
-	// Ranges that ports of the Subnet may open connections to.
+	// Ranges that ports of the Subnet may open connections to. Removing a range does not close
+	// the open connections to Services that it allowed. They close when no range is left.
 	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="self.all(c, isCIDR(c))",message="to takes CIDRs"

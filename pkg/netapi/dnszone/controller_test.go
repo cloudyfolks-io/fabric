@@ -201,7 +201,7 @@ func TestNetworkOfAnotherNamespace(t *testing.T) {
 
 func TestNetworkWithoutVpcKeepsOnlyItsRecord(t *testing.T) {
 	e := start(t)
-	vpcA, vpcB := netv1.RecordName(e.ns, "a"), netv1.RecordName(e.ns, "b")
+	vpcA, vpcB := netv1.NetworkRecordName(e.ns, "a"), netv1.NetworkRecordName(e.ns, "b")
 	e.network(t, e.ns, "a", vpcA, "")
 	b := e.network(t, e.ns, "b", vpcB, "")
 	z := e.zone(t, "z", "z.test", record("db", "10.0.1.5"))

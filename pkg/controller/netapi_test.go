@@ -59,7 +59,7 @@ func TestPodHooksLeaveEngineNamesAlone(t *testing.T) {
 	require.ErrorContains(t, err, "not started")
 	require.Equal(t, "ns/s", name)
 
-	groups, err := c.securityGroupRecords(pod, util.OvnProvider)
+	groups, err := c.securityGroupRecords(pod, util.OvnProvider, &fabricv1.Subnet{})
 	require.NoError(t, err)
 	require.Equal(t, podSecurityGroups(pod, util.OvnProvider), groups)
 

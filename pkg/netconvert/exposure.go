@@ -35,6 +35,7 @@ func (c *converter) securityGroups(convert groupConverter) error {
 	}
 
 	namespaces := map[string]string{}
+	c.groupNamespaces = namespaces
 	for i := range records {
 		record := &records[i]
 		if ns, ok := c.namespaceOf("SecurityGroup", record, nil, c.usage.groups[record.Name]); ok {
@@ -52,11 +53,6 @@ func (c *converter) securityGroups(convert groupConverter) error {
 		if namespace == "" {
 			c.block(object, "no namespace: name one in the overrides")
 			continue
-		}
-		for _, user := range slices.Sorted(maps.Keys(c.usage.groups[record.Name])) {
-			if user != namespace && (!slices.Contains(c.cfg.PlatformNamespaces, user) || !slices.Contains(c.cfg.PlatformNamespaces, namespace)) {
-				c.block(object, "workloads of the namespace %s use it, which cannot use a group of %s", user, namespace)
-			}
 		}
 		for _, peer := range peersOf(spec) {
 			if peer.SecurityGroupRef != nil && namespaces[peer.SecurityGroupRef.Name] != namespace {

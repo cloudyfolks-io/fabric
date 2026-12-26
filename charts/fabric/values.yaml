@@ -10,7 +10,7 @@ global:
   images:
     fabric:
       repository: fabric
-      tag: v1.2.9
+      tag: v2.0.0-rc.1
     # The data plane of the platform gateway. It is not below registry.address.
     envoy:
       repository: docker.io/envoyproxy/envoy
@@ -598,7 +598,7 @@ ovsOvn:
       pullPolicy: ""
     # -- DPDK image tag.
     # @section -- OVS/OVN daemons configuration
-    tag: v1.2.9
+    tag: v2.0.0-rc.1
     # -- Affinity for the ovs-ovn-dpdk DaemonSet.
     # @section -- OVS/OVN daemons configuration
     affinity: {}

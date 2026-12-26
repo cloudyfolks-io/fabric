@@ -290,7 +290,7 @@ func (r *reconciler) plan(ctx context.Context, eip *netv1.ElasticIP, network *ne
 			}
 			continue
 		}
-		if netapi.OVNName(gatewayNetwork, gatewayNetwork.Status.OVNName, netv1.RecordName) == forwards.router {
+		if netapi.OVNName(gatewayNetwork, gatewayNetwork.Status.OVNName, netv1.NetworkRecordName) == forwards.router {
 			continue
 		}
 		serving, err := r.serving(ownerOf(eip), forwards)
