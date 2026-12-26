@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -921,8 +922,8 @@ func waitForRouterPortIP(ctx context.Context, interval time.Duration, vpcName, s
 		return lastErr == nil && routerPortHasIP(networks, ip), nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("waiting for OVN logical router port %s with the IPv4 from %s (status %q, OVN networks %q, last query error %v): %w",
-			portName, args[1], address, networks, lastErr, err)
+		return "", fmt.Errorf("waiting for OVN logical router port %s with the IPv4 from %s (status %q, OVN networks %q): %w",
+			portName, args[1], address, networks, errors.Join(err, lastErr))
 	}
 	return ip, nil
 }
@@ -1346,7 +1347,7 @@ func parseTorTable(routes, paths []byte) (torTable, error) {
 		return torTable{}, fmt.Errorf("invalid ToR BGP paths: %w", err)
 	}
 	if table.routes == nil || bgp.Routes == nil {
-		return torTable{}, fmt.Errorf("missing ToR forwarding table or BGP paths")
+		return torTable{}, errors.New("missing ToR forwarding table or BGP paths")
 	}
 	table.paths = bgp.Routes
 	return table, nil
