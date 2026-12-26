@@ -98,6 +98,7 @@ func TestAddVpcExternalSubnetKeepsTheAddressOfAnOldEip(t *testing.T) {
 	fc := newExternalPortController(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc1"}})
 	c := fc.fakeController
 	createLegacyEip(t, c, legacyEip("vpc1-public", "public", util.OvnEipTypeLRP, "192.0.2.77", externalPortMAC))
+	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc1-public", true).Return(nil, nil)
 	fc.mockOvnClient.EXPECT().CreateLogicalPatchPort("public", "vpc1", "public-vpc1", "vpc1-public", "192.0.2.77/24", externalPortMAC, "chassis-gw").Return(nil)
 
 	require.NoError(t, c.handleAddVpcExternalSubnet("vpc1", "public"))
@@ -134,6 +135,44 @@ func TestEnsureVpcExternalPortsRecordsAnExistingPort(t *testing.T) {
 
 	require.Equal(t, []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.55", MAC: externalPortMAC}}, storedExternalPorts(t, c, "vpc1"))
 	requirePortAddress(t, c, "vpc1-public", "192.0.2.55")
+}
+
+func TestMarkedPortSurvivesVpcSyncAndAnotherRestart(t *testing.T) {
+	vpc := &fabricv1.Vpc{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared"},
+		Spec:       fabricv1.VpcSpec{EnableExternal: true, ExtraExternalSubnets: []string{"public"}},
+	}
+	live := ovnnb.LogicalRouterPort{
+		Name: "shared-public", MAC: externalPortMAC, Networks: []string{"192.0.2.68/24"},
+		ExternalIDs: map[string]string{util.RouterPortKey: "public"},
+	}
+	for restart := range 2 {
+		fc := newExternalPortController(t, vpc)
+		c := fc.fakeController
+		createLegacyEip(t, c, legacyEip(live.Name, "public", util.OvnEipTypeLRP, "192.0.2.77", "00:00:00:00:00:12"))
+		fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return([]ovnnb.LogicalRouterPort{live}, nil)
+		if restart == 0 {
+			fc.mockOvnClient.EXPECT().GetLogicalRouterPort(live.Name, true).Return(&live, nil)
+		}
+		require.NoError(t, c.InitIPAM())
+		requirePortAddress(t, c, live.Name, "192.0.2.68")
+		require.NoError(t, c.ensureVpcExternalPorts(vpc))
+		requirePortAddress(t, c, live.Name, "192.0.2.68")
+		vpc = vpc.DeepCopy()
+		vpc.Status.ExternalPorts = storedExternalPorts(t, c, vpc.Name)
+		require.Equal(t, []fabricv1.VpcExternalPort{{Subnet: "public", IP: "192.0.2.68", MAC: live.MAC}}, vpc.Status.ExternalPorts)
+	}
+}
+
+func TestMarkedPortOnAnotherSubnetCannotBeReassigned(t *testing.T) {
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "shared"}}
+	fc := newExternalPortController(t, vpc)
+	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("shared-public", true).Return(&ovnnb.LogicalRouterPort{
+		ExternalIDs: map[string]string{util.RouterPortKey: "other"},
+	}, nil)
+	_, known, err := fc.fakeController.knownExternalPort(vpc, "public")
+	require.ErrorContains(t, err, "different subnet")
+	require.False(t, known)
 }
 
 func TestDelVpcExternalSubnetReleasesTheAddress(t *testing.T) {

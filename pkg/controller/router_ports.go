@@ -45,13 +45,23 @@ func vpcExternalPort(vpc *fabricv1.Vpc, subnet string) (fabricv1.VpcExternalPort
 	return vpc.Status.ExternalPorts[i], true
 }
 
-// knownExternalPort returns the address that the port of the Vpc on the subnet has: of
-// the status of the Vpc, of the OvnEip of an earlier release, or of the port itself.
+// Keep restoreRouterPorts' precedence on every sync. A marked port can
+// already be in use while Vpc status and the old EIP have yet to catch up.
 func (c *Controller) knownExternalPort(vpc *fabricv1.Vpc, subnet string) (fabricv1.VpcExternalPort, bool, error) {
 	if port, ok := vpcExternalPort(vpc, subnet); ok {
 		return port, true, nil
 	}
 	name := vpc.Name + "-" + subnet
+	lrp, err := c.OVNNbClient.GetLogicalRouterPort(name, true)
+	if err != nil {
+		return fabricv1.VpcExternalPort{}, false, err
+	}
+	if lrp != nil && lrp.ExternalIDs[util.RouterPortKey] != "" {
+		if lrp.ExternalIDs[util.RouterPortKey] != subnet {
+			return fabricv1.VpcExternalPort{}, false, fmt.Errorf("router port %s belongs to a different subnet", name)
+		}
+		return fabricv1.VpcExternalPort{Subnet: subnet, IP: lrpIPs(lrp), MAC: lrp.MAC}, true, nil
+	}
 	eip, err := c.legacyLrpEip(name, subnet)
 	if err != nil {
 		return fabricv1.VpcExternalPort{}, false, err
@@ -62,10 +72,6 @@ func (c *Controller) knownExternalPort(vpc *fabricv1.Vpc, subnet string) (fabric
 		}
 	}
 
-	lrp, err := c.OVNNbClient.GetLogicalRouterPort(name, true)
-	if err != nil {
-		return fabricv1.VpcExternalPort{}, false, err
-	}
 	if lrp == nil {
 		return fabricv1.VpcExternalPort{}, false, nil
 	}
