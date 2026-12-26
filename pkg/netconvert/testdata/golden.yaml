@@ -256,6 +256,7 @@ metadata:
 spec:
   cidrs:
   - 10.30.0.0/24
+  internetAccess: Private
 status:
   externalAddresses:
   - address: 192.168.77.31
@@ -277,6 +278,7 @@ metadata:
 spec:
   cidrs:
   - 10.31.0.0/24
+  internetAccess: Private
 status:
   externalAddresses:
   - address: 192.168.77.32
@@ -298,6 +300,7 @@ metadata:
 spec:
   cidrs:
   - 10.32.0.0/24
+  internetAccess: Private
 status:
   externalAddresses:
   - address: 192.168.77.33
@@ -323,6 +326,7 @@ spec:
   cidrs:
   - 10.1.0.0/24
   - 100.69.0.0/24
+  internetAccess: Private
 status:
   externalAddresses:
   - address: 192.168.77.10
@@ -346,9 +350,8 @@ metadata:
   namespace: t-bbbbbbbbbb
 spec:
   cidrs:
-  - 10.0.0.0/8
   - 172.16.0.0/12
-  - 192.168.0.0/16
+  internetAccess: Private
 status:
   externalAddresses:
   - address: 192.168.77.11
@@ -396,6 +399,7 @@ metadata:
 spec:
   cidrs:
   - 10.30.0.0/24
+  default: true
   dhcp:
     dnsServers:
     - 10.240.1.53
@@ -480,6 +484,7 @@ metadata:
 spec:
   cidrs:
   - 10.1.0.0/24
+  default: true
   dhcp:
     dnsServers:
     - 10.240.1.53
@@ -518,8 +523,20 @@ status:
       "reason": "the gateway also translates 100.69.0.0/24, which no SNAT rule does today"
     },
     {
+      "object": "fabric.cloudyfolks.io/Subnet green-subnet",
+      "reason": "it binds the namespace platform, whose default is the Subnet blue-subnet; the record keeps its binding"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Subnet red-subnet",
+      "reason": "it binds the namespace platform, whose default is the Subnet blue-subnet; the record keeps its binding"
+    },
+    {
       "object": "fabric.cloudyfolks.io/Subnet t-aaaaaaaaaa-gone",
       "reason": "it is being deleted and is not converted"
+    },
+    {
+      "object": "fabric.cloudyfolks.io/Subnet t-aaaaaaaaaa-main-lb",
+      "reason": "it binds the namespace t-aaaaaaaaaa, whose default is the Subnet t-aaaaaaaaaa-web; the record keeps its binding"
     },
     {
       "object": "fabric.cloudyfolks.io/Subnet tenant-management",
@@ -555,7 +572,7 @@ status:
     },
     {
       "object": "fabric.cloudyfolks.io/Vpc t-bbbbbbbbbb-empty",
-      "reason": "it has no Subnet; the ranges of its Network are those that its SNAT rules translate"
+      "reason": "it has no Subnet. The Network takes 172.16.0.0/12 from its SNAT rules"
     }
   ],
   "blocked": [
@@ -565,7 +582,7 @@ status:
     },
     {
       "object": "fabric.cloudyfolks.io/Vpc green staticRoutes[2]",
-      "reason": "the route to 10.32.0.0/24 goes through a peering to a range that the peer does not have (transit)"
+      "reason": "the route to 10.32.0.0/24 goes through a peering to a range that the peer does not reach itself, or that does not route back through it (transit)"
     }
   ]
 }

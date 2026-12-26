@@ -11,11 +11,9 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/feature/secgroup"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/networkpeering"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
-
-// systemNamespaces may use a SecurityGroup of another namespace.
-var systemNamespaces = []string{"kube-system"}
 
 type groupConverter func([]secgroup.LegacyGroup) (map[string]netv1.SecurityGroupSpec, []secgroup.LegacyProblem, error)
 
@@ -56,7 +54,7 @@ func (c *converter) securityGroups(convert groupConverter) error {
 			continue
 		}
 		for _, user := range slices.Sorted(maps.Keys(c.usage.groups[record.Name])) {
-			if user != namespace && !slices.Contains(systemNamespaces, user) {
+			if user != namespace && (!slices.Contains(c.cfg.PlatformNamespaces, user) || !slices.Contains(c.cfg.PlatformNamespaces, namespace)) {
 				c.block(object, "workloads of the namespace %s use it, which cannot use a group of %s", user, namespace)
 			}
 		}
@@ -130,6 +128,10 @@ func (c *converter) elasticIPs() error {
 	for _, name := range slices.Sorted(maps.Keys(c.eips)) {
 		eip := c.eips[name]
 		object := ref("OvnEip", name)
+		if eip.Spec.Type == util.OvnEipTypeLSP {
+			c.block(object, "the legacy lsp switch port has no replacement in the network API")
+			continue
+		}
 		if !c.publicEip(eip) {
 			// Cleanup would free an address that nothing else takes over.
 			external := c.external[eip.Spec.ExternalSubnet]
@@ -245,13 +247,19 @@ func (c *converter) internetGateways() error {
 		return err
 	}
 	byEip := map[string][]oldSnat{}
+	addresses := map[string]int{}
 	for _, rule := range rules {
 		if eip := c.eips[rule.Spec.OvnEip]; eip == nil {
 			c.block(ref("OvnSnatRule", rule.Name), "its OvnEip is not in the dump")
 		} else if !c.isShared(eip.Spec.ExternalSubnet) {
+			if len(byEip[eip.Name]) == 0 {
+				addresses[rule.Spec.Vpc]++
+			}
 			byEip[eip.Name] = append(byEip[eip.Name], rule)
 		}
 	}
+	whole := map[string]string{}
+	owners := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(byEip)) {
 		object := ref("OvnEip", name) + " snat"
 		elastic := c.elastic[name]
@@ -300,7 +308,7 @@ func (c *converter) internetGateways() error {
 			continue
 		}
 		spec := netv1.InternetGatewaySpec{NetworkRef: netv1.LocalRef{Name: network.Name}, ElasticIPRef: netv1.LocalRef{Name: elastic.Name}}
-		if len(sources) == 0 || !c.whole(vpc, sources) {
+		if len(sources) == 0 || !c.whole(vpc, sources, addresses[vpc] > 1) {
 			for _, record := range c.subnetsOf(vpc) {
 				if slices.ContainsFunc(prefixes(record.Spec.CIDRBlock), func(p netip.Prefix) bool { return slices.Contains(sources, p) }) {
 					subnets = append(subnets, record.Name)
@@ -313,11 +321,38 @@ func (c *converter) internetGateways() error {
 					c.block(object, "the Subnet %s is not converted", record)
 					continue
 				}
+				if subnet.Namespace != network.Namespace || subnet.Spec.NetworkRef.Name != network.Name {
+					c.block(object, "the Subnet %s does not belong to %s", record, vpc)
+					continue
+				}
+				if owner := owners[record]; owner != "" {
+					c.block(object, "the Subnet %s already has the gateway %s", record, owner)
+					continue
+				}
+				owners[record] = name
 				spec.SubnetRefs = append(spec.SubnetRefs, netv1.LocalRef{Name: subnet.Name})
+			}
+			if len(spec.SubnetRefs) == 0 {
+				continue
 			}
 		}
 		if len(spec.SubnetRefs) == 0 {
-			if added := notIn(network.Spec.CIDRs, sources); len(added) != 0 {
+			if owner := whole[vpc]; owner != "" {
+				c.block(object, "the whole Network %s already has the gateway %s", vpc, owner)
+				continue
+			}
+			covered := slices.Clone(sources)
+			for _, record := range subnets {
+				if s := c.subnets[record]; s != nil {
+					covered = append(covered, prefixes(s.Spec.CIDRBlock)...)
+				}
+			}
+			if missing := c.uncoveredSpokes(vpc, covered); len(missing) != 0 {
+				c.block(object, "the gateway would translate spoke addresses %s that its SNAT rules do not cover", strings.Join(missing, ", "))
+				continue
+			}
+			whole[vpc] = name
+			if added := notIn(network.Spec.CIDRs, covered); len(added) != 0 {
 				c.skip(object, "the gateway also translates %s, which no SNAT rule does today", strings.Join(added, ", "))
 			}
 		}
@@ -326,6 +361,29 @@ func (c *converter) internetGateways() error {
 		c.emit("InternetGateway", out)
 	}
 	return nil
+}
+
+// A whole-Network gateway translates every IPv4 route back to a peer that takes
+// its default. Compare that set with the union of this address's sources alone.
+func (c *converter) uncoveredSpokes(vpc string, sources []netip.Prefix) []string {
+	// A catch-all SNAT covers every address. UnroutedSources ignores a default
+	// route because it does not grant consent to transit.
+	if slices.Contains(sources, netip.PrefixFrom(netip.IPv4Unspecified(), 0)) {
+		return nil
+	}
+	var routes []netip.Prefix
+	for peer := range c.peers(c.vpcs[vpc]) {
+		if !c.defaultThrough(peer, vpc) {
+			continue
+		}
+		own, transit := c.routesThrough(vpc, peer)
+		for _, route := range prefixes(append(own, transit...)...) {
+			if route.Bits() != 0 {
+				routes = append(routes, route)
+			}
+		}
+	}
+	return networkpeering.UnroutedSources(cover(routes), cover(sources))
 }
 
 func (c *converter) loadBalancers() error {

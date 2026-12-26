@@ -330,6 +330,21 @@ The controller ignores the pod annotation `fabric.cloudyfolks.io/aaps`, and it
 does not update `virtual-parents` of the switch port of a `Vip`. A `Vip` with a
 `selector` no longer follows its pods. A `PrivateIP` with holders replaces this.
 
+For an offline conversion, pass `netconvert plan -config FILE` the `data` map
+of the destination `kube-system/fabric-network-config` ConfigMap in YAML or JSON.
+The plan checks transit, address reservations and port security with those values.
+Without that file it uses the defaults of a fresh Fabric install. Review the
+platform namespaces before applying the plan. A workload cannot grant its own
+namespace an exemption.
+
+An operator can list exact existing Subnet ranges in `retained-subnet-cidrs`.
+The adopted router must already have the range on a switch. This does not let
+tenants allocate new Subnets outside policy or use the platform or router links.
+For a router with no Subnets, the planner selects usable ranges from its SNAT
+rules. Shared services still translate their private source ranges independently.
+The plan blocks conflicting SNAT addresses and peering links whose two existing
+addresses cannot be kept on one IPv4 /30.
+
 `netconvert` makes a `PrivateIP` of each `Vip` which is not named like its
 Subnet, with the address and MAC of the `Vip`. Its holders are the virtual
 machines and pods whose living pods name the `Vip`. Read `Skipped` in the plan:

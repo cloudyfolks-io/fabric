@@ -6,12 +6,15 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
@@ -60,14 +63,18 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	sameNamespace := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return gateways(ctx, obj.GetNamespace())
 	})
+	every := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		return gateways(ctx, "")
+	})
 	return ctrl.NewControllerManagedBy(mgr).Named(name).
 		For(&netv1.InternetGateway{}).
 		Watches(&netv1.InternetGateway{}, sameNamespace).
 		Watches(&netv1.Network{}, sameNamespace).
 		Watches(&netv1.Subnet{}, sameNamespace).
 		Watches(&netv1.ElasticIP{}, sameNamespace).
-		Watches(&netv1.ExternalNetwork{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-			return gateways(ctx, "")
-		})).
+		Watches(&netv1.ExternalNetwork{}, every).
+		// A peering of another namespace decides whose traffic leaves by a gateway.
+		Watches(&netv1.NetworkPeering{}, every).
+		Watches(&fabricv1.Vpc{}, every, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Complete(r)
 }

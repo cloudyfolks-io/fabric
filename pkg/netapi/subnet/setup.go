@@ -51,6 +51,8 @@ func setup(mgr manager.Manager, d *netapi.Deps, libs libraries) error {
 		For(&netv1.Subnet{}).
 		// A Subnet that goes or changes may free a range for another one.
 		Watches(&netv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.siblings), builder.WithPredicates(holdingChanged)).
+		// The default of a namespace may be on another Network.
+		Watches(&netv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(r.ofNamespace), builder.WithPredicates(holdingChanged)).
 		Watches(&netv1.Network{}, handler.EnqueueRequestsFromMapFunc(r.ofNetwork)).
 		Watches(&fabricv1.Subnet{}, handler.EnqueueRequestsFromMapFunc(ofRecord)).
 		Watches(&netv1.DNSZone{}, handler.EnqueueRequestsFromMapFunc(r.ofNamespace)).

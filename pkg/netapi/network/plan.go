@@ -115,7 +115,9 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	})
 	if out.EnableExternal {
 		for _, route := range defaultRoutes(in, subnets, implicit, bgp) {
-			routes.add(route)
+			if !throughPeering(in.parts, route.CIDR) {
+				routes.add(route)
+			}
 		}
 	}
 	for _, route := range in.spec.StaticRoutes {
@@ -124,6 +126,11 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	policies := newMerge(func(r *fabricv1.PolicyRoute) [2]any { return [2]any{r.Priority, r.Match} })
 	peerings := newMerge(func(p *fabricv1.VpcPeering) string { return p.RemoteVpc })
 	for _, part := range in.parts {
+		// Shared egress also reroutes IPv4 by policy. Keeping only the
+		// peering's static default would still send traffic to the gateway.
+		if part.Egress == netv1.EgressShared && throughPeering(in.parts, defaultRouteV4) {
+			continue
+		}
 		for _, route := range part.StaticRoutes {
 			if route.Policy == "" {
 				route.Policy = fabricv1.PolicyDst
@@ -139,6 +146,34 @@ func planRouter(in routerInput) fabricv1.VpcSpec {
 	}
 	out.StaticRoutes, out.PolicyRoutes, out.VpcPeerings = routes.items, policies.items, peerings.items
 	return out
+}
+
+// throughPeering says whether the Network leaves for the range through a peering, which is
+// then its way out.
+func throughPeering(parts []netapi.RouterParts, cidr string) bool {
+	return slices.ContainsFunc(parts, func(p netapi.RouterParts) bool {
+		return len(p.Peerings) != 0 && slices.ContainsFunc(p.StaticRoutes, func(r fabricv1.StaticRoute) bool {
+			return r.CIDR == cidr && r.RouteTable == "" && r.Policy != fabricv1.PolicySrc
+		})
+	})
+}
+
+// peeringHop checks both generations. A replacement can reuse a connection
+// range even when the previous peer has already left the record.
+func peeringHop(in routerInput, hop string) bool {
+	for _, peer := range in.current.VpcPeerings {
+		if peer != nil && inside(hop, peer.LocalConnectIP) {
+			return true
+		}
+	}
+	for _, part := range in.parts {
+		for _, peer := range part.Peerings {
+			if inside(hop, peer.LocalConnectIP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // defaultRoutes keeps the next hop of the record while it is on an attached switch.
@@ -161,7 +196,7 @@ func defaultRoutes(in routerInput, subnets []string, implicit bool, bgp int) []*
 		}
 		var hop string
 		for _, r := range in.current.StaticRoutes {
-			if bgp < 0 && r.CIDR == cidr && r.RouteTable == "" && r.Policy != fabricv1.PolicySrc &&
+			if bgp < 0 && r.CIDR == cidr && r.RouteTable == "" && r.Policy != fabricv1.PolicySrc && !peeringHop(in, r.NextHopIP) &&
 				(implicit || slices.ContainsFunc(subnets, func(s string) bool { return inside(r.NextHopIP, in.switches[s]) })) {
 				hop = r.NextHopIP
 				break
@@ -235,7 +270,7 @@ func egressMode(spec netv1.NetworkSpec, parts []netapi.RouterParts) string {
 		return netv1.EgressDedicated
 	case spec.InternetAccess == netv1.InternetAccessPrivate:
 		return netv1.EgressPrivate
-	case has(netv1.EgressShared):
+	case has(netv1.EgressShared) && !throughPeering(parts, defaultRouteV4):
 		return netv1.EgressShared
 	default:
 		return netv1.EgressNone

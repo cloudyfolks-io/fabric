@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 )
 
 // Permitted says whether objects of userNS may use an object of ownerNS. A cluster object
@@ -49,4 +50,25 @@ func MayAttach(ctx context.Context, c client.Reader, cfg Config, podNS string, s
 		return true, nil
 	}
 	return Permitted(ctx, c, s.Namespace, s.Spec.AllowedNamespaces, podNS)
+}
+
+// AttachableSubnet returns the current owner of a switch that the workload
+// namespace may use. A retained IP alone does not grant access to a switch.
+func AttachableSubnet(ctx context.Context, c client.Reader, cfg Config, namespace string, record *fabricv1.Subnet) (*netv1.Subnet, error) {
+	l := record.Labels
+	key := types.NamespacedName{Namespace: l[netv1.LabelOwnerNamespace], Name: l[netv1.LabelOwnerName]}
+	if l[netv1.LabelOwnerKind] != "Subnet" || key.Namespace == "" || key.Name == "" {
+		return nil, nil
+	}
+	subnet := &netv1.Subnet{}
+	if err := c.Get(ctx, key, subnet); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if OVNName(subnet, subnet.Status.OVNName, netv1.RecordName) != record.Name {
+		return nil, nil
+	}
+	if permitted, err := MayAttach(ctx, c, cfg, namespace, subnet); err != nil || !permitted {
+		return nil, err
+	}
+	return subnet, nil
 }

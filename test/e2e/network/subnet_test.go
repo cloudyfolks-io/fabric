@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -124,5 +125,45 @@ var _ = framework.Describe("[group:network] subnet", func() {
 		}
 		framework.ExpectNoError(c.Patch(ctx, network, client.MergeFrom(before)))
 		subnetSpecWait(c, foreign, netv1.ConditionReady, netv1.ReasonReady)
+	})
+
+	framework.ConformanceIt("should attach pods that name no Subnet to the default Subnet of a new Network", func() {
+		ctx := context.Background()
+		c := subnetSpecClient(f)
+		namespace := f.Namespace.Name
+
+		subnetSpecCreate(c, &netv1.Network{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "net"},
+			Spec:       netv1.NetworkSpec{CIDRs: []string{"10.207.0.0/16"}},
+		})
+		own := &netv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "own"},
+			Spec:       netv1.SubnetSpec{NetworkRef: netv1.ObjectRef{Name: "net"}, CIDRs: []string{"10.207.1.0/24"}, Default: true},
+		}
+		subnetSpecCreate(c, own)
+		subnetSpecWait(c, own, netv1.ConditionReady, netv1.ReasonReady)
+		framework.WaitUntil(2*time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+			ns := &corev1.Namespace{}
+			err := c.Get(ctx, client.ObjectKey{Name: namespace}, ns)
+			return ns.Annotations[util.LogicalSwitchAnnotation] == own.Status.OVNName, err
+		}, "the namespace points at the default Subnet")
+
+		pod := f.PodClient().CreateSync(framework.MakePod(namespace, "plain", nil, nil, framework.AgnhostImage, nil, []string{"pause"}))
+		ginkgo.DeferCleanup(func() { f.PodClient().DeleteSync(pod.Name) })
+		framework.ExpectEqual(pod.Annotations[util.LogicalSwitchAnnotation], own.Status.OVNName)
+		address, err := netip.ParseAddr(pod.Status.PodIP)
+		framework.ExpectNoError(err)
+		framework.ExpectTrue(netip.MustParsePrefix("10.207.1.0/24").Contains(address), pod.Status.PodIP)
+
+		ginkgo.By("Taking the field away")
+		framework.ExpectNoError(c.Get(ctx, client.ObjectKeyFromObject(own), own))
+		before := own.DeepCopy()
+		own.Spec.Default = false
+		framework.ExpectNoError(c.Patch(ctx, own, client.MergeFrom(before)))
+		framework.WaitUntil(2*time.Second, time.Minute, func(ctx context.Context) (bool, error) {
+			ns := &corev1.Namespace{}
+			err := c.Get(ctx, client.ObjectKey{Name: namespace}, ns)
+			return ns.Annotations[util.LogicalSwitchAnnotation] != own.Status.OVNName, err
+		}, "the namespace is bound no longer")
 	})
 })

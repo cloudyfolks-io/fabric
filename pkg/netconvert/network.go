@@ -7,8 +7,12 @@ import (
 	"strconv"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/feature/rangepolicy"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/networkpeering"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -87,24 +91,93 @@ func destination(cidr string) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
-// peerRoute says whether a static route is what a NetworkPeering gives: a range of the
-// peer through the link to it.
-func (c *converter) peerRoute(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (link, toPeer bool) {
+// linkPeer names the peer that a static route goes to.
+func (c *converter) linkPeer(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (string, bool) {
 	hop, err := netip.ParseAddr(route.NextHopIP)
-	if err != nil {
-		return false, false
+	if err != nil || route.RouteTable != "" || route.Policy == fabricv1.PolicySrc {
+		return "", false
 	}
 	for name, peering := range c.peers(vpc) {
-		if !slices.ContainsFunc(prefixes(peering.LocalConnectIP), func(p netip.Prefix) bool { return p.Contains(hop) }) {
+		if slices.ContainsFunc(prefixes(peering.LocalConnectIP), func(p netip.Prefix) bool { return p.Contains(hop) }) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// peerRoute says whether a static route goes through a peering, and whether it is to a
+// range of that peer.
+func (c *converter) peerRoute(vpc *fabricv1.Vpc, route *fabricv1.StaticRoute) (link, toPeer bool) {
+	name, link := c.linkPeer(vpc, route)
+	if !link {
+		return false, false
+	}
+	to, ok := destination(route.CIDR)
+	return true, ok && slices.ContainsFunc(c.subnetsOf(name), func(s *fabricv1.Subnet) bool {
+		return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return contains(p, to) })
+	})
+}
+
+// passes says whether the peer gives the Vpc the range beyond its own ones: it leaves for
+// it by itself. A default route leaves not through a peering. Another range goes through
+// a peering of the peer to a router that routes back the same way.
+func (c *converter) passes(vpc, peer string, to netip.Prefix) bool {
+	through := c.vpcs[peer]
+	return to.Addr().Is4() && through != nil && slices.ContainsFunc(through.Spec.StaticRoutes, func(route *fabricv1.StaticRoute) bool {
+		have, ok := destination(route.CIDR)
+		if !ok || route.RouteTable != "" || route.Policy == fabricv1.PolicySrc || !contains(have, to) {
+			return false
+		}
+		link, toPeer := c.peerRoute(through, route)
+		if to.Bits() == 0 {
+			return !link
+		}
+		third, _ := c.linkPeer(through, route)
+		return link && toPeer && c.routesBack(third, peer, vpc)
+	})
+}
+
+// routesBack uses the same coverage rule as the hub's transit drop policies.
+// Network objects may still be under construction, so use the source records.
+func (c *converter) routesBack(from, hub, to string) bool {
+	vpc := c.vpcs[from]
+	if vpc == nil {
+		return false
+	}
+	var sources, routes []string
+	for _, s := range c.subnetsOf(to) {
+		sources = append(sources, ipv4(cidrsOf(s))...)
+	}
+	for _, route := range vpc.Spec.StaticRoutes {
+		if via, link := c.linkPeer(vpc, route); link && via == hub {
+			if p, ok := destination(route.CIDR); ok {
+				routes = append(routes, p.String())
+			}
+		}
+	}
+	return len(sources) != 0 && len(networkpeering.UnroutedSources(sources, routes)) == 0
+}
+
+func (c *converter) defaultThrough(name, hub string) bool {
+	peer := c.vpcs[name]
+	return peer != nil && slices.ContainsFunc(peer.Spec.StaticRoutes, func(route *fabricv1.StaticRoute) bool {
+		via, link := c.linkPeer(peer, route)
+		return route.CIDR == "0.0.0.0/0" && link && via == hub
+	})
+}
+
+// takers are the ranges of the peers whose default route goes through the Vpc.
+func (c *converter) takers(vpc string) []netip.Prefix {
+	var out []netip.Prefix
+	for name := range c.peers(c.vpcs[vpc]) {
+		if !c.defaultThrough(name, vpc) {
 			continue
 		}
-		to, ok := destination(route.CIDR)
-		inPeer := ok && slices.ContainsFunc(c.subnetsOf(name), func(s *fabricv1.Subnet) bool {
-			return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return contains(p, to) })
-		})
-		return true, inPeer
+		for _, s := range c.subnetsOf(name) {
+			out = append(out, prefixes(s.Spec.CIDRBlock)...)
+		}
 	}
-	return false, false
+	return out
 }
 
 // staticRoutes returns the routes that a Network states itself. The default route through
@@ -135,7 +208,10 @@ func (c *converter) staticRoutes(vpc *fabricv1.Vpc, cidrs []string) []netv1.Stat
 		case isDefault && gateways[route.NextHopIP]:
 		case link && toPeer:
 		case link:
-			c.block(object, "the route to %s goes through a peering to a range that the peer does not have (transit)", route.CIDR)
+			name, _ := c.linkPeer(vpc, route)
+			if to, ok := destination(route.CIDR); !ok || !c.passes(vpc.Name, name, to) {
+				c.block(object, "the route to %s goes through a peering to a range that the peer does not reach itself, or that does not route back through it (transit)", route.CIDR)
+			}
 		case !isDefault && inside && len(prefixes(route.CIDR)) == 1:
 			out = append(out, netv1.StaticRoute{CIDR: prefixes(route.CIDR)[0].String(), NextHop: route.NextHopIP})
 		default:
@@ -145,9 +221,9 @@ func (c *converter) staticRoutes(vpc *fabricv1.Vpc, cidrs []string) []netv1.Stat
 	return out
 }
 
-// whole says whether SNAT of these sources is SNAT of the whole network: a source is more
-// than one subnet, or the sources are all subnets that hold workloads.
-func (c *converter) whole(vpc string, sources []netip.Prefix) bool {
+// A source outside the local Subnets needs the whole Network. Keep exact
+// Subnet rules separate if another address translates part of this Network.
+func (c *converter) whole(vpc string, sources []netip.Prefix, multiple bool) bool {
 	subnets := c.subnetsOf(vpc)
 	exact := func(p netip.Prefix) bool {
 		return slices.ContainsFunc(subnets, func(s *fabricv1.Subnet) bool {
@@ -156,6 +232,9 @@ func (c *converter) whole(vpc string, sources []netip.Prefix) bool {
 	}
 	if slices.ContainsFunc(sources, func(p netip.Prefix) bool { return !exact(p) }) {
 		return true
+	}
+	if multiple {
+		return false
 	}
 	return !slices.ContainsFunc(subnets, func(s *fabricv1.Subnet) bool {
 		return len(c.usage.subnets[s.Name]) != 0 && !slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool {
@@ -175,6 +254,29 @@ func (c *converter) sources(rules []oldSnat, vpc string) []netip.Prefix {
 		out = append(out, prefixes(rule.Spec.V4IpCidr)...)
 	}
 	return out
+}
+
+// A shared services gateway translates private ranges independently of the
+// Network's CIDRs. On a router with no Subnets, those rules are only candidates
+// for the required initial range. Never reserve a platform plane with one.
+func (c *converter) emptyRanges(name string, rules []oldSnat, policy rangepolicy.Policy) []netip.Prefix {
+	var shared []netip.Prefix
+	for _, rule := range rules {
+		if rule.Spec.Vpc != name {
+			continue
+		}
+		eip := c.eips[rule.Spec.OvnEip]
+		if eip == nil || !c.isShared(eip.Spec.ExternalSubnet) {
+			continue
+		}
+		shared = append(shared, prefixes(rule.Spec.V4IpCidr)...)
+	}
+	if public := c.sources(rules, name); len(public) != 0 {
+		return public
+	}
+	return slices.DeleteFunc(shared, func(p netip.Prefix) bool {
+		return rangepolicy.Check(p, policy, nil) != nil
+	})
 }
 
 func (c *converter) networkObjects() error {
@@ -205,28 +307,38 @@ func (c *converter) networkObjects() error {
 			}
 			ranges = append(ranges, prefixes(subnet.Spec.CIDRBlock)...)
 		}
-		if len(ranges) == 0 {
-			for _, rule := range rules {
-				if rule.Spec.Vpc == name {
-					ranges = append(ranges, prefixes(rule.Spec.V4IpCidr)...)
-				}
-			}
-			if len(ranges) == 0 {
-				c.block(object, "it has no Subnet and no SNAT rule, and a Network has at least one range")
-				continue
-			}
-			c.skip(object, "it has no Subnet; the ranges of its Network are those that its SNAT rules translate")
-		}
 		namespace, ok := c.namespaceOf("Vpc", vpc, vpc.Spec.Namespaces, users)
 		if !ok {
 			c.block(object, "no namespace: name one in the overrides")
 			continue
 		}
+		policy := rangepolicy.ForNamespace(c.cfg, namespace)
+		live := ranges
+		if len(live) == 0 {
+			// A router with no live switch has no foreign range to
+			// grandfather, even when a public SNAT supplies the range.
+			empty := policy
+			empty.Reserved = slices.Concat(policy.Reserved, prefixes(c.cfg.PlatformCIDRs...))
+			for _, ext := range slices.Sorted(maps.Keys(c.external)) {
+				empty.Reserved = append(empty.Reserved, prefixes(c.external[ext].Spec.CIDRs...)...)
+			}
+			ranges = c.emptyRanges(name, rules, empty)
+			if !slices.Contains(c.cfg.PlatformNamespaces, namespace) {
+				policy = empty
+			}
+			if len(ranges) == 0 {
+				c.block(object, "it has no Subnet and no usable SNAT range for the Network")
+				continue
+			}
+			c.skip(object, "it has no Subnet. The Network takes %s from its SNAT rules", strings.Join(cover(ranges), ", "))
+		}
 
 		// A range of a Network is never removed again, and a wider one than the Subnets would
 		// overlap every peer. So what SNAT translates beyond the Subnets stays out.
+		// The gateway of the Network also translates the ranges of those that leave through it.
+		given := append(slices.Clone(ranges), c.takers(name)...)
 		for _, source := range c.sources(rules, name) {
-			if len(subnets) != 0 && !slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return contains(p, source) }) {
+			if len(subnets) != 0 && !slices.ContainsFunc(given, func(p netip.Prefix) bool { return contains(p, source) }) {
 				c.skip(object, "SNAT translates %s, which is not inside a range of a Subnet; the Network does not get it", source)
 			}
 		}
@@ -235,8 +347,14 @@ func (c *converter) networkObjects() error {
 			c.block(object, "it has %d ranges and a Network takes %d", len(cidrs), maxCIDRs)
 			continue
 		}
+		for _, prefix := range prefixes(cidrs...) {
+			if refusal := rangepolicy.Check(prefix, policy, nil); refusal != nil && !rangepolicy.MayRetain(c.cfg, prefix, live) {
+				c.block(object, "%s", refusal.Message)
+			}
+		}
 
-		spec := netv1.NetworkSpec{CIDRs: cidrs, StaticRoutes: c.staticRoutes(vpc, cidrs)}
+		// A shared EgressGateway would give a way out to a router that has none today.
+		spec := netv1.NetworkSpec{CIDRs: cidrs, StaticRoutes: c.staticRoutes(vpc, cidrs), InternetAccess: netv1.InternetAccessPrivate}
 		var status netv1.NetworkStatus
 		status.OVNName = name
 		if d := vpc.Spec.DynamicRouting; d != nil && d.Enabled {
@@ -370,7 +488,7 @@ func (c *converter) subnetObjects() error {
 			}
 		}
 		var others []string
-		for _, users := range []map[string]bool{c.usage.subnets[name], setOf(record.Spec.Namespaces)} {
+		for _, users := range []map[string]bool{c.usage.subnets[name], c.boundNamespaces(name)} {
 			for ns := range users {
 				if ns != network.Namespace && !slices.Contains(others, ns) {
 					others = append(others, ns)
@@ -389,7 +507,58 @@ func (c *converter) subnetObjects() error {
 		c.subnetObjectsBy[name] = out
 		c.emit("Subnet", out)
 	}
+	c.defaultSubnets()
 	return nil
+}
+
+// Include namespace bindings without a workload or an explicit Subnet entry.
+func (c *converter) boundNamespaces(name string) map[string]bool {
+	record := c.subnets[name]
+	bound := setOf(record.Spec.Namespaces)
+	if vpc := c.vpcs[record.Spec.Vpc]; vpc != nil && vpc.Spec.DefaultSubnet == name {
+		for _, ns := range vpc.Spec.Namespaces {
+			if ns != metav1.NamespaceSystem {
+				bound[ns] = true
+			}
+		}
+	}
+	return bound
+}
+
+// A Vpc can bind its default Subnet without listing the namespace on the Subnet.
+// The legacy controller ignores this binding for kube-system.
+func (c *converter) vpcDefault(name, namespace string) bool {
+	vpc := c.vpcs[c.subnets[name].Spec.Vpc]
+	return namespace != metav1.NamespaceSystem && vpc != nil && vpc.Spec.DefaultSubnet == name &&
+		slices.Contains(vpc.Spec.Namespaces, namespace)
+}
+
+// Prefer the default of the Vpc, then a binding with workloads, then the first name.
+func (c *converter) defaultSubnets() {
+	rank := func(name, namespace string) int {
+		if c.vpcDefault(name, namespace) {
+			return 0
+		}
+		if c.usage.subnets[name][namespace] {
+			return 1
+		}
+		return 2
+	}
+	bound := map[string][]string{}
+	for _, name := range slices.Sorted(maps.Keys(c.subnetObjectsBy)) {
+		namespace := c.subnetObjectsBy[name].Namespace
+		if c.vpcDefault(name, namespace) || slices.Contains(c.subnets[name].Spec.Namespaces, namespace) {
+			bound[namespace] = append(bound[namespace], name)
+		}
+	}
+	for _, namespace := range slices.Sorted(maps.Keys(bound)) {
+		names := bound[namespace]
+		slices.SortStableFunc(names, func(a, b string) int { return rank(a, namespace) - rank(b, namespace) })
+		c.subnetObjectsBy[names[0]].Spec.Default = true
+		for _, other := range names[1:] {
+			c.skip(ref("Subnet", other), "it binds the namespace %s, whose default is the Subnet %s; the record keeps its binding", namespace, names[0])
+		}
+	}
 }
 
 func setOf(values []string) map[string]bool {
@@ -401,11 +570,7 @@ func setOf(values []string) map[string]bool {
 }
 
 func (c *converter) ipPools() error {
-	pools, err := decode[fabricv1.IPPool](c.dump, fabricv1.SchemeGroupVersion.Group, "IPPool")
-	if err != nil {
-		return err
-	}
-	for _, pool := range pools {
+	for _, pool := range c.pools {
 		object := ref("IPPool", pool.Name)
 		subnet := c.subnetObjectsBy[pool.Spec.Subnet]
 		if subnet == nil {

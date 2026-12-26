@@ -1,6 +1,6 @@
 // netconvert moves a cluster from the low-level network kinds to the public network API.
 //
-//	netconvert plan -dump DIR [-mapping FILE] [-overrides FILE] -out DIR
+//	netconvert plan -dump DIR [-mapping FILE] [-overrides FILE] [-config FILE] -out DIR
 //	netconvert apply -plan DIR [-dry-run]
 //	netconvert cleanup [-confirm]
 //
@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	"github.com/cloudyfolks-io/fabric/pkg/netconvert"
 )
@@ -46,6 +47,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		dump := flags.String("dump", "", "directory with the objects of the cluster")
 		mapping := flags.String("mapping", "", "mapping file of the move: projects[].namespace and externalID")
 		overrides := flags.String("overrides", "", "decisions about single objects: namespaces, accept, defaultExternalNetwork")
+		config := flags.String("config", "", "data of the destination fabric-network-config ConfigMap, as a YAML or JSON map")
 		dir := flags.String("out", "", "empty directory for the plan")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -53,7 +55,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if *dump == "" || *dir == "" {
 			return errors.New("plan needs -dump and -out")
 		}
-		return plan(out, *dump, *mapping, *overrides, *dir)
+		return plan(out, *dump, *mapping, *overrides, *config, *dir)
 	case "apply":
 		dir := flags.String("plan", "", "directory of a plan")
 		dryRun := flags.Bool("dry-run", false, "let the API server check the objects and keep nothing")
@@ -93,7 +95,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	return errUsage
 }
 
-func plan(out io.Writer, dumpDir, mappingFile, overridesFile, dir string) error {
+func plan(out io.Writer, dumpDir, mappingFile, overridesFile, configFile, dir string) error {
 	dump, err := netconvert.ReadDump(dumpDir)
 	if err != nil {
 		return err
@@ -102,7 +104,20 @@ func plan(out io.Writer, dumpDir, mappingFile, overridesFile, dir string) error 
 	if err != nil {
 		return err
 	}
-	p, err := netconvert.Convert(dump, netconvert.Options{Mapping: mapping, Overrides: overrides})
+	var config map[string]string
+	if configFile != "" {
+		data, err := os.ReadFile(configFile) // #nosec G304 G703 -- the local operator selects the configuration file on the command line
+		if err != nil {
+			return err
+		}
+		if err := yaml.UnmarshalStrict(data, &config); err != nil {
+			return fmt.Errorf("read fabric-network-config data: %w", err)
+		}
+		if config == nil {
+			return errors.New("expected a map of fabric-network-config data")
+		}
+	}
+	p, err := netconvert.Convert(dump, netconvert.Options{Mapping: mapping, Overrides: overrides, Config: config})
 	if err != nil {
 		return err
 	}

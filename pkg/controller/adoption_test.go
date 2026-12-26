@@ -54,6 +54,7 @@ const (
 	tenantOne    = "adopt-one"
 	tenantTwo    = "adopt-two"
 	tenantThree  = "adopt-three"
+	platform     = "adopt-platform"
 	webSubnet    = "adopt-web"
 )
 
@@ -146,6 +147,9 @@ func adoptionRegion() []obj {
 		}
 	}
 
+	out = append(out, namespace(platform))
+	out = append(out, adoptionHub()...)
+
 	namespacesOfWeb := []any{tenantOne, tenantTwo}
 	out = append(out,
 		// Two namespaces share this Subnet.
@@ -215,6 +219,73 @@ func adoptionRegion() []obj {
 		)
 	}
 	return out
+}
+
+// The hub of the platform and its spokes. The first two leave by themselves and reach the
+// third through the hub. The third leaves through the hub, which translates its range.
+var hubNetworks = []struct {
+	vpc, cidr, gateway, public string
+	peers, routes              [][2]string // remote and own address, range and next hop
+}{
+	{
+		vpc: "adopt-hub", cidr: "10.50.0.0/24", gateway: "10.50.0.1", public: "203.0.113.30",
+		peers:  [][2]string{{"adopt-spoke-a", "169.254.1.1/30"}, {"adopt-spoke-b", "169.254.2.1/30"}, {"adopt-spoke-c", "169.254.3.1/30"}},
+		routes: [][2]string{{"10.51.0.0/24", "169.254.1.2"}, {"10.52.0.0/24", "169.254.2.2"}, {"10.53.0.0/24", "169.254.3.2"}},
+	},
+	{
+		vpc: "adopt-spoke-a", cidr: "10.51.0.0/24", gateway: "10.51.0.1", public: "203.0.113.31",
+		peers:  [][2]string{{"adopt-hub", "169.254.1.2/30"}},
+		routes: [][2]string{{"10.50.0.0/24", "169.254.1.1"}, {"10.53.0.0/24", "169.254.1.1"}},
+	},
+	{
+		vpc: "adopt-spoke-b", cidr: "10.52.0.0/24", gateway: "10.52.0.1", public: "203.0.113.32",
+		peers:  [][2]string{{"adopt-hub", "169.254.2.2/30"}},
+		routes: [][2]string{{"10.50.0.0/24", "169.254.2.1"}, {"10.53.0.0/24", "169.254.2.1"}},
+	},
+	{
+		vpc: "adopt-spoke-c", cidr: "10.53.0.0/24", gateway: "10.53.0.1",
+		peers:  [][2]string{{"adopt-hub", "169.254.3.2/30"}},
+		routes: [][2]string{{"0.0.0.0/0", "169.254.3.1"}, {"10.50.0.0/24", "169.254.3.1"}, {"10.51.0.0/24", "169.254.3.1"}, {"10.52.0.0/24", "169.254.3.1"}},
+	},
+}
+
+func adoptionHub() []obj {
+	var out []obj
+	for i, n := range hubNetworks {
+		var peers, routes []any
+		for _, p := range n.peers {
+			peers = append(peers, obj{"remoteVpc": p[0], "localConnectIP": p[1]})
+		}
+		if n.public != "" {
+			routes = append(routes, obj{"cidr": "0.0.0.0/0", "nextHopIP": "192.168.77.1", "policy": "policyDst"})
+		}
+		for _, r := range n.routes {
+			routes = append(routes, obj{"cidr": r[0], "nextHopIP": r[1], "policy": "policyDst"})
+		}
+		identity := fmt.Sprintf("%s-services-snat", n.vpc)
+		out = append(out,
+			engineRecord("Vpc", n.vpc, obj{
+				"namespaces": []any{platform}, "enableExternal": true, "enableBfd": true, "vpcPeerings": peers, "staticRoutes": routes,
+				"extraExternalSubnets": []any{"adopt-transit", "adopt-services"},
+				"dynamicRouting":       obj{"enabled": true, "externalSubnet": "adopt-transit", "localOnly": true, "redistribute": []any{"nat", "lb"}, "vrfId": 1101 + i, "vrfName": fmt.Sprintf("vrf%d", 1101+i)},
+			}),
+			switchRecord(n.vpc+"-net", n.vpc, n.cidr, n.gateway, obj{"namespaces": []any{platform}}),
+			eipRecord(n.vpc+"-adopt-transit", "adopt-transit", fmt.Sprintf("192.168.77.5%d", i), fmt.Sprintf("02:00:00:00:01:5%d", i), "lrp"),
+			eipRecord(n.vpc+"-adopt-services", "adopt-services", fmt.Sprintf("10.241.1.5%d", i), fmt.Sprintf("02:00:00:00:02:5%d", i), "lrp"),
+			eipRecord(identity, "adopt-services", fmt.Sprintf("10.241.0.5%d", i), fmt.Sprintf("02:00:00:00:04:5%d", i), "nat"),
+		)
+		for j, private := range privateRanges {
+			out = append(out, snatRecord(fmt.Sprintf("%s-services-%d", n.vpc, j), identity, n.vpc, private))
+		}
+		if n.public != "" {
+			out = append(out,
+				eipRecord(n.vpc+"-out", "adopt-public", n.public, fmt.Sprintf("02:00:00:00:06:5%d", i), "nat"),
+				snatRecord(n.vpc+"-out", n.vpc+"-out", n.vpc, n.cidr),
+			)
+		}
+	}
+	// The rule of the hub for the range of the spoke that leaves through it.
+	return append(out, snatRecord("adopt-hub-spoke", "adopt-hub-out", "adopt-hub", "10.53.0.0/24"))
 }
 
 const (
@@ -494,6 +565,15 @@ func (a *adoption) rows(opts *FakeControllerOptions, sgs []*fabricv1.SecurityGro
 	nat(tenantOne+"-main", ovnnb.NATTypeDNATAndSNAT, "203.0.113.21", "10.1.0.21", "adopt-public")
 	nat(tenantOne+"-main", ovnnb.NATTypeSNAT, "203.0.113.22", "10.1.0.0/24", "adopt-public")
 	nat(tenantThree+"-main", ovnnb.NATTypeSNAT, "198.51.100.22", "10.3.0.0/24", "adopt-arp")
+	for i, n := range hubNetworks {
+		for _, private := range privateRanges {
+			nat(n.vpc, ovnnb.NATTypeSNAT, fmt.Sprintf("10.241.0.5%d", i), private, "adopt-services")
+		}
+		if n.public != "" {
+			nat(n.vpc, ovnnb.NATTypeSNAT, n.public, n.cidr, "adopt-public")
+		}
+	}
+	nat("adopt-hub", ovnnb.NATTypeSNAT, hubNetworks[0].public, "10.53.0.0/24", "adopt-public")
 
 	// The ports of the workloads.
 	for _, w := range adoptionWorkloads() {
@@ -618,6 +698,23 @@ func (a *adoption) engine() {
 		g.Status.IngressLastSyncSuccess, g.Status.EgressLastSyncSuccess = true, true
 		update(&g)
 	}
+}
+
+// routesOfRecords are the routes that the records of the hub and its spokes state.
+func (a *adoption) routesOfRecords() map[string][]string {
+	out := map[string][]string{}
+	for _, n := range hubNetworks {
+		vpc := &fabricv1.Vpc{}
+		require.NoError(a.t, a.api.Client.Get(context.Background(), client.ObjectKey{Name: n.vpc}, vpc))
+		for _, r := range vpc.Spec.StaticRoutes {
+			out[n.vpc] = append(out[n.vpc], r.CIDR+" "+r.NextHopIP)
+		}
+		for _, r := range vpc.Spec.PolicyRoutes {
+			out[n.vpc] = append(out[n.vpc], r.Match+" "+string(r.Action))
+		}
+		slices.Sort(out[n.vpc])
+	}
+	return out
 }
 
 // ofEarlierRelease is what the records hold that the engine of the earlier release reads
@@ -856,6 +953,7 @@ func TestAdoptionOfARegion(t *testing.T) {
 	before, records := a.rowsOfOVN(true), a.versions(true)
 	earlier := a.ofEarlierRelease()
 	traffic, rules := a.rowsOfOVN(false), a.groupRules()
+	routes := a.routesOfRecords()
 
 	a.dry = true
 	stop := a.run()
@@ -871,6 +969,8 @@ func TestAdoptionOfARegion(t *testing.T) {
 	for _, line := range a.notReady() {
 		t.Log("not ready: ", line)
 		assert.NotContains(t, line, "PrivateIP ")
+		// The peerings with transit and the gateway of the hub hold what the region has.
+		assert.False(t, strings.HasPrefix(line, "NetworkPeering "+platform) || strings.HasPrefix(line, "InternetGateway "+platform), line)
 	}
 	// The compiler writes the rules of a group anew, in one transaction: every old one
 	// stays in what it says. New are the drop of each group, which the engine keeps on a
@@ -903,6 +1003,22 @@ func TestAdoptionOfARegion(t *testing.T) {
 	require.NoError(t, a.api.Client.List(context.Background(), &networks, client.InNamespace(tenantTwo)))
 	require.Len(t, networks.Items, 1)
 	assert.True(t, meta.IsStatusConditionTrue(networks.Items[0].Status.Conditions, netv1.ConditionAccepted), "%v", networks.Items[0].Status.Conditions)
+	// Spokes a and b have no transit agreement. The other paths must
+	// reject any source outside the agreed return range.
+	for _, from := range hubNetworks[1:] {
+		for _, to := range hubNetworks[1:] {
+			if from.vpc == to.vpc {
+				continue
+			}
+			source := ""
+			if from.vpc == "adopt-spoke-c" || to.vpc == "adopt-spoke-c" {
+				source = ".src != " + from.cidr
+			}
+			routes["adopt-hub"] = append(routes["adopt-hub"], fmt.Sprintf(`inport == "adopt-hub-%s" && outport == "adopt-hub-%s" && ip4%s drop`, from.vpc, to.vpc, source))
+		}
+	}
+	slices.Sort(routes["adopt-hub"])
+	assert.Equal(t, routes, a.routesOfRecords(), "no record loses or changes a route")
 	assert.Equal(t, earlier, a.ofEarlierRelease(), "what a way back needs stays in the records")
 	stop()
 

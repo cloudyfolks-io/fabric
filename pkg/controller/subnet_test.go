@@ -15,11 +15,132 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
+
+func Test_enqueueUpdateSubnet_defaultBinding(t *testing.T) {
+	record := func(owner, marker string) *fabricv1.Subnet {
+		s := &fabricv1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: "net", Labels: map[string]string{netv1.LabelOwnerNamespace: owner}},
+			Spec:       fabricv1.SubnetSpec{Namespaces: []string{"project", "shared"}},
+		}
+		if marker != "" {
+			s.Annotations = map[string]string{netapi.AnnotationDefaultBinding: marker}
+		}
+		return s
+	}
+	for _, tt := range []struct {
+		name          string
+		before, after *fabricv1.Subnet
+		want          []string
+	}{
+		{"adopt an existing binding", record("", ""), record("project", "true"), []string{"project"}},
+		{"add marker only", record("project", ""), record("project", "true"), []string{"project"}},
+		{"clear marker", record("project", "true"), record("project", "false"), []string{"project"}},
+		{"drop marker", record("project", "true"), record("project", ""), []string{"project"}},
+		{"move owner", record("project", "true"), record("shared", "true"), []string{"project", "shared"}},
+		{"unchanged binding", record("project", "true"), record("project", "true"), nil},
+		{"unmarked owner", record("", ""), record("project", "false"), nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Controller{
+				addNamespaceQueue:      newTypedRateLimitingQueue[string]("AddNamespace", nil),
+				addOrUpdateSubnetQueue: newTypedRateLimitingQueue[string]("AddOrUpdateSubnet", nil),
+			}
+			t.Cleanup(c.addNamespaceQueue.ShutDown)
+			t.Cleanup(c.addOrUpdateSubnetQueue.ShutDown)
+			tt.after.ResourceVersion = "2"
+			c.enqueueUpdateSubnet(tt.before, tt.after)
+			var got []string
+			for c.addNamespaceQueue.Len() != 0 {
+				ns, _ := c.addNamespaceQueue.Get()
+				got = append(got, ns)
+				c.addNamespaceQueue.Done(ns)
+			}
+			require.ElementsMatch(t, tt.want, got)
+		})
+	}
+}
+
+func Test_reconcileNamespaces_defaultBinding(t *testing.T) {
+	subnet := &fabricv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "public", Labels: map[string]string{netv1.LabelOwnerNamespace: "project"},
+			Annotations: map[string]string{netapi.AnnotationDefaultBinding: "true"},
+		},
+		Spec: fabricv1.SubnetSpec{Namespaces: []string{"project", "shared"}, CIDRBlock: "10.0.2.0/24", ExcludeIps: []string{"10.0.2.1"}},
+	}
+	for _, tt := range []struct {
+		name, switches, cidrs, excludes string
+		wantQueued                      bool
+	}{
+		{"default is second", "other,public", "10.0.1.0/24;10.0.2.0/24", "10.0.1.1;10.0.2.1", true},
+		{"misaligned CIDR", "public,other", "10.0.1.0/24;10.0.2.0/24", "10.0.2.1;10.0.1.1", true},
+		{"stale exclusions", "public,other", "10.0.2.0/24;10.0.1.0/24", "10.0.2.5;10.0.1.1", true},
+		{"already first", "public,other", "10.0.2.0/24;10.0.1.0/24", "10.0.2.1;10.0.1.1", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ns := func(name, switches, cidrs, excludes string) *corev1.Namespace {
+				return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{
+					util.LogicalSwitchAnnotation: switches, util.CidrAnnotation: cidrs, util.ExcludeIpsAnnotation: excludes,
+				}}}
+			}
+			fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Namespaces: []*corev1.Namespace{
+				ns("project", tt.switches, tt.cidrs, tt.excludes),
+				ns("shared", "other,public", "10.0.1.0/24;10.0.2.0/24", "10.0.1.1;10.0.2.1"),
+			}})
+			require.NoError(t, err)
+			c := fc.fakeController
+			c.addNamespaceQueue = newTypedRateLimitingQueue[string]("AddNamespace", nil)
+			t.Cleanup(c.addNamespaceQueue.ShutDown)
+			require.NoError(t, c.reconcileNamespaces(subnet))
+			if !tt.wantQueued {
+				require.Zero(t, c.addNamespaceQueue.Len())
+				return
+			}
+			require.Equal(t, 1, c.addNamespaceQueue.Len())
+			key, _ := c.addNamespaceQueue.Get()
+			c.addNamespaceQueue.Done(key)
+			require.Equal(t, "project", key)
+		})
+	}
+}
+
+func Test_handleDeleteLogicalSwitch_alreadyGone(t *testing.T) {
+	ns := func(name, switches string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Annotations: map[string]string{util.LogicalSwitchAnnotation: switches},
+		}}
+	}
+	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Namespaces: []*corev1.Namespace{ns("project", "public,legacy"), ns("other", "public-other")},
+		Subnets: []*fabricv1.Subnet{{
+			ObjectMeta: metav1.ObjectMeta{Name: "legacy"},
+			Spec:       fabricv1.SubnetSpec{Namespaces: []string{"project"}, CIDRBlock: "10.0.1.0/24"},
+		}},
+	})
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.addNamespaceQueue = newTypedRateLimitingQueue[string]("AddNamespace", nil)
+	t.Cleanup(c.addNamespaceQueue.ShutDown)
+	fc.mockOvnClient.EXPECT().LogicalSwitchExists("public").Return(false, nil)
+
+	require.NoError(t, c.handleDeleteLogicalSwitch("public"))
+	require.Equal(t, 1, c.addNamespaceQueue.Len())
+	key, _ := c.addNamespaceQueue.Get()
+	defer c.addNamespaceQueue.Done(key)
+	require.Equal(t, "project", key)
+	require.NoError(t, c.handleAddNamespace(key))
+	got, err := c.config.KubeClient.CoreV1().Namespaces().Get(t.Context(), key, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "legacy", got.Annotations[util.LogicalSwitchAnnotation])
+	require.Equal(t, "10.0.1.0/24", got.Annotations[util.CidrAnnotation])
+}
 
 func Test_readyToRemoveFinalizer(t *testing.T) {
 	t.Parallel()

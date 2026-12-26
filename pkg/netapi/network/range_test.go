@@ -16,9 +16,9 @@ func TestRangeBreachHoldsTenantsToTheAllowedRanges(t *testing.T) {
 	cfg := netapi.DefaultConfig()
 	cfg.SubnetAllowedRanges = []string{"10.0.0.0/8"}
 
-	require.Nil(t, r.rangeBreach(netapitest.Network("tenant", "n", "10.1.0.0/16"), cfg))
-	breach := r.rangeBreach(netapitest.Network("tenant", "n", "10.1.0.0/16", "128.0.0.0/1"), cfg)
+	require.Nil(t, r.rangeBreach(netapitest.Network("tenant", "n", "10.1.0.0/16"), cfg, nil))
+	breach := r.rangeBreach(netapitest.Network("tenant", "n", "10.1.0.0/16", "128.0.0.0/1"), cfg, nil)
 	require.NotNil(t, breach)
 	require.Equal(t, netv1.ReasonCIDROutsideAllowed, breach.Reason)
-	require.Nil(t, r.rangeBreach(netapitest.Network("kube-system", "n", "128.0.0.0/1"), cfg))
+	require.Nil(t, r.rangeBreach(netapitest.Network("kube-system", "n", "128.0.0.0/1"), cfg, nil))
 }

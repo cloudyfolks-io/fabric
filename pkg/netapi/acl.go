@@ -33,6 +33,10 @@ const (
 	RouterPolicyPriorityGatewayForged = 31600
 )
 
+// RouterPolicyPriorityPeeringTransit drops, on the router of a Network that others reach
+// ranges through, what would come to a peer that did not take the sender.
+const RouterPolicyPriorityPeeringTransit = 31400
+
 // SecurityGroupRulePriority is the OVN priority of a rule. A lower rule priority, 1 to
 // 1000, is evaluated first, and at equal priority a deny wins.
 func SecurityGroupRulePriority(priority int32, deny bool) int {

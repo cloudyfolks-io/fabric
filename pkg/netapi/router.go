@@ -72,3 +72,32 @@ type RouterPorts interface {
 	// the ExternalNetwork says.
 	Announce(router, externalNetwork string, address netip.Addr) error
 }
+
+// DefaultRouteThroughPeering says whether the router leaves through one of its peerings.
+func DefaultRouteThroughPeering(vpc *fabricv1.Vpc) bool {
+	return slices.ContainsFunc(vpc.Spec.StaticRoutes, func(r *fabricv1.StaticRoute) bool {
+		if r == nil || r.RouteTable != "" || (r.CIDR != "0.0.0.0/0" && r.CIDR != "::/0") {
+			return false
+		}
+		hop, err := netip.ParseAddr(r.NextHopIP)
+		return err == nil && slices.ContainsFunc(vpc.Spec.VpcPeerings, func(p *fabricv1.VpcPeering) bool {
+			if p == nil {
+				return false
+			}
+			link, err := netip.ParsePrefix(p.LocalConnectIP)
+			return err == nil && link.Masked().Contains(hop)
+		})
+	})
+}
+
+// AnnotationDefaultBinding says on a Subnet record that the binding of the namespace of its
+// Subnet is that of spec.default, so that it goes with the field. A binding that somebody
+// else made stays.
+const AnnotationDefaultBinding = "network.cloudyfolks.io/default-binding"
+
+// DefaultBinding says whether the record binds the namespace by spec.default of its Subnet.
+// Such a binding needs no entry in spec.namespaces of the Vpc record: the Subnet may be on
+// the Network already, and it binds only its own namespace.
+func DefaultBinding(record *fabricv1.Subnet, namespace string) bool {
+	return record.Annotations[AnnotationDefaultBinding] == "true" && record.Labels[netv1.LabelOwnerNamespace] == namespace
+}

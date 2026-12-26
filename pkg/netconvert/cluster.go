@@ -185,6 +185,11 @@ func (c *converter) externalNetworks() error {
 			Default:           name == c.mapping.DefaultExternalNetwork,
 			AllowedNamespaces: netv1.AllowedNamespaces{From: netv1.NamespacesFromAll},
 		}
+		for _, reserved := range prefixes(c.cfg.ReservedCIDRs...) {
+			if slices.ContainsFunc(prefixes(spec.CIDRs...), reserved.Overlaps) {
+				c.block(object, "the ExternalNetwork overlaps the reserved range %s", reserved)
+			}
+		}
 		if vlan != nil {
 			spec.ProviderNetworkRef = &netv1.LocalRef{Name: vlan.Spec.Provider}
 			spec.VlanID = int32(vlan.Spec.ID) // #nosec G115 -- a VLAN id

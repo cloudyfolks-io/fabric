@@ -261,6 +261,9 @@ func (r *reconciler) plan(ctx context.Context, eip *netv1.ElasticIP, network *ne
 	if err != nil || forwards.router == "" {
 		return nil, forwards, problem, err
 	}
+	if _, err := r.targetRouter(ctx, forwards.router); err != nil {
+		return nil, forwarding{}, nil, err
+	}
 	// A port that a balancer serves stays with it.
 	for _, u := range users {
 		for _, l := range u.listeners {
@@ -301,6 +304,22 @@ func (r *reconciler) plan(ctx context.Context, eip *netv1.ElasticIP, network *ne
 	return nil, forwards, problem, nil
 }
 
+// Both a floating address and a port forward need replies to pass through the
+// router that translated the incoming packet.
+func (r *reconciler) targetRouter(ctx context.Context, name string) (*fabricv1.Vpc, error) {
+	router := &fabricv1.Vpc{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: name}, router); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil, pending("the router %s is not there yet", name)
+		}
+		return nil, err
+	}
+	if netapi.DefaultRouteThroughPeering(router) {
+		return nil, refusal(netv1.ReasonConflict, "the Network of the target leaves through a NetworkPeering")
+	}
+	return router, nil
+}
+
 func (r *reconciler) targetNATs(ctx context.Context, eip *netv1.ElasticIP, network *netv1.ExternalNetwork, users []user, external []netip.Addr) ([]netapi.NAT, error) {
 	// A target that works stays: whoever came later is the one to give way.
 	if i := slices.IndexFunc(users, func(u user) bool { return u.ready }); i >= 0 && !live(eip) {
@@ -313,11 +332,8 @@ func (r *reconciler) targetNATs(ctx context.Context, eip *netv1.ElasticIP, netwo
 	if err := r.taken(ctx, eip, endpoints); err != nil {
 		return nil, err
 	}
-	router := &fabricv1.Vpc{}
-	if err := r.client.Get(ctx, types.NamespacedName{Name: endpoints[0].router}, router); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil, pending("the router %s is not there yet", endpoints[0].router)
-		}
+	router, err := r.targetRouter(ctx, endpoints[0].router)
+	if err != nil {
 		return nil, err
 	}
 	// With dynamic routing one place announces the address, so the NAT is not distributed.

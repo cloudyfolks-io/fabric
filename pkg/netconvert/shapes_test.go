@@ -98,10 +98,159 @@ func TestEveryNamespaceWithPodsMayUseTheSubnet(t *testing.T) {
 		"the selector also has to permit the namespace of the Subnet")
 }
 
+func TestPortSecurityUsesTheDestinationNamespaceList(t *testing.T) {
+	const key = "data.example.fabric.cloudyfolks.io/"
+	annotations := obj{key + "logical_switch": "blue-subnet", key + "port_security": "false"}
+	vm := object("kubevirt.io/v1", "VirtualMachine", "platform", "router",
+		obj{"template": obj{"metadata": obj{"annotations": annotations}}}, nil)
+	pod := object("v1", "Pod", tenantA, "guest", nil,
+		obj{switchNote: web, "fabric.cloudyfolks.io/port_security": "false"})
+	const guest = "core/Pod " + tenantA + "/guest"
+	const router = "kubevirt.io/VirtualMachine platform/router"
+	p := convert(t, Options{}, vm, pod)
+	require.Contains(t, blocked(p, router), "port_security")
+	require.Contains(t, blocked(p, guest), "port_security")
+
+	p = convert(t, Options{Config: map[string]string{"platform-namespaces": "kube-system,platform"}}, vm, pod)
+	require.Empty(t, blocked(p, router))
+	require.Contains(t, blocked(p, guest), "port_security")
+	// Explicitly re-enabling protection needs no exemption.
+	annotations[key+"port_security"] = "true"
+	p = convert(t, Options{}, vm)
+	require.Empty(t, blocked(p, router))
+}
+
+func TestVPCOnlyDefaultPrecedesExplicitBindings(t *testing.T) {
+	for _, ns := range []string{"platform", "kube-system"} {
+		t.Run(ns, func(t *testing.T) {
+			p := convert(t, Options{},
+				engine("Vpc", "mixed", obj{"namespaces": []string{ns}, "defaultSubnet": "vpc-only"}),
+				engine("Subnet", "vpc-only", obj{"vpc": "mixed", "cidrBlock": "10.80.0.0/24", "gateway": "10.80.0.1"}),
+				engine("Subnet", "explicit", obj{"vpc": "mixed", "cidrBlock": "10.81.0.0/24", "gateway": "10.81.0.1", "namespaces": []string{ns}}))
+			require.Equal(t, ns != "kube-system", find[*netv1.Subnet](t, p, "vpc-only").Spec.Default)
+			require.Equal(t, ns == "kube-system", find[*netv1.Subnet](t, p, "explicit").Spec.Default)
+		})
+	}
+}
+
+func TestSharedVpcDefaultIncludesAllBoundNamespaces(t *testing.T) {
+	const other = "t-bbbbbbbbbb"
+	const name = "shared-default"
+	opts := Options{Overrides: Overrides{Namespaces: map[string]string{"Vpc/shared": tenantA}}}
+	vm := object("kubevirt.io/v1", "VirtualMachine", other, "stopped",
+		obj{"template": obj{"metadata": obj{"annotations": obj{"fabric.cloudyfolks.io/port_security": "false"}}}}, nil)
+	p := convert(t, opts,
+		engine("Vpc", "shared", obj{"namespaces": []string{tenantA, other, "kube-system"}, "defaultSubnet": name}),
+		engine("Subnet", name, obj{"vpc": "shared", "cidrBlock": "10.80.0.0/24", "gateway": "10.80.0.1"}), vm)
+	require.Equal(t, namespaceSelector([]string{tenantA, other}), find[*netv1.Subnet](t, p, name).Spec.AllowedNamespaces)
+	require.Contains(t, blocked(p, "kubevirt.io/VirtualMachine "+other+"/stopped"), name)
+}
+
+func TestPoolSubnetPrecedesImplicitDefaultForStoppedVM(t *testing.T) {
+	const guest = "kubevirt.io/VirtualMachine t-bbbbbbbbbb/stopped"
+	annotations := obj{"fabric.cloudyfolks.io/port_security": "false", "fabric.cloudyfolks.io/ip_pool": " pool "}
+	vm := object("kubevirt.io/v1", "VirtualMachine", "t-bbbbbbbbbb", "stopped",
+		obj{"template": obj{"metadata": obj{"annotations": annotations}}}, nil)
+	pool := engine("IPPool", "pool", obj{"subnet": web, "ips": []string{"10.1.0.40"}})
+	require.Contains(t, blocked(convert(t, Options{}, vm, pool), guest), web)
+	annotations[switchNote] = "ovn-default"
+	require.Empty(t, blocked(convert(t, Options{}, vm, pool), guest))
+	delete(annotations, switchNote)
+	annotations["fabric.cloudyfolks.io/ip_pool"] = "10.10.0.1,10.10.0.2"
+	require.Empty(t, blocked(convert(t, Options{}, vm, pool), guest))
+}
+
+func TestImplicitDefaultPortSecurity(t *testing.T) {
+	annotations := obj{"fabric.cloudyfolks.io/port_security": "false"}
+	vm := object("kubevirt.io/v1", "VirtualMachine", tenantA, "stopped",
+		obj{"template": obj{"metadata": obj{"annotations": annotations}}}, nil)
+	const guest = "kubevirt.io/VirtualMachine " + tenantA + "/stopped"
+	require.Contains(t, blocked(convert(t, Options{}, vm), guest), web)
+	annotations[switchNote] = "ovn-default"
+	require.Empty(t, blocked(convert(t, Options{}, vm), guest))
+	delete(annotations, switchNote)
+	delete(annotations, "fabric.cloudyfolks.io/port_security")
+	annotations["other.example.fabric.cloudyfolks.io/port_security"] = "false"
+	require.Empty(t, blocked(convert(t, Options{}, vm), guest), "a secondary interface does not use the namespace default")
+}
+
+func TestRetainOnlyExactExistingSubnets(t *testing.T) {
+	const network = "fabric.cloudyfolks.io/Vpc " + mainVpc
+	config := map[string]string{
+		"subnet-allowed-ranges": "10.0.0.0/8",
+		"reserved-cidrs":        "100.64.0.0/10",
+		"retained-subnet-cidrs": "100.69.0.0/24",
+	}
+	opts := Options{Config: config}
+	require.Empty(t, blocked(convert(t, opts), network))
+	config["retained-subnet-cidrs"] = "100.69.0.0/16"
+	require.Contains(t, blocked(convert(t, opts), network), "100.69.0.0/24")
+	config["retained-subnet-cidrs"] = "100.69.0.0/24"
+	config["peering-range"] = "100.69.0.0/16"
+	require.Contains(t, blocked(convert(t, opts), network), "100.69.0.0/24")
+}
+
+func TestSharedServicesSNATDoesNotReserveAnEntirePrivateRange(t *testing.T) {
+	const vpc = "unused"
+	opts := Options{Config: map[string]string{"reserved-cidrs": "10.0.10.0/24"}}
+	objects := []obj{
+		engine("Vpc", vpc, obj{"namespaces": []string{tenantA}, "enableExternal": true, "extraExternalSubnets": []string{"services"}}),
+		engine("OvnEip", "unused-services", obj{"externalSubnet": "services", "v4Ip": "10.241.0.13", "type": "nat"}),
+		engine("OvnSnatRule", "first", obj{"ovnEip": "unused-services", "vpc": vpc, "v4IpCidr": "10.0.0.0/8"}),
+		engine("OvnSnatRule", "second", obj{"ovnEip": "unused-services", "vpc": vpc, "v4IpCidr": "172.16.0.0/12"}),
+	}
+	p := convert(t, opts, objects...)
+	require.Empty(t, blocked(p, "fabric.cloudyfolks.io/Vpc "+vpc))
+	n := find[*netv1.Network](t, p, vpc)
+	require.Equal(t, []string{"172.16.0.0/12"}, n.Spec.CIDRs)
+	require.Equal(t, "10.241.0.13", n.Status.SharedServices[0].Identity)
+
+	opts.Config["platform-cidrs"] = "172.20.0.0/16"
+	p = convert(t, opts, objects...)
+	require.NotEmpty(t, blocked(p, "fabric.cloudyfolks.io/Vpc "+vpc))
+}
+
+func TestPublicSNATOnEmptyRouterDoesNotReserveForeignRanges(t *testing.T) {
+	const vpc = "t-bbbbbbbbbb-empty"
+	const network = "fabric.cloudyfolks.io/Vpc " + vpc
+	for _, source := range []string{"10.8.0.0/16", "10.241.0.0/24"} {
+		opts := Options{Config: map[string]string{"platform-cidrs": "10.8.1.0/24"}}
+		rule := engine("OvnSnatRule", "extra", obj{"ovnEip": "hold-ip", "vpc": vpc, "v4IpCidr": source})
+		require.Contains(t, blocked(convert(t, opts, rule), network), source)
+		opts.Config["platform-namespaces"] = "t-bbbbbbbbbb"
+		require.Empty(t, blocked(convert(t, opts, rule), network))
+	}
+}
+
+func TestOverlayRangePolicy(t *testing.T) {
+	for _, key := range []string{"peering-range", "reserved-cidrs", "transit-cidr", "subnet-allowed-ranges"} {
+		t.Run(key, func(t *testing.T) {
+			value := "10.1.0.0/24"
+			if key == "subnet-allowed-ranges" {
+				value = "192.168.0.0/16"
+			}
+			opts := Options{Config: map[string]string{key: value}}
+			const network = "fabric.cloudyfolks.io/Vpc " + mainVpc
+			require.Contains(t, blocked(convert(t, opts), network), value)
+			opts.Config["platform-namespaces"] = tenantA
+			wantBlock := key == "peering-range" || key == "transit-cidr"
+			require.Equal(t, wantBlock, blocked(convert(t, opts), network) != "")
+		})
+	}
+}
+
 func TestAGroupOfAnotherNamespace(t *testing.T) {
 	group := "fabric.cloudyfolks.io/SecurityGroup " + web
 	system := object("v1", "Pod", "kube-system", "system", nil, obj{groupNote: web})
-	require.Empty(t, blocked(convert(t, Options{}, system), group))
+	require.Contains(t, blocked(convert(t, Options{}, system), group), "kube-system")
+	opts := Options{
+		Config:    map[string]string{"platform-namespaces": "kube-system,platform"},
+		Overrides: Overrides{Namespaces: map[string]string{"SecurityGroup/" + web: "platform"}},
+	}
+	withoutGroup := object("v1", "Pod", tenantA, "web-1", nil, obj{switchNote: web})
+	require.Empty(t, blocked(convert(t, opts, system, withoutGroup), group))
+	delete(opts.Config, "platform-namespaces")
+	require.Contains(t, blocked(convert(t, opts, system, withoutGroup), group), "kube-system")
 	guest := object("v1", "Pod", "t-bbbbbbbbbb", "guest", nil, obj{groupNote: web})
 	require.Contains(t, blocked(convert(t, Options{Overrides: Overrides{Namespaces: map[string]string{"SecurityGroup/" + web: tenantA}}}, guest), group), "t-bbbbbbbbbb")
 }

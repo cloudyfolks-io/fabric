@@ -302,18 +302,6 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		}
 
 		newPeers = append(newPeers, peering.RemoteVpc)
-		if err := c.OVNNbClient.CreatePeerRouterPort(vpc.Name, peering.RemoteVpc, peering.LocalConnectIP); err != nil {
-			klog.Errorf("create peer router port for vpc %s, %v", vpc.Name, err)
-			return err
-		}
-	}
-	for _, oldPeer := range vpc.Status.VpcPeerings {
-		if !slices.Contains(newPeers, oldPeer) {
-			if err = c.OVNNbClient.DeleteLogicalRouterPort(fmt.Sprintf("%s-%s", vpc.Name, oldPeer)); err != nil {
-				klog.Errorf("delete peer router port for vpc %s, %v", vpc.Name, err)
-				return err
-			}
-		}
 	}
 
 	var (
@@ -322,12 +310,6 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		staticRouteMapping  map[string][]*fabricv1.StaticRoute
 		externalIDs         = map[string]string{"vendor": util.VendorTag}
 	)
-
-	staticExistedRoutes, err = c.OVNNbClient.ListLogicalRouterStaticRoutes(vpc.Name, nil, nil, "", externalIDs)
-	if err != nil {
-		klog.Errorf("failed to get vpc %s static route list, %v", vpc.Name, err)
-		return err
-	}
 
 	externalSubnetExist := false
 	externalSubnetGW := ""
@@ -426,13 +408,45 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		}
 	}
 
+	policies, err := c.planVpcPolicies(vpc)
+	if err != nil {
+		return err
+	}
+	if policies.transit != nil {
+		staticExistedRoutes = policies.transit.vendorRoutes()
+	} else {
+		staticExistedRoutes, err = c.OVNNbClient.ListLogicalRouterStaticRoutes(vpc.Name, nil, nil, "", externalIDs)
+		if err != nil {
+			klog.Errorf("failed to get vpc %s static route list, %v", vpc.Name, err)
+			return err
+		}
+	}
 	routeNeedDel, routeNeedAdd := diffStaticRoute(staticExistedRoutes, staticTargetRoutes)
+	if err = c.prepareVpcPeerings(&policies, len(routeNeedDel)+len(routeNeedAdd) != 0); err != nil {
+		return err
+	}
 
 	for _, item := range routeNeedDel {
 		klog.Infof("vpc %s del static route: %+v", vpc.Name, item)
 		policy := convertPolicy(item.Policy)
 		if err = c.OVNNbClient.DeleteLogicalRouterStaticRoute(vpc.Name, &item.RouteTable, &policy, item.CIDR, item.NextHopIP); err != nil {
 			klog.Errorf("del vpc %s static route failed, %v", vpc.Name, err)
+			return err
+		}
+	}
+
+	// A new link can reuse the next hop of a withdrawn route.
+	if s := policies.transit; s != nil && len(s.obsolete)+len(routeNeedDel) != 0 {
+		if err = c.verifyVpcWithdrawals(vpc, s, staticTargetRoutes); err != nil {
+			return err
+		}
+	}
+	for _, peering := range vpc.Spec.VpcPeerings {
+		if _, pending := policies.transit.pending[vpc.Name+"-"+peering.RemoteVpc]; !pending {
+			continue
+		}
+		if err = c.OVNNbClient.CreatePeerRouterPort(vpc.Name, peering.RemoteVpc, peering.LocalConnectIP); err != nil {
+			klog.Errorf("create peer router port for vpc %s, %v", vpc.Name, err)
 			return err
 		}
 	}
@@ -457,27 +471,26 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		}
 	}
 
-	var (
-		policyRouteExisted, policyRouteNeedDel, policyRouteNeedAdd []*fabricv1.PolicyRoute
-		policyRouteLogical                                         []*ovnnb.LogicalRouterPolicy
-	)
-
-	if vpc.Name == c.config.ClusterRouter {
-		lastPolicies, _ := c.vpcLastPoliciesMap.Load(vpc.Name)
-		policyRouteExisted = reversePolicies(lastPolicies)
-
-		policyRouteNeedDel, policyRouteNeedAdd = diffPolicyRouteWithExisted(policyRouteExisted, vpc.Spec.PolicyRoutes)
-	} else {
-		policyRouteLogical, err = c.OVNNbClient.ListLogicalRouterPolicies(vpc.Name, -1, nil, true)
+	if len(policies.staleDrops) != 0 {
+		// A successful RPC can still have matched zero rows. Require the
+		// entire new topology before removing protection for the old one.
+		current, err := c.planVpcPolicies(vpc)
 		if err != nil {
-			klog.Errorf("failed to get vpc %s policy route list, %v", vpc.Name, err)
 			return err
 		}
-
-		policyRouteNeedDel, policyRouteNeedAdd = diffPolicyRouteWithLogical(policyRouteLogical, vpc.Spec.PolicyRoutes)
+		s := current.transit
+		if s == nil || s.router.UUID != policies.transit.router.UUID || len(s.pending)+len(s.obsolete) != 0 {
+			return fmt.Errorf("peer ports of VPC %s have not converged", vpc.Name)
+		}
+		if del, add := diffStaticRoute(s.vendorRoutes(), staticTargetRoutes); len(del)+len(add) != 0 {
+			return fmt.Errorf("static routes of VPC %s have not converged", vpc.Name)
+		}
+		if err = c.replaceVpcTransitDrops(s, current.newDrops, append(current.conflicts, current.staleDrops...)); err != nil {
+			return err
+		}
 	}
 
-	for _, item := range policyRouteNeedDel {
+	for _, item := range policies.remove {
 		klog.Infof("delete policy route for router: %s, priority: %d, match %s", vpc.Name, item.Priority, item.Match)
 		if err = c.OVNNbClient.DeleteLogicalRouterPolicy(vpc.Name, item.Priority, item.Match); err != nil {
 			klog.Errorf("del vpc %s policy route failed, %v", vpc.Name, err)
@@ -485,7 +498,7 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		}
 	}
 
-	for _, item := range policyRouteNeedAdd {
+	for _, item := range policies.add {
 		klog.Infof("add policy route for router: %s, match %s, action %s, nexthop %s, externalID %v", vpc.Name, item.Match, string(item.Action), item.NextHopIP, externalIDs)
 		if err = c.addPolicyRouteToVpc(vpc.Name, item, externalIDs); err != nil {
 			return err
@@ -838,6 +851,10 @@ func diffPolicyRouteWithExisted(exists, target []*fabricv1.PolicyRoute) ([]*fabr
 	return dels, adds
 }
 
+func otherVpcPolicyOwner(ids map[string]string) bool {
+	return ids["subnet"] != "" || netapi.Owned(ids) || ids["isU2ORoutePolicy"] == "true"
+}
+
 func diffPolicyRouteWithLogical(exists []*ovnnb.LogicalRouterPolicy, target []*fabricv1.PolicyRoute) ([]*fabricv1.PolicyRoute, []*fabricv1.PolicyRoute) {
 	var (
 		dels, adds []*fabricv1.PolicyRoute
@@ -848,8 +865,7 @@ func diffPolicyRouteWithLogical(exists []*ovnnb.LogicalRouterPolicy, target []*f
 	existsMap = make(map[string]*fabricv1.PolicyRoute, len(exists))
 
 	for _, item := range exists {
-		if item.ExternalIDs["subnet"] != "" || netapi.Owned(item.ExternalIDs) ||
-			item.ExternalIDs["isU2ORoutePolicy"] == "true" {
+		if otherVpcPolicyOwner(item.ExternalIDs) {
 			continue
 		}
 		policy := &fabricv1.PolicyRoute{

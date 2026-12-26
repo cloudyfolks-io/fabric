@@ -15,6 +15,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/feature/secgroup"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -28,6 +29,9 @@ var keptPrefixes = []string{"bedrock.cloudyfolks.com/", "app.kubernetes.io/", "r
 type Options struct {
 	Mapping   Mapping
 	Overrides Overrides
+	// Config is the data of the destination fabric-network-config ConfigMap.
+	// Without it the plan uses the same defaults as the controller.
+	Config map[string]string
 	// ConvertGroups translates the security groups. Nil means secgroup.ConvertLegacy.
 	ConvertGroups func([]secgroup.LegacyGroup) (map[string]netv1.SecurityGroupSpec, []secgroup.LegacyProblem, error)
 }
@@ -39,6 +43,7 @@ type Plan struct {
 }
 
 type converter struct {
+	cfg       netapi.Config
 	dump      *Dump
 	mapping   Overrides
 	projects  map[string]string // project id -> namespace
@@ -49,6 +54,7 @@ type converter struct {
 	vlans    map[string]*fabricv1.Vlan
 	eips     map[string]*oldEip
 	ips      map[string]*fabricv1.IP
+	pools    []fabricv1.IPPool
 	usage    usage
 	external map[string]*netv1.ExternalNetwork // by name of the Subnet record
 	networks map[string]*netv1.Network         // by Vpc
@@ -67,10 +73,15 @@ type converter struct {
 // Convert makes the public objects of a dump. What cannot be expressed is in the Blocked
 // findings of the report and is not converted.
 func Convert(dump *Dump, opts Options) (*Plan, error) {
+	cfg, err := netapi.ParseConfig(opts.Config)
+	if err != nil {
+		return nil, err
+	}
 	if opts.ConvertGroups == nil {
 		opts.ConvertGroups = secgroup.ConvertLegacy
 	}
 	c := &converter{
+		cfg:  cfg,
 		dump: dump, mapping: opts.Overrides, projects: map[string]string{}, namespace: map[string]bool{},
 		vpcs: map[string]*fabricv1.Vpc{}, subnets: map[string]*fabricv1.Subnet{}, vlans: map[string]*fabricv1.Vlan{}, eips: map[string]*oldEip{}, ips: map[string]*fabricv1.IP{},
 		external: map[string]*netv1.ExternalNetwork{}, networks: map[string]*netv1.Network{}, subnetObjectsBy: map[string]*netv1.Subnet{}, elastic: map[string]*netv1.ElasticIP{},
@@ -85,7 +96,7 @@ func Convert(dump *Dump, opts Options) (*Plan, error) {
 	}
 	steps := []func() error{
 		c.providerNetworks, c.bgpConfigurations, c.externalNetworks,
-		c.identities, c.networkObjects, c.subnetObjects, c.ipPools,
+		c.identities, c.networkObjects, c.subnetObjects, c.checkPortSecurity, c.ipPools,
 		func() error { return c.securityGroups(opts.ConvertGroups) },
 		c.elasticIPs, c.internetGateways, c.loadBalancers, c.privateIPs, c.peerings, c.leftovers,
 	}
@@ -140,6 +151,10 @@ func (c *converter) load() error {
 	}
 	for i := range ips {
 		c.ips[ips[i].Name] = &ips[i]
+	}
+	c.pools, err = decode[fabricv1.IPPool](c.dump, fabricv1.SchemeGroupVersion.Group, "IPPool")
+	if err != nil {
+		return err
 	}
 	c.usage, err = readUsage(c.dump)
 	return err

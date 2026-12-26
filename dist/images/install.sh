@@ -3668,6 +3668,19 @@ spec:
           spec:
             description: The wanted state.
             properties:
+              exports:
+                description: |-
+                  What the peer may reach through this Network beyond its own ranges. Empty means
+                  nothing. A default route makes the peer leave through this Network.
+                items:
+                  maxLength: 43
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
+                x-kubernetes-validations:
+                - message: exports must be canonical CIDRs
+                  rule: self.all(c, isCIDR(c) && string(cidr(c).masked()) == c)
               networkRef:
                 description: LocalRef names an object of the same namespace, or a
                   cluster object.
@@ -3703,7 +3716,11 @@ spec:
                 - message: peerRef is immutable
                   rule: self == oldSelf
               routes:
-                description: Remote ranges to import. Empty means all.
+                description: |-
+                  Remote ranges to import. Empty means all the ranges of the peer. A range outside of
+                  them is imported only when it is named here and the NetworkPeering of the peer
+                  exports a range that contains it. What another peer of that Network sends here through
+                  it is dropped unless a range here names its source; a default route names nobody.
                 items:
                   maxLength: 43
                   type: string
@@ -7190,6 +7207,11 @@ spec:
                     cidr(self[0]).ip().family() != cidr(self[1]).ip().family()
                 - message: cidrs is immutable
                   rule: self == oldSelf
+              default:
+                description: |-
+                  Pods of the namespace of the Subnet that name no Subnet attach to it. A namespace
+                  has one: the oldest, a younger one is refused.
+                type: boolean
               dhcp:
                 description: DHCP of the Subnet.
                 properties:

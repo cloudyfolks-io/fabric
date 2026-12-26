@@ -12,7 +12,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -739,7 +738,7 @@ func TestStartUpRestoresTheRecordedAddressOfAPatchedPod(t *testing.T) {
 func TestNoPortForwardsForTheClusterNetwork(t *testing.T) {
 	f := newAdmissionFixture(t)
 	c := f.fakeController.fakeController
-	writer := c.publicAPI.reader.(client.Client)
+	writer := c.publicAPI.reader
 	require.NoError(t, writer.Create(t.Context(), &netv1.Network{
 		ObjectMeta: metav1.ObjectMeta{Namespace: netapi.ClusterNetwork.Namespace, Name: netapi.ClusterNetwork.Name},
 		Spec:       netv1.NetworkSpec{StaticRoutes: []netv1.StaticRoute{{CIDR: "192.168.0.0/24", NextHop: "100.72.0.2"}}},
@@ -771,9 +770,9 @@ func TestForwardingPortIsHeldToItsMACOnly(t *testing.T) {
 			c := f.fakeController.fakeController
 			c.syncSgPortsQueue = newTypedRateLimitingQueue[string]("test-sync-sg-ports", nil)
 			network := &netv1.Network{}
-			require.NoError(t, c.publicAPI.reader.(client.Client).Get(t.Context(), types.NamespacedName{Namespace: "a", Name: "n"}, network))
+			require.NoError(t, c.publicAPI.reader.Get(t.Context(), types.NamespacedName{Namespace: "a", Name: "n"}, network))
 			network.Spec.StaticRoutes = []netv1.StaticRoute{{CIDR: "192.168.0.0/24", NextHop: tc.nextHop}}
-			require.NoError(t, c.publicAPI.reader.(client.Client).Update(t.Context(), network))
+			require.NoError(t, c.publicAPI.reader.Update(t.Context(), network))
 			f.subnet(t, func(s *netv1.Subnet) {
 				s.Spec.NetworkRef.Name = "n"
 				if tc.shared {

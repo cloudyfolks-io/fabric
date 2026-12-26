@@ -2,6 +2,7 @@
 package networkpeering
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,7 +33,7 @@ func init() {
 }
 
 func register(parts netapi.Contributor) {
-	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{})
+	netapi.RegisterContributor("networkpeering", parts, &netv1.NetworkPeering{}, &netv1.Network{}, &netv1.InternetGateway{}, &netv1.ElasticIP{})
 }
 
 // Setup adds the controller to the manager.
@@ -43,22 +44,35 @@ func Setup(mgr manager.Manager, d *netapi.Deps) error {
 	})
 	// One object can change the verdict of any other: a second side, an older holder of a
 	// range, a route that is in the way. Only changes that can do that count.
-	all := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		var list netv1.NetworkPeeringList
-		if err := r.client.List(ctx, &list); err != nil {
-			ctrl.LoggerFrom(ctx).Error(err, "list NetworkPeerings")
-			return nil
-		}
-		requests := make([]reconcile.Request, len(list.Items))
-		for i := range list.Items {
-			requests[i] = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
-		}
-		return requests
-	})
+	enqueue := func(keep func(*netv1.NetworkPeering) bool) handler.EventHandler {
+		return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+			var list netv1.NetworkPeeringList
+			if err := r.client.List(ctx, &list); err != nil {
+				ctrl.LoggerFrom(ctx).Error(err, "list NetworkPeerings")
+				return nil
+			}
+			var requests []reconcile.Request
+			for i := range list.Items {
+				if p := &list.Items[i]; keep == nil || keep(p) {
+					requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(p)})
+				}
+			}
+			return requests
+		})
+	}
+	all, defaults := enqueue(nil), enqueue(takesDefault)
 	return ctrl.NewControllerManagedBy(mgr).Named("networkpeering").
 		For(&netv1.NetworkPeering{}).
 		Watches(&netv1.NetworkPeering{}, all, changed(peeringMatters)).
 		Watches(&netv1.Network{}, all, changed(networkMatters)).
+		Watches(&netv1.InternetGateway{}, all, changed(specChanged)).
+		// A target's permission or switch ownership can change without an ElasticIP edit.
+		Watches(&netv1.ElasticIP{}, defaults, changed(specChanged)).
+		Watches(&netv1.PrivateIP{}, defaults, changed(specChanged)).
+		Watches(&fabricv1.IP{}, defaults, changed(specChanged)).
+		Watches(&corev1.Namespace{}, defaults, builder.WithPredicates(predicate.LabelChangedPredicate{})).
+		Watches(&netv1.Subnet{}, defaults, changed(subnetMatters)).
+		Watches(&fabricv1.Subnet{}, defaults, builder.WithPredicates(predicate.Or[client.Object](predicate.GenerationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
 		Watches(&fabricv1.Vpc{}, all, changed(vpcMatters)).
 		Complete(r)
 }
@@ -82,6 +96,21 @@ func networkMatters(before, after client.Object) bool {
 		return true
 	}
 	return meta.IsStatusConditionFalse(a.Status.Conditions, netv1.ConditionAccepted) != meta.IsStatusConditionFalse(b.Status.Conditions, netv1.ConditionAccepted)
+}
+
+// Ignore address counters, which change with every pod.
+func subnetMatters(before, after client.Object) bool {
+	a, aok := before.(*netv1.Subnet)
+	b, bok := after.(*netv1.Subnet)
+	if !aok || !bok || a.Generation != b.Generation || a.Status.OVNName != b.Status.OVNName ||
+		a.Annotations[netv1.AnnotationRecordName] != b.Annotations[netv1.AnnotationRecordName] {
+		return true
+	}
+	return meta.IsStatusConditionFalse(a.Status.Conditions, netv1.ConditionAccepted) != meta.IsStatusConditionFalse(b.Status.Conditions, netv1.ConditionAccepted)
+}
+
+func specChanged(before, after client.Object) bool {
+	return before.GetGeneration() != after.GetGeneration()
 }
 
 // vpcMatters leaves out the spec: the Network controller writes it from what is decided here.
@@ -111,11 +140,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 var errStale = errors.New("a new connect range needs the NetworkPeerings of the API server")
 
 func (r *reconciler) reconcile(ctx context.Context, req ctrl.Request, peerings client.Reader) error {
-	s, err := load(ctx, peerings, r.client)
+	s, err := load(ctx, peerings, r.client, r.deps.Config(), nil)
 	if err != nil {
 		return err
 	}
-	s.cfg = r.deps.Config()
 	i := slices.IndexFunc(s.peerings, func(p *netv1.NetworkPeering) bool { return client.ObjectKeyFromObject(p) == req.NamespacedName })
 	if i < 0 {
 		return nil
@@ -192,10 +220,10 @@ func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering, live bool) er
 	i := slices.IndexFunc(links, func(l link) bool { return l.pair == k })
 	side := slices.Index(k[:], local)
 	own := links[i].ends[side]
-	skipped := own.skipped
+	skipped, skipReason := own.skipped, own.reason
 	// Without an object of the other side, this one speaks for both routers.
-	if s.side(remote, local) == nil {
-		skipped = append(skipped, links[i].ends[1-side].skipped...)
+	if other := links[i].ends[1-side]; s.side(remote, local) == nil {
+		skipped, skipReason = append(skipped, other.skipped...), cmp.Or(skipReason, other.reason)
 	}
 
 	status.Phase = netv1.PeeringActive
@@ -204,12 +232,12 @@ func (r *reconciler) resolve(s *snapshot, p *netv1.NetworkPeering, live bool) er
 	netapi.Accept(&status.Status, generation)
 	switch {
 	case links[i].frozen:
-		netapi.NotReady(&status.Status, generation, netv1.ReasonRefNotFound, "a Network of the peering is not accepted: the peering keeps its routes and imports no new range")
+		netapi.NotReady(&status.Status, generation, netv1.ReasonRefNotFound, "a Network of the peering is not accepted: the peering keeps only existing routes still permitted by both sides")
 	case len(skipped) > 0:
 		// Tearing down what carries traffic is worse than the lost route.
 		message := strings.Join(skipped, "; ")
-		r.deps.Recorder.Event(p, corev1.EventTypeWarning, netv1.ReasonCIDROverlap, message)
-		netapi.NotReady(&status.Status, generation, netv1.ReasonCIDROverlap, message)
+		r.deps.Recorder.Event(p, corev1.EventTypeWarning, skipReason, message)
+		netapi.NotReady(&status.Status, generation, skipReason, message)
 	case s.programmed(vpcs):
 		netapi.Ready(&status.Status, generation)
 	default:

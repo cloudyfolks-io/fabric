@@ -70,7 +70,8 @@ func (r *reconciler) clusterNetwork(ctx context.Context, network *netv1.Network)
 	// Accepted says that nothing of the spec is left unread. The Subnets need the name alone.
 	if refused := unapplied(network.Spec); len(refused) != 0 {
 		netapi.Refuse(status, generation, netv1.ReasonInvalid, fmt.Sprintf(
-			"the router of the cluster takes cidrs and allowedNamespaces only, not %s", strings.Join(refused, ", ")))
+			"the router of the cluster takes cidrs and allowedNamespaces only, not %s", strings.Join(refused, ", "),
+		))
 		return ctrl.Result{}, netapi.Publish(ctx, r.client, network, before)
 	}
 	netapi.Accept(status, generation)

@@ -16,6 +16,39 @@ type Policy struct {
 	Reserved, Allowed []netip.Prefix
 }
 
+// ForNamespace is the range policy shared by network planning and reconciliation.
+// The platform may use its own addresses, but router links are always reserved.
+func ForNamespace(cfg netapi.Config, namespace string) Policy {
+	parse := func(cidrs []string) []netip.Prefix {
+		var out []netip.Prefix
+		for _, cidr := range cidrs {
+			if p, err := netip.ParsePrefix(cidr); err == nil {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	p := Policy{Reserved: parse(netapi.ReservedRanges(cfg, namespace))}
+	if !slices.Contains(cfg.PlatformNamespaces, namespace) {
+		p.Allowed = parse(cfg.SubnetAllowedRanges)
+	}
+	return p
+}
+
+// MayRetain applies only to a router being adopted with an existing switch.
+// The list grants no new allocations, wider prefixes or use of router links.
+func MayRetain(cfg netapi.Config, cidr netip.Prefix, live []netip.Prefix) bool {
+	if !slices.Contains(cfg.RetainedSubnetCIDRs, cidr.String()) || !slices.Contains(live, cidr) {
+		return false
+	}
+	for _, s := range slices.Concat(cfg.PlatformCIDRs, []string{cfg.TransitCIDR, cfg.PeeringRange}) {
+		if p, err := netip.ParsePrefix(s); err == nil && p.Overlaps(cidr) {
+			return false
+		}
+	}
+	return true
+}
+
 // Named is a range in use.
 type Named struct {
 	Name string

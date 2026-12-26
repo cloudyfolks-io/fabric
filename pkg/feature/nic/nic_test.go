@@ -11,7 +11,7 @@ import (
 
 func TestCheck(t *testing.T) {
 	rates := func(ingress, egress int32) netv1.Rates { return netv1.Rates{Ingress: ingress, Egress: egress} }
-	subnet := func(def, max netv1.Rates) *netv1.Bandwidth { return &netv1.Bandwidth{Default: def, Max: max} }
+	subnet := func(def, limit netv1.Rates) *netv1.Bandwidth { return &netv1.Bandwidth{Default: def, Max: limit} }
 	for _, tc := range []struct {
 		name      string
 		bandwidth *netv1.Bandwidth

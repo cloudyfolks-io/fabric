@@ -532,6 +532,28 @@ func TestPortForwards(t *testing.T) {
 	require.Empty(t, w.forwards)
 }
 
+func TestPortForwardsWithAPeeringDefault(t *testing.T) {
+	w := newWorld(t)
+	w.pod("web", "10.0.1.5")
+	vpc := &fabricv1.Vpc{}
+	require.NoError(t, w.api.Client.Get(t.Context(), types.NamespacedName{Name: w.network}, vpc))
+	vpc.Spec.VpcPeerings = []*fabricv1.VpcPeering{{RemoteVpc: "hub", LocalConnectIP: "169.254.2.1/30"}}
+	vpc.Spec.StaticRoutes = []*fabricv1.StaticRoute{{Policy: fabricv1.PolicyDst, CIDR: "0.0.0.0/0", NextHopIP: "169.254.2.2"}}
+	require.NoError(t, w.api.Client.Update(t.Context(), vpc))
+	eip := w.eip("e", func(s *netv1.ElasticIPSpec) {
+		s.PortForwards = []netv1.PortForward{{Protocol: netv1.ProtocolTCP, Port: 22, Target: netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"}}}
+	})
+	w.reconcile(eip)
+	requireCondition(t, eip, netv1.ConditionAccepted, netv1.ReasonConflict)
+	require.Empty(t, w.forwards)
+
+	vpc.Spec.StaticRoutes[0].CIDR = "10.1.0.0/24"
+	require.NoError(t, w.api.Client.Update(t.Context(), vpc))
+	w.reconcile(eip)
+	requireReady(t, eip)
+	require.NotEmpty(t, w.forwards)
+}
+
 func TestPortForwardsAndAGatewayOfAnotherNetwork(t *testing.T) {
 	w := newWorld(t)
 	w.pod("web", "10.0.1.5")

@@ -107,7 +107,14 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// A live router keeps working when a range becomes reserved.
-	breach := r.rangeBreach(network, cfg)
+	var existing []netip.Prefix
+	if exists && len(cfg.RetainedSubnetCIDRs) != 0 && network.Annotations[netv1.AnnotationRecordName] == name &&
+		slices.ContainsFunc(network.Spec.CIDRs, func(cidr string) bool { return slices.Contains(cfg.RetainedSubnetCIDRs, cidr) }) {
+		if existing, err = r.switchRanges(ctx, name); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	breach := r.rangeBreach(network, cfg, existing)
 	if breach == nil {
 		if breach, err = r.foreignBreach(ctx, network, name, exists, cfg); err != nil {
 			return ctrl.Result{}, err
@@ -251,27 +258,14 @@ func (r *reconciler) holder(ctx context.Context, network *netv1.Network, name st
 	return "", nil
 }
 
-func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config) *problem {
-	policy := rangepolicy.Policy{}
-	for _, cidr := range netapi.ReservedRanges(cfg, network.Namespace) {
-		if prefix, err := netip.ParsePrefix(cidr); err == nil {
-			policy.Reserved = append(policy.Reserved, prefix)
-		}
-	}
-	// A peer routes to these ranges, so a tenant is held to the ranges of its Subnets.
-	if !slices.Contains(cfg.PlatformNamespaces, network.Namespace) {
-		for _, cidr := range cfg.SubnetAllowedRanges {
-			if prefix, err := netip.ParsePrefix(cidr); err == nil {
-				policy.Allowed = append(policy.Allowed, prefix)
-			}
-		}
-	}
+func (r *reconciler) rangeBreach(network *netv1.Network, cfg netapi.Config, live []netip.Prefix) *problem {
+	policy := rangepolicy.ForNamespace(cfg, network.Namespace)
 	for _, cidr := range network.Spec.CIDRs {
 		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil {
 			return &problem{Reason: netv1.ReasonInvalid, Message: cidr + " is not a CIDR"}
 		}
-		if refusal := r.checkRange(prefix, policy, nil); refusal != nil {
+		if refusal := r.checkRange(prefix, policy, nil); refusal != nil && !rangepolicy.MayRetain(cfg, prefix, live) {
 			return refusal
 		}
 	}
@@ -606,7 +600,8 @@ func (r *reconciler) staticRoutes(ctx context.Context, network *netv1.Network, c
 			if refusal == nil {
 				refusal = &problem{Reason: netv1.ReasonNotPermitted, Message: fmt.Sprintf(
 					"static route %s: its next hop is in the Subnet %s/%s, which is not of this namespace alone",
-					route.CIDR, subnets[i].Namespace, subnets[i].Name)}
+					route.CIDR, subnets[i].Namespace, subnets[i].Name,
+				)}
 			}
 			if !slices.ContainsFunc(current, func(c *fabricv1.StaticRoute) bool { return c.CIDR == route.CIDR && c.NextHopIP == route.NextHop }) {
 				continue

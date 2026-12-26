@@ -11,10 +11,11 @@ import (
 )
 
 // ReservedRanges are the ranges that a Network or Subnet of the namespace may not use.
-// The platform owns the reserved ranges, so only the transit range binds it.
+// The platform may use its own reserved ranges, but router links and the gateway
+// transit switch still need their own addresses.
 func ReservedRanges(cfg Config, namespace string) []string {
 	if slices.Contains(cfg.PlatformNamespaces, namespace) {
-		return []string{cfg.TransitCIDR}
+		return []string{cfg.TransitCIDR, cfg.PeeringRange}
 	}
 	return cfg.ReservedCIDRs
 }

@@ -17,6 +17,8 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
 const connectBits = 30
@@ -26,8 +28,12 @@ var privateRanges = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "1
 // snapshot is everything that decides which Networks are connected and how.
 type snapshot struct {
 	peerings []*netv1.NetworkPeering // without the deleted ones, oldest first
+	gateways []netv1.InternetGateway
 	networks map[types.NamespacedName]*netv1.Network
 	vpcs     map[string]*fabricv1.Vpc
+
+	// A namespaced Network with an ElasticIP that needs its return path.
+	public map[types.NamespacedName]string
 
 	sides   map[[2]types.NamespacedName]*netv1.NetworkPeering // oldest of local and remote
 	pairs   map[pair][]*netv1.NetworkPeering                  // oldest first
@@ -47,7 +53,7 @@ type link struct {
 	pair pair
 	cidr netip.Prefix
 	ends [2]end
-	// frozen says that a Network of the pair is refused: the link keeps what it has.
+	// A refused Network freezes additions. Either side can still withdraw a route.
 	frozen bool
 }
 
@@ -56,9 +62,10 @@ type end struct {
 	address netip.Prefix
 	imports []string // ranges of the other end that this router reaches
 	skipped []string // why other ranges of the other end are not reached
+	reason  string   // the reason of the first of them
 }
 
-func load(ctx context.Context, peeringReader, c client.Reader) (*snapshot, error) {
+func load(ctx context.Context, peeringReader, c client.Reader, cfg netapi.Config, local *netv1.Network) (*snapshot, error) {
 	var peerings netv1.NetworkPeeringList
 	if err := peeringReader.List(ctx, &peerings); err != nil {
 		return nil, fmt.Errorf("list NetworkPeerings: %w", err)
@@ -73,7 +80,12 @@ func load(ctx context.Context, peeringReader, c client.Reader) (*snapshot, error
 		return nil, fmt.Errorf("list Vpcs: %w", err)
 	}
 
-	s := &snapshot{networks: map[types.NamespacedName]*netv1.Network{}, vpcs: map[string]*fabricv1.Vpc{}}
+	var gateways netv1.InternetGatewayList
+	if err := c.List(ctx, &gateways); err != nil {
+		return nil, fmt.Errorf("list InternetGateways: %w", err)
+	}
+
+	s := &snapshot{cfg: cfg, gateways: gateways.Items, networks: map[types.NamespacedName]*netv1.Network{}, vpcs: map[string]*fabricv1.Vpc{}}
 	for i := range peerings.Items {
 		if p := &peerings.Items[i]; p.DeletionTimestamp.IsZero() {
 			s.peerings = append(s.peerings, p)
@@ -88,11 +100,140 @@ func load(ctx context.Context, peeringReader, c client.Reader) (*snapshot, error
 	for i := range networks.Items {
 		s.networks[client.ObjectKeyFromObject(&networks.Items[i])] = &networks.Items[i]
 	}
+	// Use the same Network and permissions for its ElasticIPs and its links.
+	if local != nil {
+		s.networks[client.ObjectKeyFromObject(local)] = local
+	}
 	for i := range vpcs.Items {
 		s.vpcs[vpcs.Items[i].Name] = &vpcs.Items[i]
 	}
 	s.index()
+	// Only a default route has to know them.
+	if slices.ContainsFunc(s.peerings, takesDefault) {
+		var err error
+		if s.public, err = s.publicAddresses(ctx, c); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+func takesDefault(p *netv1.NetworkPeering) bool {
+	return slices.ContainsFunc(p.Spec.Routes, func(r string) bool {
+		prefix, err := netip.ParsePrefix(r)
+		return err == nil && prefix.Bits() == 0
+	})
+}
+
+// publicAddresses names an ElasticIP whose replies leave by the router's default route.
+func (s *snapshot) publicAddresses(ctx context.Context, c client.Reader) (map[types.NamespacedName]string, error) {
+	var eips netv1.ElasticIPList
+	if err := c.List(ctx, &eips); err != nil {
+		return nil, fmt.Errorf("list ElasticIPs: %w", err)
+	}
+	slices.SortFunc(eips.Items, func(a, b netv1.ElasticIP) int { return cmp.Compare(a.Name, b.Name) })
+	out := map[types.NamespacedName]string{}
+	for i := range eips.Items {
+		eip := &eips.Items[i]
+		if !eip.DeletionTimestamp.IsZero() {
+			continue
+		}
+		var targets []netv1.WorkloadRef
+		if eip.Spec.Target != nil {
+			targets = append(targets, *eip.Spec.Target)
+		}
+		for _, forward := range eip.Spec.PortForwards {
+			targets = append(targets, forward.Target)
+		}
+		for _, target := range targets {
+			router, err := s.routerOf(ctx, c, eip.Namespace, target)
+			if err != nil {
+				return nil, err
+			}
+			if router.Name != "" && out[router] == "" {
+				out[router] = eip.Name
+			}
+		}
+	}
+	return out, nil
+}
+
+// A stopped virtual machine keeps its IP record when it keeps its address.
+func (s *snapshot) routerOf(ctx context.Context, c client.Reader, namespace string, ref netv1.WorkloadRef) (types.NamespacedName, error) {
+	var none types.NamespacedName
+	subnetRef := ref.SubnetRef
+	if ref.Kind == netv1.WorkloadPrivateIP {
+		private := &netv1.PrivateIP{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, private); err != nil {
+			return none, client.IgnoreNotFound(err)
+		}
+		subnetRef = &private.Spec.SubnetRef
+	}
+	if subnetRef != nil {
+		subnet := &netv1.Subnet{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: subnetRef.Name}, subnet); err != nil {
+			return none, client.IgnoreNotFound(err)
+		}
+		return s.subnetRouter(ctx, c, subnet)
+	}
+	ip := &fabricv1.IP{}
+	name := ovs.PodNameToPortName(ref.Name, namespace, util.OvnProvider)
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, ip); err != nil {
+		return none, client.IgnoreNotFound(err)
+	}
+	// Names with dots can make the port name of another namespace.
+	if ip.Spec.Namespace != namespace || ip.Spec.PodName != ref.Name {
+		return none, nil
+	}
+	record := &fabricv1.Subnet{}
+	if err := c.Get(ctx, types.NamespacedName{Name: ip.Spec.Subnet}, record); err != nil {
+		return none, client.IgnoreNotFound(err)
+	}
+	if record.Spec.Vpc == "" || (record.Spec.Vlan != "" && !record.Spec.LogicalGateway && !record.Spec.U2OInterconnection) {
+		return none, nil
+	}
+	subnet, err := netapi.AttachableSubnet(ctx, c, s.cfg, namespace, record)
+	if err != nil || subnet == nil {
+		return none, err
+	}
+	return s.subnetRouter(ctx, c, subnet)
+}
+
+// A Subnet can name any Network. Only an admitted Subnet can reserve its
+// return path, and across namespaces the switch must prove the attachment.
+func (s *snapshot) subnetRouter(ctx context.Context, c client.Reader, subnet *netv1.Subnet) (types.NamespacedName, error) {
+	var none types.NamespacedName
+	ref := subnet.Spec.NetworkRef
+	key := types.NamespacedName{Namespace: cmp.Or(ref.Namespace, subnet.Namespace), Name: ref.Name}
+	network, _ := s.usable(key)
+	if network == nil {
+		return none, nil
+	}
+	permitted, err := netapi.MayJoinNetwork(ctx, c, s.cfg, network, subnet.Namespace)
+	if err != nil || !permitted {
+		return none, err
+	}
+	name := netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName)
+	record := &fabricv1.Subnet{}
+	if err := c.Get(ctx, types.NamespacedName{Name: name}, record); err != nil {
+		// In the Network's own namespace protect a pending target even
+		// before the Subnet controller has published a status or a record.
+		if client.IgnoreNotFound(err) != nil {
+			return none, err
+		}
+		if subnet.Namespace == network.Namespace && !meta.IsStatusConditionFalse(subnet.Status.Conditions, netv1.ConditionAccepted) {
+			return key, nil
+		}
+		return none, nil
+	}
+	// A refused edit can leave a working switch. A stale status can also
+	// name a switch now owned by someone else or attached to another Vpc.
+	l := record.Labels
+	if record.Spec.Vpc != vpcName(network) || l[netv1.LabelOwnerKind] != "Subnet" ||
+		l[netv1.LabelOwnerNamespace] != subnet.Namespace || l[netv1.LabelOwnerName] != subnet.Name {
+		return none, nil
+	}
+	return key, nil
 }
 
 // index makes every lookup of a pair or a record constant, so that links is linear.
@@ -228,8 +369,8 @@ func (s *snapshot) filter(local, remote types.NamespacedName) []string {
 	return nil
 }
 
-// wanted are the ranges of remote that local asks for. The next hop is in the connect
-// range, so only its family can be routed.
+// wanted are the ranges that local asks remote for and may have. The next hop is in the
+// connect range, so only its family can be routed.
 func (s *snapshot) wanted(local, remote types.NamespacedName, connect netip.Prefix) []string {
 	filter := s.filter(local, remote)
 	n, _ := s.usable(remote)
@@ -239,7 +380,7 @@ func (s *snapshot) wanted(local, remote types.NamespacedName, connect netip.Pref
 	out := map[string]bool{}
 	for _, v := range n.Spec.CIDRs {
 		cidr, err := netip.ParsePrefix(v)
-		if err != nil || cidr.Addr().Is4() != connect.Addr().Is4() || !s.mayImport(remote.Namespace, cidr) {
+		if err != nil || cidr.Addr().Is4() != connect.Addr().Is4() || !MayImport(s.cfg, remote.Namespace, cidr) {
 			continue
 		}
 		if len(filter) == 0 {
@@ -258,25 +399,117 @@ func (s *snapshot) wanted(local, remote types.NamespacedName, connect netip.Pref
 			}
 		}
 	}
+	for _, f := range filter {
+		want, err := netip.ParsePrefix(f)
+		if err == nil && want.Addr().Is4() == connect.Addr().Is4() && !inside(n.Spec.CIDRs, want) && s.given(local, remote, want) == "" {
+			out[f] = true
+		}
+	}
 	return slices.Sorted(maps.Keys(out))
 }
 
-// mayImport says whether a router may route a range to a Network of the namespace. A
+// given says why remote does not give local the range beyond its own ones, or nothing
+// when it does: it exports a range that contains it.
+func (s *snapshot) given(local, remote types.NamespacedName, want netip.Prefix) string {
+	p := s.side(remote, local)
+	if p == nil || !inside(p.Spec.Exports, want) {
+		return "the Network " + remote.String() + " does not export it"
+	}
+	// Traffic would cross a third Network that nothing asked.
+	if want.Bits() == 0 {
+		if n, _ := s.usable(remote); n != nil {
+			if vpc := s.vpcs[vpcName(n)]; vpc != nil && netapi.DefaultRouteThroughPeering(vpc) {
+				return "the Network " + remote.String() + " leaves through a peering itself"
+			}
+		}
+	}
+	if !MayExport(s.cfg, remote.Namespace, local.Namespace, want) {
+		return "the Network " + remote.String() + " is not of the platform and may not export it"
+	}
+	return ""
+}
+
+// MayExport applies the same transit policy to a conversion and to a live link.
+// Inside a namespace one owner decides both sides. Across namespaces a
+// tenant can only export private ranges within the configured limits.
+func MayExport(cfg netapi.Config, from, to string, want netip.Prefix) bool {
+	return from == to || slices.Contains(cfg.PlatformNamespaces, from) ||
+		(inside(privateRanges, want) && MayImport(cfg, from, want))
+}
+
+// notGiven are the named ranges beyond those of remote that local does not get.
+func (s *snapshot) notGiven(local, remote types.NamespacedName, connect netip.Prefix) map[string]string {
+	n, _ := s.usable(remote)
+	if n == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, f := range s.filter(local, remote) {
+		want, err := netip.ParsePrefix(f)
+		if err != nil || want.Addr().Is4() != connect.Addr().Is4() || inside(n.Spec.CIDRs, want) {
+			continue
+		}
+		// A wider range than one of the peer only filters its ranges, but a default route asks for more.
+		if want.Bits() != 0 && overlapsAny(n.Spec.CIDRs, want) {
+			continue
+		}
+		if why := s.given(local, remote, want); why != "" {
+			out[f] = why
+		}
+	}
+	return out
+}
+
+// inside says whether one of the ranges contains p.
+func inside(ranges []string, p netip.Prefix) bool {
+	return slices.ContainsFunc(ranges, func(v string) bool {
+		r, err := netip.ParsePrefix(v)
+		return err == nil && r.Bits() <= p.Bits() && r.Contains(p.Addr())
+	})
+}
+
+func overlapsAny(ranges []string, p netip.Prefix) bool {
+	return slices.ContainsFunc(ranges, func(v string) bool {
+		r, err := netip.ParsePrefix(v)
+		return err == nil && r.Overlaps(p)
+	})
+}
+
+// ownWayOut names what already gives the Network a way out of its own.
+func (s *snapshot) ownWayOut(key types.NamespacedName) string {
+	for i := range s.gateways {
+		if g := &s.gateways[i]; g.Namespace == key.Namespace && g.Spec.NetworkRef.Name == key.Name && g.DeletionTimestamp.IsZero() {
+			return "it has the InternetGateway " + g.Name
+		}
+	}
+	n := s.networks[key]
+	switch {
+	case n == nil:
+		return ""
+	case len(n.Spec.ExternalNetworkRefs) != 0:
+		return "it names externalNetworkRefs"
+	case n.Spec.InternetAccess != netv1.InternetAccessPrivate:
+		return "its internetAccess is not " + netv1.InternetAccessPrivate
+	}
+	if name := s.public[key]; name != "" {
+		return "it has the ElasticIP " + name
+	}
+	return ""
+}
+
+// MayImport says whether a router may route a range to a Network of the namespace. A
 // peer adds ranges after the other side agreed, and a route wins over the way to the
 // internet, so a tenant gives only the ranges it may have: the allowed ones, or without a
 // limit those that are not public.
-func (s *snapshot) mayImport(namespace string, cidr netip.Prefix) bool {
-	if slices.Contains(s.cfg.PlatformNamespaces, namespace) {
+func MayImport(cfg netapi.Config, namespace string, cidr netip.Prefix) bool {
+	if slices.Contains(cfg.PlatformNamespaces, namespace) {
 		return true
 	}
-	allowed := s.cfg.SubnetAllowedRanges
+	allowed := cfg.SubnetAllowedRanges
 	if len(allowed) == 0 {
 		allowed = privateRanges
 	}
-	return slices.ContainsFunc(allowed, func(v string) bool {
-		p, err := netip.ParsePrefix(v)
-		return err == nil && p.Bits() <= cidr.Bits() && p.Contains(cidr.Addr())
-	})
+	return inside(allowed, cidr)
 }
 
 // connect gives each router its address. A router keeps the address its record has.
@@ -384,9 +617,13 @@ func (s *snapshot) route(links []link) {
 			}
 			var ranges []string
 			if l.frozen {
-				ranges = permitted(slices.Sorted(maps.Keys(has)), s.filter(local, remote))
+				ranges = s.retained(local, remote, l.cidr, has)
 			} else {
 				ranges = s.wanted(local, remote, l.cidr)
+				notGiven := s.notGiven(local, remote, l.cidr)
+				for _, r := range slices.Sorted(maps.Keys(notGiven)) {
+					candidate{end: &l.ends[side], remote: remote, cidr: r}.skip(netv1.ReasonNotPermitted, notGiven[r])
+				}
 			}
 			for _, r := range ranges {
 				c := candidate{link: i, end: &l.ends[side], remote: remote, cidr: r}
@@ -414,8 +651,14 @@ func (s *snapshot) route(links []link) {
 				continue
 			}
 			if _, taken := c.exact[p.Masked()]; taken {
-				want.skip("another peering of the Network " + local.String() + " already routes it")
+				want.skip(netv1.ReasonCIDROverlap, "another peering of the Network "+local.String()+" already routes it")
 				continue
+			}
+			// The route stays: taking it away cuts what runs.
+			if p.Bits() == 0 {
+				if why := s.ownWayOut(local); why != "" {
+					want.end.skip(netv1.ReasonConflict, fmt.Sprintf("the default route through the Network %s stays and %s, which gives nothing while it is there", want.remote, why))
+				}
 			}
 			c.add(p.Masked(), want.link)
 			want.end.imports = append(want.end.imports, want.cidr)
@@ -432,15 +675,22 @@ func (s *snapshot) route(links []link) {
 			if err != nil {
 				continue
 			}
+			// The connected routes are longer than a default route, so they win over it.
 			if i := slices.IndexFunc(own, func(v string) bool {
 				o, err := netip.ParsePrefix(v)
 				return err == nil && o.Overlaps(p)
-			}); i >= 0 {
-				want.skip("it overlaps the range " + own[i] + " of the Network " + local.String())
+			}); i >= 0 && p.Bits() != 0 {
+				want.skip(netv1.ReasonCIDROverlap, "it overlaps the range "+own[i]+" of the Network "+local.String())
 				continue
 			}
+			if p.Bits() == 0 {
+				if why := s.ownWayOut(local); why != "" {
+					want.skip(netv1.ReasonConflict, "the Network "+local.String()+" has a way out of its own: "+why)
+					continue
+				}
+			}
 			if c.overlapsOther(p.Masked(), want.link) {
-				want.skip("another peering of the Network " + local.String() + " already routes an overlapping range")
+				want.skip(netv1.ReasonCIDROverlap, "another peering of the Network "+local.String()+" already routes an overlapping range")
 				continue
 			}
 			c.add(p.Masked(), want.link)
@@ -454,25 +704,41 @@ func (s *snapshot) route(links []link) {
 	}
 }
 
-func (c candidate) skip(why string) {
-	c.end.skipped = append(c.end.skipped, fmt.Sprintf("the range %s of the Network %s is not imported: %s", c.cidr, c.remote, why))
+func (c candidate) skip(reason, why string) {
+	c.end.skip(reason, fmt.Sprintf("the range %s of the Network %s is not imported: %s", c.cidr, c.remote, why))
 }
 
-// permitted keeps the ranges that the filter of a NetworkPeering still covers.
-func permitted(ranges, filter []string) []string {
-	if len(filter) == 0 {
-		return ranges
+func (e *end) skip(reason, message string) {
+	if e.reason == "" {
+		e.reason = reason
 	}
-	return slices.DeleteFunc(ranges, func(r string) bool {
-		cidr, err := netip.ParsePrefix(r)
-		return err != nil || !slices.ContainsFunc(filter, func(f string) bool {
-			want, err := netip.ParsePrefix(f)
-			return err == nil && want.Overlaps(cidr) && want.Bits() <= cidr.Bits()
-		})
-	})
+	e.skipped = append(e.skipped, message)
 }
 
-// claims are the ranges that the links of one router have.
+// retained never widens a frozen link. A filter may still cover a narrower
+// direct route, but transit needs the exact request and a current export.
+func (s *snapshot) retained(local, remote types.NamespacedName, connect netip.Prefix, has map[string]bool) []string {
+	filter := s.filter(local, remote)
+	var out []string
+	for r := range has {
+		cidr, err := netip.ParsePrefix(r)
+		if err != nil || cidr.Addr().Is4() != connect.Addr().Is4() {
+			continue
+		}
+		if cidr.Bits() != 0 && inside(s.networks[remote].Spec.CIDRs, cidr) {
+			if MayImport(s.cfg, remote.Namespace, cidr) && (len(filter) == 0 || inside(filter, cidr)) {
+				out = append(out, r)
+			}
+		} else if slices.Contains(filter, r) && s.given(local, remote, cidr) == "" {
+			out = append(out, r)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// claims are the ranges that the links of one router have. A default route overlaps only
+// another one: every longer range wins over it.
 type claims struct {
 	exact  map[netip.Prefix]int // the link of a range
 	within map[netip.Prefix]int // the link of the ranges inside a prefix, -1 for several
@@ -480,7 +746,10 @@ type claims struct {
 
 func (c *claims) add(p netip.Prefix, link int) {
 	c.exact[p] = link
-	for bits := p.Bits(); bits >= 0; bits-- {
+	if p.Bits() == 0 {
+		return
+	}
+	for bits := p.Bits(); bits > 0; bits-- {
 		outer := netip.PrefixFrom(p.Addr(), bits).Masked()
 		if other, ok := c.within[outer]; ok && other != link {
 			c.within[outer] = -1
@@ -491,10 +760,14 @@ func (c *claims) add(p netip.Prefix, link int) {
 }
 
 func (c *claims) overlapsOther(p netip.Prefix, link int) bool {
+	if p.Bits() == 0 {
+		other, ok := c.exact[p]
+		return ok && other != link
+	}
 	if other, ok := c.within[p]; ok && other != link {
 		return true
 	}
-	for bits := p.Bits(); bits >= 0; bits-- {
+	for bits := p.Bits(); bits > 0; bits-- {
 		if other, ok := c.exact[netip.PrefixFrom(p.Addr(), bits).Masked()]; ok && other != link {
 			return true
 		}
@@ -585,27 +858,124 @@ func Parts(ctx context.Context, c client.Reader, n *netv1.Network) (netapi.Route
 }
 
 func partsWith(ctx context.Context, c client.Reader, n *netv1.Network, cfg netapi.Config) (netapi.RouterParts, error) {
-	s, err := load(ctx, c, c)
+	s, err := load(ctx, c, c, cfg, n)
 	if err != nil {
 		return netapi.RouterParts{}, err
 	}
-	s.cfg = cfg
 	key := client.ObjectKeyFromObject(n)
-	s.networks[key] = n
 
 	var parts netapi.RouterParts
+	var ports []peeringPort
 	for _, l := range s.links(nil) {
 		i := slices.Index(l.pair[:], key)
 		if i < 0 {
 			continue
 		}
 		own, other := l.ends[i], l.ends[1-i]
+		ports = append(ports, peeringPort{
+			name:    own.vpc + "-" + other.vpc,
+			imports: namedIPv4(own.imports),
+			returns: namedIPv4(other.imports),
+		})
 		parts.Peerings = append(parts.Peerings, fabricv1.VpcPeering{RemoteVpc: other.vpc, LocalConnectIP: own.address.String()})
 		for _, cidr := range own.imports {
 			parts.StaticRoutes = append(parts.StaticRoutes, fabricv1.StaticRoute{Policy: fabricv1.PolicyDst, CIDR: cidr, NextHopIP: other.address.Addr().String()})
 		}
 	}
+	parts.PolicyRoutes = transitDrops(ports)
 	slices.SortFunc(parts.Peerings, func(a, b fabricv1.VpcPeering) int { return cmp.Compare(a.RemoteVpc, b.RemoteVpc) })
 	slices.SortStableFunc(parts.StaticRoutes, func(a, b fabricv1.StaticRoute) int { return cmp.Compare(a.CIDR, b.CIDR) })
 	return parts, nil
+}
+
+type peeringPort struct {
+	name    string
+	imports []netip.Prefix // ranges the hub routes to this peer
+	returns []netip.Prefix // ranges this peer routes back through the hub
+}
+
+// OVN selects outport before the router policy stage. Match only traffic
+// crossing two peering ports, even if a default route selected the second.
+// A forwarding VM can send any source. Drop all but the ranges routed back
+// over both links, without an allow that would bypass lower priority rules.
+func transitDrops(ports []peeringPort) []fabricv1.PolicyRoute {
+	var out []fabricv1.PolicyRoute
+	for _, from := range ports {
+		for _, to := range ports {
+			if from.name == to.name {
+				continue
+			}
+			match := fmt.Sprintf("inport == %q && outport == %q", from.name, to.name)
+			sources := returnSources(from.imports, to.returns)
+			switch len(sources) {
+			case 0:
+				match += " && ip4"
+			case 1:
+				match += " && ip4.src != " + sources[0]
+			default:
+				match += " && ip4.src != {" + strings.Join(sources, ", ") + "}"
+			}
+			out = append(out, fabricv1.PolicyRoute{
+				Priority: netapi.RouterPolicyPriorityPeeringTransit,
+				Match:    match,
+				Action:   fabricv1.PolicyRouteActionDrop,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b fabricv1.PolicyRoute) int { return cmp.Compare(a.Match, b.Match) })
+	return out
+}
+
+// The intersection of two overlapping prefixes is the narrower one.
+func returnSources(imports, returns []netip.Prefix) []string {
+	sources := map[string]bool{}
+	for _, a := range imports {
+		for _, b := range returns {
+			if a.Overlaps(b) {
+				if a.Bits() > b.Bits() {
+					b = a
+				}
+				sources[b.String()] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(sources))
+}
+
+// A default route grants no consent to transit.
+func namedIPv4(routes []string) []netip.Prefix {
+	var named []netip.Prefix
+	for _, v := range routes {
+		if p, err := netip.ParsePrefix(v); err == nil && p.Addr().Is4() && p.Bits() != 0 {
+			named = append(named, p)
+		}
+	}
+	return named
+}
+
+// UnroutedSources returns the parts of the IPv4 ranges without an explicit
+// return route. A default route does not grant consent to transit.
+func UnroutedSources(ranges, taken []string) []string {
+	named := namedIPv4(taken)
+	var out []string
+	var rest func(netip.Prefix)
+	rest = func(p netip.Prefix) {
+		if slices.ContainsFunc(named, func(t netip.Prefix) bool { return t.Bits() <= p.Bits() && t.Contains(p.Addr()) }) {
+			return
+		}
+		if !slices.ContainsFunc(named, p.Overlaps) {
+			out = append(out, p.String())
+			return
+		}
+		upper := p.Addr().As4()
+		upper[p.Bits()/8] |= 0x80 >> (p.Bits() % 8)
+		rest(netip.PrefixFrom(p.Addr(), p.Bits()+1))
+		rest(netip.PrefixFrom(netip.AddrFrom4(upper), p.Bits()+1))
+	}
+	for _, v := range ranges {
+		if p, err := netip.ParsePrefix(v); err == nil && p.Addr().Is4() {
+			rest(p.Masked())
+		}
+	}
+	return out
 }

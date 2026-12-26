@@ -189,27 +189,12 @@ func (r *reconciler) interfaceRecord(ctx context.Context, pod *corev1.Pod, provi
 
 // mayUse refuses a switch that is not the record of a Subnet that the namespace may attach to.
 func (r *reconciler) mayUse(ctx context.Context, namespace string, record *fabricv1.Subnet) error {
-	denied := refusal(netv1.ReasonNotPermitted, "the namespace %s may not use the switch %s", namespace, record.Name)
-	l := record.Labels
-	if l[netv1.LabelOwnerKind] != "Subnet" {
-		return denied
-	}
-	subnet := &netv1.Subnet{}
-	if err := r.client.Get(ctx, types.NamespacedName{Namespace: l[netv1.LabelOwnerNamespace], Name: l[netv1.LabelOwnerName]}, subnet); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return denied
-		}
-		return err
-	}
-	if netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName) != record.Name {
-		return denied
-	}
-	permitted, err := netapi.MayAttach(ctx, r.client, r.deps.Config(), namespace, subnet)
+	subnet, err := netapi.AttachableSubnet(ctx, r.client, r.deps.Config(), namespace, record)
 	if err != nil {
 		return err
 	}
-	if !permitted {
-		return denied
+	if subnet == nil {
+		return refusal(netv1.ReasonNotPermitted, "the namespace %s may not use the switch %s", namespace, record.Name)
 	}
 	return nil
 }

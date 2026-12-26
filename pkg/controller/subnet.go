@@ -23,9 +23,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -152,10 +154,29 @@ func (c *Controller) subnetUsersBesidesGatewayPorts(subnet *fabricv1.Subnet) (in
 	return c.calculateUsingIPs(subnet, ips, filterNonGatewayExcludeIPs(subnet))
 }
 
+func defaultBindingNamespace(subnet *fabricv1.Subnet) string {
+	ns := subnet.Labels[netv1.LabelOwnerNamespace]
+	if netapi.DefaultBinding(subnet, ns) {
+		return ns
+	}
+	return ""
+}
+
 func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 	oldSubnet := oldObj.(*fabricv1.Subnet)
 	newSubnet := newObj.(*fabricv1.Subnet)
 	key := cache.MetaObjectToName(newSubnet).String()
+
+	// Adoption can change the first switch without changing the Subnet spec.
+	oldNS, newNS := defaultBindingNamespace(oldSubnet), defaultBindingNamespace(newSubnet)
+	if oldNS != newNS {
+		if oldNS != "" {
+			c.addNamespaceQueue.Add(oldNS)
+		}
+		if newNS != "" {
+			c.addNamespaceQueue.Add(newNS)
+		}
+	}
 
 	if readyToRemoveFinalizer(newSubnet) {
 		klog.Infof("enqueue update subnet %s triggered by ready to remove finalizer", key)
@@ -445,7 +466,7 @@ func (c *Controller) validateVpcBySubnet(subnet *fabricv1.Subnet) (*fabricv1.Vpc
 
 	if !vpc.Status.Default {
 		for _, ns := range subnet.Spec.Namespaces {
-			if !slices.Contains(vpc.Spec.Namespaces, ns) {
+			if !slices.Contains(vpc.Spec.Namespaces, ns) && !netapi.DefaultBinding(subnet, ns) {
 				err = fmt.Errorf("namespace '%s' is out of range to custom vpc '%s'", ns, vpc.Name)
 				klog.Error(err)
 				return vpc, err
@@ -973,7 +994,8 @@ func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
 	}
 
 	if !exist {
-		return nil
+		// The namespace can still name this switch after an earlier deletion.
+		return c.enqueueNamespacesForDeletedSwitch(key)
 	}
 
 	if err = c.OVNNbClient.DeleteAcls(key, logicalSwitchKey, "", nil); err != nil {
@@ -991,6 +1013,13 @@ func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
 		return err
 	}
 
+	if err = c.enqueueNamespacesForDeletedSwitch(key); err != nil {
+		return err
+	}
+	return c.delLocalnet(key)
+}
+
+func (c *Controller) enqueueNamespacesForDeletedSwitch(key string) error {
 	nss, err := c.namespacesLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list namespaces, %v", err)
@@ -998,17 +1027,12 @@ func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
 	}
 
 	for _, ns := range nss {
-		annotations := ns.GetAnnotations()
-		if annotations == nil {
-			continue
-		}
-
-		if slices.Contains(strings.Split(annotations[util.LogicalSwitchAnnotation], ","), key) {
+		if slices.Contains(strings.Split(ns.Annotations[util.LogicalSwitchAnnotation], ","), key) {
 			c.enqueueAddNamespace(ns)
 		}
 	}
 
-	return c.delLocalnet(key)
+	return nil
 }
 
 func (c *Controller) handleDeleteSubnet(subnet *fabricv1.Subnet) error {
@@ -1300,6 +1324,7 @@ func (c *Controller) reconcileNamespaces(subnet *fabricv1.Subnet) error {
 		}
 	}
 
+	excludeIPs := strings.Join(subnet.Spec.ExcludeIps, ",")
 	for _, expectNs := range expectNss {
 		checkNs, err := c.namespacesLister.Get(expectNs)
 		if err != nil {
@@ -1309,13 +1334,15 @@ func (c *Controller) reconcileNamespaces(subnet *fabricv1.Subnet) error {
 			klog.Error(err)
 			return err
 		}
-		if checkNs.Annotations != nil && slices.Contains(strings.Split(checkNs.Annotations[util.LogicalSwitchAnnotation], ","), subnet.Name) {
-			if !slices.Contains(strings.Split(checkNs.Annotations[util.CidrAnnotation], ";"), subnet.Spec.CIDRBlock) {
-				c.addNamespaceQueue.Add(checkNs.Name)
-			}
-			continue
+		switches := strings.Split(checkNs.Annotations[util.LogicalSwitchAnnotation], ",")
+		i := slices.Index(switches, subnet.Name)
+		cidrs := strings.Split(checkNs.Annotations[util.CidrAnnotation], ";")
+		excludes := strings.Split(checkNs.Annotations[util.ExcludeIpsAnnotation], ";")
+		if i < 0 || (i > 0 && netapi.DefaultBinding(subnet, expectNs)) ||
+			len(cidrs) != len(switches) || len(excludes) != len(switches) ||
+			cidrs[i] != subnet.Spec.CIDRBlock || excludes[i] != excludeIPs {
+			c.addNamespaceQueue.Add(expectNs)
 		}
-		c.addNamespaceQueue.Add(expectNs)
 	}
 
 	if namespaces, err = c.namespacesLister.List(labels.Everything()); err != nil {

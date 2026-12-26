@@ -13,8 +13,9 @@ const RunbookFile = "runbook.md"
 const steps = `
 ## Order
 
-1. Back up etcd and the OVN northbound database. Export the objects again if anything
-   changed since this plan.
+1. Back up etcd and the OVN northbound database. Use the data of the destination
+   fabric-network-config ConfigMap with the plan command's -config option.
+   Generate a new plan if either the configuration or the export changed.
 2. Stop the old fabric-controller: scale its Deployment to 0. Nothing moves the network
    from here on. Running workloads keep their connections.
 3. Upgrade the CRDs. Keep the CRDs of the old kinds and their objects: check that the
@@ -23,13 +24,18 @@ const steps = `
 5. Apply this plan: ` + "`netconvert apply -plan DIR -dry-run`" + `, then without -dry-run. Use a
    kubeconfig of the group system:masters: the objects carry the names of their records,
    which nobody else may set.
-6. Start the new fabric-controller. It is in dry run and writes no row. Read its log: it
-   must not announce that it would delete or replace a row, a route or a record. It
+6. Start the new fabric-controller. Dry run holds the public API writers. The underlying
+   VPC controller still reconciles OVN. Review the public API logs for any proposed
+   deletion or replacement of a row, route or record. The controller
    announces LoadBalancer rows that it would add, as expected: the old rows are shared
-   and a public LoadBalancer has its own.
+   and a public LoadBalancer has its own. Review any planned policy changes.
+   The dry run names the changed fields. Inspect the rows once writes begin.
 7. Remove dry-run from the ConfigMap. Check that pods keep their addresses, that
    floating IPs answer, that pods leave with their public address and that balancers
-   answer.
+   answer. On a hub, verify the priority 31400 drops between peering ports.
+   Compare each direction with the two peers' return routes. An unlisted
+   source must not cross the hub. These drops must leave ordinary traffic
+   to the hub and its uplink alone.
 8. Delete the headless Services of the old load balancer rules, when they are still there.
    Check the balancers again.
 9. Update the daemons on the nodes.
@@ -40,7 +46,10 @@ const steps = `
 
 ## Rollback
 
-Until step 10, scale the new fabric-controller to 0 and start the old one. It reads the old
+Until step 10, scale the new fabric-controller to 0. Check the hub routes and
+priority 31400 policies against the pre-move backup before starting the old
+controller. Restore changed routes and their protections together with traffic
+stopped. Never remove the drops while transit routes remain. The old controller reads the old
 objects, which this conversion does not change, and the records. The new controller adds
 its labels to the records it takes over. The SecurityGroup records keep their rules, so the
 old controller has the rules of the day of the move: a rule changed since then is lost. It

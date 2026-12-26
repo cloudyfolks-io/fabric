@@ -243,6 +243,45 @@ func TestNetworkAdoptsARecordWithoutACut(t *testing.T) {
 	require.Equal(t, "203.0.113.254", vpc.Spec.StaticRoutes[0].NextHopIP, "the next hop of the record stays")
 }
 
+func TestRetainedRangesOnlyApplyToTheAdoptedSwitch(t *testing.T) {
+	const retained = "100.70.1.0/24"
+	h := start(t, func(cfg *netapi.Config) {
+		cfg.ReservedCIDRs = append(cfg.ReservedCIDRs, "100.64.0.0/10")
+		cfg.RetainedSubnetCIDRs = []string{retained, cfg.PeeringRange}
+	})
+	for _, tc := range []struct {
+		name, requested, live string
+		adopt, allowed        bool
+	}{
+		{"existing", retained, retained, true, true},
+		{"new", retained, "", false, false},
+		{"missing-switch", retained, "", true, false},
+		{"smaller", retained, "100.70.1.0/25", true, false},
+		{"other", "100.70.2.0/24", "100.70.2.0/24", true, false},
+		{"router-link", h.f.Deps.Config().PeeringRange, h.f.Deps.Config().PeeringRange, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := netapitest.Network(h.ns, tc.name, tc.requested)
+			if tc.adopt {
+				router := h.ns + "-" + tc.name
+				n.Annotations = map[string]string{netv1.AnnotationRecordName: router}
+				h.api.Create(t, &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}})
+				if tc.live != "" {
+					s := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: router + "-s"}, Spec: fabricv1.SubnetSpec{Vpc: router, CIDRBlock: tc.live}}
+					h.api.Create(t, s)
+					t.Cleanup(func() { require.NoError(t, client.IgnoreNotFound(h.api.Client.Delete(context.Background(), s))) })
+				}
+			}
+			h.api.Create(t, n)
+			if tc.allowed {
+				h.waitReason(t, n, netv1.ConditionAccepted, netv1.ReasonAccepted)
+			} else {
+				h.waitReason(t, n, netv1.ConditionAccepted, netv1.ReasonCIDRReserved)
+			}
+		})
+	}
+}
+
 func TestNetworkRefusals(t *testing.T) {
 	h := start(t, func(c *netapi.Config) { c.ReservedCIDRs = []string{"10.200.0.0/16"} })
 
@@ -525,14 +564,18 @@ func TestNetworkRangesOfThePlatform(t *testing.T) {
 	refused("platform-range", "10.201.1.0/24")
 	refused("over-external", "203.0.113.0/25")
 
+	for name, cidr := range map[string]string{"peering": cfg.PeeringRange, "transit": cfg.TransitCIDR} {
+		network := netapitest.Network(platform, name, cidr)
+		h.api.Create(t, network)
+		h.waitReason(t, network, netv1.ConditionAccepted, netv1.ReasonCIDRReserved)
+		require.Empty(t, network.Status.OVNName, name)
+	}
+
 	for name, cidr := range map[string]string{"reserved": "10.200.2.0/24", "over-external": "203.0.113.128/25"} {
 		network := netapitest.Network(platform, name, cidr)
 		h.api.Create(t, network)
 		h.api.Eventually(t, network, func() bool { return network.Status.OVNName != "" })
 	}
-	transit := netapitest.Network(platform, "transit", cfg.TransitCIDR)
-	h.api.Create(t, transit)
-	h.waitReason(t, transit, netv1.ConditionAccepted, netv1.ReasonCIDRReserved)
 
 	// A router that has Subnets in such a range keeps it: a converted one stays.
 	live := netapitest.Network(h.ns, "live", "203.0.113.0/26")

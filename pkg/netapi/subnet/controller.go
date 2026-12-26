@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -114,6 +115,11 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: err.Error()}
 	}
 	desired := desiredRecord(subnet, cfg, name, network.Status.OVNName, prefixes, addresses, excluded)
+	taken, err := r.defaultOf(ctx, subnet)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	unbound := bind(desired, existing, subnet.Namespace, subnet.Spec.Default && taken == "")
 	if err := r.libs.configureIPv6(&desired.Spec); err != nil && !errors.Is(err, netapi.ErrNotBuilt) {
 		return ctrl.Result{}, err
 	}
@@ -167,6 +173,9 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		if unbound {
+			changes = append(changes, "namespaces")
+		}
 		if attach && nad != attachmentConfig(subnet) {
 			changes = append(changes, "NetworkAttachmentDefinition")
 		}
@@ -177,7 +186,11 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 			return wait, nil
 		}
 	} else {
-		if err := r.applyRecord(ctx, owner, desired); err != nil {
+		fields := optionalFields
+		if unbound {
+			fields = append(slices.Clone(fields), "namespaces")
+		}
+		if err := r.applyRecord(ctx, owner, desired, fields); err != nil {
 			return ctrl.Result{}, err
 		}
 		if attach {
@@ -219,8 +232,53 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 		netapi.NotReady(&subnet.Status.Status, subnet.Generation, netv1.ReasonPending, recordMessage(record))
 		return wait, nil
 	}
+	if subnet.Spec.Default && taken != "" {
+		netapi.NotReady(&subnet.Status.Status, subnet.Generation, netv1.ReasonConflict, "the Subnet "+taken+" is the default of the namespace")
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
 	netapi.Ready(&subnet.Status.Status, subnet.Generation)
 	return ctrl.Result{RequeueAfter: resync}, nil
+}
+
+// defaultOf names the Subnet that is the default of the namespace before this one.
+func (r *reconciler) defaultOf(ctx context.Context, subnet *netv1.Subnet) (string, error) {
+	if !subnet.Spec.Default {
+		return "", nil
+	}
+	list := &netv1.SubnetList{}
+	if err := r.client.List(ctx, list, client.InNamespace(subnet.Namespace)); err != nil {
+		return "", err
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.UID != subnet.UID && other.Spec.Default && other.DeletionTimestamp.IsZero() && netapi.Older(other, subnet) {
+			return other.Name, nil
+		}
+	}
+	return "", nil
+}
+
+// bind writes the binding of the default Subnet into desired, beside those of others.
+// It says whether the record loses its last namespace, which an empty list does not say.
+func bind(desired, existing *fabricv1.Subnet, namespace string, bound bool) (unbound bool) {
+	var have []string
+	marked := false
+	if existing != nil {
+		have, marked = existing.Spec.Namespaces, existing.Annotations[netapi.AnnotationDefaultBinding] == "true"
+	}
+	switch {
+	case bound:
+		desired.Spec.Namespaces = have
+		if !slices.Contains(have, namespace) {
+			desired.Spec.Namespaces = append(slices.Clone(have), namespace)
+		}
+	case marked:
+		desired.Spec.Namespaces = slices.DeleteFunc(slices.Clone(have), func(v string) bool { return v == namespace })
+	default:
+		return false
+	}
+	desired.Annotations = map[string]string{netapi.AnnotationDefaultBinding: strconv.FormatBool(bound)}
+	return len(desired.Spec.Namespaces) == 0 && len(have) != 0
 }
 
 func (r *reconciler) isolate(subnet *netv1.Subnet, owner netapi.Owner, name string, addresses []netip.Addr) error {
@@ -284,10 +342,8 @@ func (r *reconciler) checkRanges(ctx context.Context, cfg netapi.Config, subnet 
 		if err != nil {
 			return err
 		}
-		policy.Reserved = append(parsePrefixes(netapi.ReservedRanges(cfg, subnet.Namespace)), foreign...)
-		if !slices.Contains(cfg.PlatformNamespaces, subnet.Namespace) {
-			policy.Allowed = parsePrefixes(cfg.SubnetAllowedRanges)
-		}
+		policy = rangepolicy.ForNamespace(cfg, subnet.Namespace)
+		policy.Reserved = append(policy.Reserved, foreign...)
 	}
 	for _, cidr := range parsePrefixes(subnet.Spec.CIDRs) {
 		if refusal := r.libs.checkRange(cidr, policy, others); refusal != nil {
@@ -423,8 +479,8 @@ func pending(existing, desired *fabricv1.Subnet) ([]string, error) {
 	return out, nil
 }
 
-func (r *reconciler) applyRecord(ctx context.Context, owner netapi.Owner, desired *fabricv1.Subnet) error {
-	err := netapi.ApplyRecordFields(ctx, r.client, owner, desired.DeepCopy(), optionalFields...)
+func (r *reconciler) applyRecord(ctx context.Context, owner netapi.Owner, desired *fabricv1.Subnet, fields []string) error {
+	err := netapi.ApplyRecordFields(ctx, r.client, owner, desired.DeepCopy(), fields...)
 	if errors.Is(err, netapi.ErrRecordTaken) {
 		return &netapi.Refusal{Reason: netv1.ReasonConflict, Message: err.Error()}
 	}
