@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -50,9 +51,7 @@ var _ = framework.Describe("[group:network] bandwidth of an interface", func() {
 
 		pod := func(name string, annotations map[string]string, args ...string) *corev1.Pod {
 			all := map[string]string{util.LogicalSwitchAnnotation: ns + "/subnet"}
-			for k, v := range annotations {
-				all[k] = v
-			}
+			maps.Copy(all, annotations)
 			return framework.MakePod(ns, name, nil, all, framework.AgnhostImage, []string{"sh", "-c"}, args)
 		}
 		server := f.PodClient().CreateSync(pod("server", nil, "exec iperf -s"))
