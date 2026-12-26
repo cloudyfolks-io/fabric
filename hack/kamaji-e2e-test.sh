@@ -131,7 +131,7 @@ require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "    clusterCIDR: 10.16.0.
 require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "      maxPerCore: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "      min: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "  name: kube-proxy-hcp-e2e"
-require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "          image: registry.k8s.io/kube-proxy:v1.30.2"
+require_line "$TMP_DIR/kube-proxy-manifest-ipv4.yaml" "          image: registry.k8s.io/kube-proxy:v1.31.4"
 
 require_line "$TMP_DIR/mgmt-values-ipv6.yaml" "  stack: IPv4"
 require_line "$TMP_DIR/tenant-values-ipv6.yaml" "  stack: IPv6"
@@ -145,7 +145,7 @@ require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "    clusterCIDR: 10.16.0.
 require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "      maxPerCore: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "      min: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "  name: kube-proxy-hcp-e2e"
-require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "          image: registry.k8s.io/kube-proxy:v1.30.2"
+require_line "$TMP_DIR/kube-proxy-manifest-ipv6.yaml" "          image: registry.k8s.io/kube-proxy:v1.31.4"
 
 require_line "$TMP_DIR/mgmt-values-dual.yaml" "  stack: IPv4"
 require_line "$TMP_DIR/tenant-values-dual.yaml" "  stack: Dual"
@@ -159,7 +159,7 @@ require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "    clusterCIDR: 10.16.0.
 require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "      maxPerCore: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "      min: 0"
 require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "  name: kube-proxy-hcp-e2e"
-require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "          image: registry.k8s.io/kube-proxy:v1.30.2"
+require_line "$TMP_DIR/kube-proxy-manifest-dual.yaml" "          image: registry.k8s.io/kube-proxy:v1.31.4"
 
 if E2E_IP_FAMILY=bad "$SCRIPT" render-mgmt-values > "$TMP_DIR/bad-values.yaml" 2> "$TMP_DIR/bad-values.err"; then
   echo "invalid E2E_IP_FAMILY should fail" >&2
@@ -192,9 +192,13 @@ require_text "$SCRIPT" "maxPerCore: 0"
 require_text "$SCRIPT" "min: 0"
 reject_text "$SCRIPT" "clastix.github.io/charts"
 reject_text "$SCRIPT" "helm repo add clastix"
-require_text "$SCRIPT" "KAMAJI_CHART_VERSION=\${KAMAJI_CHART_VERSION:-1.0.0}"
-require_text "$SCRIPT" "5ce3f6c337edc63347a32b2b3e6927429181e44c"
-require_text "$SCRIPT" "2e642a485eae8bd964c0a363b4ce01bd8379d05b42960b7919676f96f7c63b36"
+require_text "$SCRIPT" "KAMAJI_CHART_VERSION=\${KAMAJI_CHART_VERSION:-0.0.0+latest}"
+require_text "$SCRIPT" "a8e67521088f14f93dd276ad3a199c059d9332a9"
+require_text "$SCRIPT" "c1c9b263c51777c0e058eb3f408f2a5c8a6c235dca2e950ea1d82757fa56cfbf"
+require_text "$SCRIPT" 'KAMAJI_IMAGE_DIGEST=${KAMAJI_IMAGE_DIGEST:-sha256:10fe540fa1876131abf89f88694c258c9a2e88b5069ec1d05b0c0dcec185e3f3}'
+require_text "$SCRIPT" '--set-string "image.tag=26.8.6-edge@$KAMAJI_IMAGE_DIGEST"'
+require_text "$SCRIPT" "--set 'telemetry.disabled=true'"
+require_text "$SCRIPT" 'TENANT_K8S_VERSION=${TENANT_K8S_VERSION:-v1.31.4}'
 require_text "$SCRIPT" "KAMAJI_CHART_URL=\${KAMAJI_CHART_URL:-https://raw.githubusercontent.com/clastix/charts/\$KAMAJI_CHART_SOURCE_COMMIT/kamaji-\$KAMAJI_CHART_VERSION.tgz}"
 require_text "$SCRIPT" "--retry 5"
 require_text "$SCRIPT" "--retry-all-errors"
