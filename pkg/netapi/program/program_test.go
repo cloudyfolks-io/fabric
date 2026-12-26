@@ -289,6 +289,29 @@ func TestRemoveDeletesOnlyTheRowsOfTheOwner(t *testing.T) {
 	require.Equal(t, []netapi.Owner{other}, owners)
 }
 
+func TestApplyScopesEgressGatewayNATToItsExternalPort(t *testing.T) {
+	p, nb, _ := newProgrammer(t, WithGatewayPort(func(_, _ string) (string, error) {
+		return "", errors.New("no Vpc record for an EgressGateway router")
+	}))
+	owner := netapi.Owner{Kind: "EgressGateway", Name: "edge", UID: "uid-3"}
+	const edge = "egw.edge"
+	require.NoError(t, nb.CreateLogicalRouter(edge, owner.ExternalIDs(netapi.WriterRouterPorts)))
+	want := snat("10.0.0.0/24")
+	want.Router = edge
+	// A transit port may be outside the pool that supplied the SNAT address.
+	want.ExternalNetwork = "transit"
+	require.Error(t, p.Apply(ctx, owner, []netapi.NAT{want}, nil))
+	require.NoError(t, nb.CreateLogicalRouterPort(edge, edge+"-shared", "00:00:5e:00:53:01", []string{"100.66.0.2/16"}))
+	require.NoError(t, nb.CreateLogicalRouterPort(edge, edge+"-transit", "00:00:5e:00:53:02", []string{"192.0.2.2/29"}))
+	lrp, err := nb.GetLogicalRouterPort(edge+"-transit", false)
+	require.NoError(t, err)
+	require.NoError(t, p.Apply(ctx, owner, []netapi.NAT{want}, nil))
+	nats, err := nb.ListNats(edge, "", "", nil)
+	require.NoError(t, err)
+	require.Len(t, nats, 1)
+	require.Equal(t, &lrp.UUID, nats[0].GatewayPort)
+}
+
 func TestApplyScopesNATToTheGatewayPort(t *testing.T) {
 	var asked []string
 	var gatewayPort string
