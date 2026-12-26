@@ -8,9 +8,14 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/onsi/ginkgo/v2/types"
 
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
+	"github.com/cloudyfolks-io/fabric/test/e2e/framework/kind"
 )
 
 func TestRoutingCI(t *testing.T) {
@@ -165,6 +170,125 @@ func TestRoutingRouterPortDiagnostics(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in %v", want, err)
 		}
+	}
+}
+
+func TestRoutingRestartGatewayNodes(t *testing.T) {
+	nodes := make([]kind.Node, 3)
+	for i, name := range []string{"worker", "worker2", "control-plane"} {
+		nodes[i].Names = []string{"/" + name}
+	}
+	for _, tc := range []struct {
+		workload string
+		want     []string
+	}{
+		{"", []string{"worker", "worker2"}},
+		{"worker", []string{"worker2", "control-plane"}},
+		{"control-plane", []string{"worker", "worker2"}},
+	} {
+		got, err := gatewayNodes(nodes, 2, tc.workload)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("workload %q, got %v, %v, want %v", tc.workload, got, err, tc.want)
+		}
+	}
+	if _, err := gatewayNodes(nodes[:2], 2, "worker"); err == nil {
+		t.Fatal("accepted a gateway as the independent workload chassis")
+	}
+	if _, err := gatewayNodes(nodes, 2, "missing"); err == nil {
+		t.Fatal("accepted a workload node outside the kind cluster")
+	}
+}
+
+func TestRoutingRestartAvailability(t *testing.T) {
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Generation: 3},
+		Status: appsv1.DaemonSetStatus{
+			ObservedGeneration:     3,
+			DesiredNumberScheduled: 3,
+			UpdatedNumberScheduled: 3,
+			NumberReady:            3,
+			NumberAvailable:        2,
+		},
+	}
+	if ovsRolloutAvailable(ds) {
+		t.Fatal("sampling stopped before minReadySeconds elapsed")
+	}
+	ds.Status.NumberAvailable = 3
+	if !ovsRolloutAvailable(ds) {
+		t.Fatal("all updated pods are available")
+	}
+	ds.Status.NumberReady--
+	if ovsRolloutAvailable(ds) {
+		t.Fatal("accepted inconsistent readiness and availability")
+	}
+	ds.Status.NumberReady++
+	ds.Generation++
+	if ovsRolloutAvailable(ds) {
+		t.Fatal("accepted a stale DaemonSet status")
+	}
+}
+
+func TestRoutingRestartReplacement(t *testing.T) {
+	old := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "old"},
+		Spec:       corev1.PodSpec{NodeName: "gateway"},
+		Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	next := old
+	next.UID = "new"
+	now := metav1.Now()
+	if !replacementAvailable(&old, []corev1.Pod{next}, 0, now) {
+		t.Fatal("ready replacement did not finish observation")
+	}
+	next.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Second))
+	if replacementAvailable(&old, []corev1.Pod{next}, 30, now) {
+		t.Fatal("stale 3/3 DaemonSet availability hid a newly ready replacement")
+	}
+	next.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-31 * time.Second))
+	if !replacementAvailable(&old, []corev1.Pod{next}, 30, now) {
+		t.Fatal("did not recognize an available replacement")
+	}
+	other := next
+	other.Spec.NodeName = "peer"
+	pending := next
+	pending.Status.Conditions = nil
+	deleting := next
+	deleting.DeletionTimestamp = &now
+	for _, pods := range [][]corev1.Pod{nil, {old}, {next, old}, {other}, {pending}, {deleting}, {next, next}} {
+		if replacementAvailable(&old, pods, 30, now) {
+			t.Fatalf("prematurely stopped observing during restart with pods %+v", pods)
+		}
+	}
+}
+
+func TestRoutingRestartPeer(t *testing.T) {
+	const source = "192.0.2.80"
+	peer := &drWorkload{vpcName: "peer", eipV4: "203.0.113.1", lrpIP: "192.0.2.10"}
+	table, err := parseTorTable(
+		[]byte(`{"203.0.113.1/32":[{"protocol":"bgp","selected":true,"installed":true,"nexthops":[{"ip":"192.0.2.10","active":true,"fib":true}]}]}`),
+		[]byte(`{"routes":{"203.0.113.1/32":[{"peerId":"192.0.2.80","valid":true,"bestpath":true,"nexthops":[{"ip":"192.0.2.10","used":true}]}]}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reachable := func() error { return nil }
+	if err := checkRestartPeer(table, peer, source, reachable); err != nil {
+		t.Fatal(err)
+	}
+	// A connected route can still answer ping during a BGP withdrawal.
+	for _, sample := range []torTable{{}, {routes: table.routes}, {paths: table.paths}} {
+		if err := checkRestartPeer(sample, peer, source, reachable); err == nil {
+			t.Fatal("a passing probe masked a missing peer route")
+		}
+	}
+	for _, invalid := range []string{"", "192.0.2.81"} {
+		if err := checkRestartPeer(table, peer, invalid, reachable); err == nil {
+			t.Errorf("accepted a route from invalid peer %q", invalid)
+		}
+	}
+	lost := errors.New("no reply")
+	if err := checkRestartPeer(table, peer, source, func() error { return lost }); !errors.Is(err, lost) {
+		t.Fatal("a selected peer route masked packet loss")
 	}
 }
 
