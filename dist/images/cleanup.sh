@@ -2,6 +2,12 @@
 set -eux
 export PS4='+ $(date "+%Y-%m-%d %H:%M:%S")\011 '
 
+# the policies would refuse to delete the records
+if kubectl api-resources --api-group=admissionregistration.k8s.io -o name | grep validatingadmissionpolic >/dev/null; then
+  kubectl delete --ignore-not-found validatingadmissionpolicybinding fabric-records fabric-record-name
+  kubectl delete --ignore-not-found validatingadmissionpolicy fabric-records fabric-record-name
+fi
+
 kubectl delete --ignore-not-found -n kube-system ds fabric-pinger
 # ensure fabric-pinger has been deleted
 while :; do
@@ -110,7 +116,11 @@ kubectl delete --ignore-not-found crd \
   ovn-eips.fabric.cloudyfolks.io \
   subnets.fabric.cloudyfolks.io \
   vpcs.fabric.cloudyfolks.io \
-  ips.fabric.cloudyfolks.io
+  ips.fabric.cloudyfolks.io \
+  routepolicies.gateway.network.cloudyfolks.io
+
+# The chart marks the Gateway API CRDs that it installed; others stay.
+kubectl delete --ignore-not-found crd -l gateway.network.cloudyfolks.io/installed-by=fabric
 
 # Remove annotations/labels in namespaces and nodes
 kubectl annotate node --all fabric.cloudyfolks.io/cidr-
@@ -153,7 +163,7 @@ done
 
 # wait for all pods to be deleted before deleting serviceaccount/clusterrole/clusterrolebinding
 kubectl delete --ignore-not-found sa ovn ovn-ovs fabric-cni fabric-app -n kube-system
-kubectl delete --ignore-not-found clusterrole system:ovn system:ovn-ovs system:fabric-cni system:fabric-app
+kubectl delete --ignore-not-found clusterrole system:ovn system:ovn-ovs system:fabric-cni system:fabric-app fabric-network-edit fabric-network-view
 kubectl delete --ignore-not-found clusterrolebinding ovn ovn ovn-ovs fabric-cni fabric-app
 kubectl delete --ignore-not-found rolebinding -n kube-system ovn fabric-cni fabric-app
 

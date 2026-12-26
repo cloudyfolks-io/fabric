@@ -1,0 +1,61 @@
+{{- if and .Values.gateway.enabled (include "fabric.renderDataPlane" .) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  annotations:
+    rbac.authorization.k8s.io/system-only: "true"
+  name: system:fabric-gateway
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: [gatewayclasses, gateways, listenersets, httproutes, referencegrants, backendtlspolicies]
+    verbs: [get, list, watch]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: [gatewayclasses/status, gateways/status, listenersets/status, httproutes/status, backendtlspolicies/status]
+    verbs: [update, patch]
+  # The certificates of listeners are in the namespaces of their owners.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fabric-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:fabric-gateway
+subjects:
+  - kind: ServiceAccount
+    name: ovn
+    namespace: {{ .Values.namespace }}
+---
+# The controller creates and rotates the certificates of the connection to Envoy, and names
+# its own address in the Service that Envoy connects to.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fabric-gateway
+  namespace: fabric-gateway
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, update, patch, delete]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: [endpointslices]
+    verbs: [create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fabric-gateway
+  namespace: fabric-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fabric-gateway
+subjects:
+  - kind: ServiceAccount
+    name: ovn
+    namespace: {{ .Values.namespace }}
+{{- end }}

@@ -1,0 +1,13 @@
+{{- if and .Values.gateway.enabled (include "fabric.renderDataPlane" .) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fabric-envoy
+  namespace: fabric-gateway
+spec:
+  # A DaemonSet has no scale, so maxUnavailable would block every eviction.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabric-envoy
+{{- end }}

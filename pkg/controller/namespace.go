@@ -13,6 +13,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -110,8 +112,6 @@ func (c *Controller) handleAddNamespace(key string) error {
 	}
 	namespace := cachedNs.DeepCopy()
 
-	var ls string
-	var lss, cidrs, excludeIps, ipPoolsAnnotation []string
 	subnets, err := c.subnetsLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list subnets %v", err)
@@ -123,49 +123,40 @@ func (c *Controller) handleAddNamespace(key string) error {
 		return err
 	}
 
+	// Each record contributes once, even when both the VPC and the Subnet bind it.
+	var bound []*fabricv1.Subnet
 	for _, s := range subnets {
-		if slices.Contains(s.Spec.Namespaces, key) {
-			lss = append(lss, s.Name)
-			cidrs = append(cidrs, s.Spec.CIDRBlock)
-			excludeIps = append(excludeIps, strings.Join(s.Spec.ExcludeIps, ","))
-		}
-
-		for _, nsSelector := range s.Spec.NamespaceSelectors {
-			matchSelector, err := metav1.LabelSelectorAsSelector(&nsSelector)
-			if err != nil {
-				klog.Errorf("failed to convert label selector, %v", err)
-				return err
-			}
-
-			if matchSelector.Matches(labels.Set(namespace.Labels)) {
-				if slices.Contains(lss, s.Name) {
-					break
-				}
-				lss = append(lss, s.Name)
-				cidrs = append(cidrs, s.Spec.CIDRBlock)
-				excludeIps = append(excludeIps, strings.Join(s.Spec.ExcludeIps, ","))
-				break
-			}
+		matches, err := subnetMatchesNamespace(s, namespace)
+		if err != nil {
+			return err
 		}
 
 		if s.Spec.Vpc != "" && s.Spec.Vpc != c.config.ClusterRouter {
 			vpc, err := c.vpcsLister.Get(s.Spec.Vpc)
-			if err != nil {
-				if errors.IsNotFound(err) {
-					klog.Errorf("vpc %q is not found. Ignoring subnet %q: %v", s.Spec.Vpc, s.Name, err)
-					continue
-				}
+			switch {
+			case errors.IsNotFound(err):
+				klog.Errorf("vpc %q is not found for subnet %q: %v", s.Spec.Vpc, s.Name, err)
+			case err != nil:
 				klog.Errorf("failed to get vpc %q: %v", s.Spec.Vpc, err)
 				return err
+			case s.Name == vpc.Spec.DefaultSubnet && key != metav1.NamespaceSystem && slices.Contains(vpc.Spec.Namespaces, key):
+				bound = slices.Insert(bound, 0, s)
+				continue
 			}
-			if s.Name == vpc.Spec.DefaultSubnet {
-				if slices.Contains(vpc.Spec.Namespaces, key) && key != metav1.NamespaceSystem {
-					lss = append([]string{s.Name}, lss...)
-				}
-			}
+		}
+		if matches {
+			bound = append(bound, s)
 		}
 	}
 
+	// The namespace's public default takes precedence over the VPC default.
+	for i, s := range bound {
+		if i > 0 && netapi.DefaultBinding(s, key) {
+			bound = slices.Insert(slices.Delete(bound, i, i+1), 0, s)
+		}
+	}
+
+	var ipPoolsAnnotation []string
 	for _, ipPool := range ipPoolList {
 		// A pool on its way out stays listed until its finalizer is removed.
 		if ipPool.DeletionTimestamp.IsZero() && slices.Contains(ipPool.Spec.Namespaces, key) {
@@ -173,7 +164,7 @@ func (c *Controller) handleAddNamespace(key string) error {
 		}
 	}
 
-	if lss == nil {
+	if len(bound) == 0 {
 		vpc, err := c.vpcsLister.Get(c.config.ClusterRouter)
 		if err != nil {
 			klog.Errorf("failed to get default vpc %v", err)
@@ -191,9 +182,8 @@ func (c *Controller) handleAddNamespace(key string) error {
 			}
 		}
 
-		if vpc.Status.DefaultLogicalSwitch != "" {
-			ls = vpc.Status.DefaultLogicalSwitch
-		} else {
+		ls := vpc.Status.DefaultLogicalSwitch
+		if ls == "" {
 			ls = c.config.DefaultLogicalSwitch
 		}
 		subnet, err := c.subnetsLister.Get(ls)
@@ -201,9 +191,16 @@ func (c *Controller) handleAddNamespace(key string) error {
 			klog.Errorf("failed to get default subnet %v", err)
 			return err
 		}
-		lss = append(lss, subnet.Name)
-		cidrs = append(cidrs, subnet.Spec.CIDRBlock)
-		excludeIps = append(excludeIps, strings.Join(subnet.Spec.ExcludeIps, ","))
+		bound = append(bound, subnet)
+	}
+
+	lss := make([]string, len(bound))
+	cidrs := make([]string, len(bound))
+	excludeIps := make([]string, len(bound))
+	for i, subnet := range bound {
+		lss[i] = subnet.Name
+		cidrs[i] = subnet.Spec.CIDRBlock
+		excludeIps[i] = strings.Join(subnet.Spec.ExcludeIps, ",")
 	}
 
 	if namespace.Annotations[util.LogicalSwitchAnnotation] == strings.Join(lss, ",") &&
@@ -231,6 +228,20 @@ func (c *Controller) handleAddNamespace(key string) error {
 	return err
 }
 
+func subnetMatchesNamespace(subnet *fabricv1.Subnet, ns *v1.Namespace) (bool, error) {
+	for _, selector := range subnet.Spec.NamespaceSelectors {
+		match, err := metav1.LabelSelectorAsSelector(&selector)
+		if err != nil {
+			klog.Errorf("failed to convert label selector, %v", err)
+			return false, err
+		}
+		if match.Matches(labels.Set(ns.Labels)) {
+			return true, nil
+		}
+	}
+	return slices.Contains(subnet.Spec.Namespaces, ns.Name), nil
+}
+
 func (c *Controller) getNsExpectSubnets(newNs *v1.Namespace) ([]string, error) {
 	var expectSubnets []string
 
@@ -240,20 +251,11 @@ func (c *Controller) getNsExpectSubnets(newNs *v1.Namespace) ([]string, error) {
 		return expectSubnets, err
 	}
 	for _, subnet := range subnets {
-		for _, nsSelector := range subnet.Spec.NamespaceSelectors {
-			matchSelector, err := metav1.LabelSelectorAsSelector(&nsSelector)
-			if err != nil {
-				klog.Errorf("failed to convert label selector, %v", err)
-				return expectSubnets, err
-			}
-
-			if matchSelector.Matches(labels.Set(newNs.Labels)) {
-				expectSubnets = append(expectSubnets, subnet.Name)
-				break
-			}
+		matches, err := subnetMatchesNamespace(subnet, newNs)
+		if err != nil {
+			return expectSubnets, err
 		}
-
-		if slices.Contains(subnet.Spec.Namespaces, newNs.Name) && !slices.Contains(expectSubnets, subnet.Name) {
+		if matches {
 			expectSubnets = append(expectSubnets, subnet.Name)
 		}
 	}

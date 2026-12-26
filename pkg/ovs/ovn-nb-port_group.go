@@ -27,6 +27,10 @@ func (c *OVNNbClient) CreatePortGroup(pgName string, externalIDs map[string]stri
 	finalExternalIDs := make(map[string]string, len(externalIDs)+1)
 	maps.Copy(finalExternalIDs, externalIDs)
 	finalExternalIDs["vendor"] = util.VendorTag
+	// A caller that does not know the owner of a public object must not take it away.
+	if pg != nil && finalExternalIDs[util.NetworkOwnerKey] == "" && pg.ExternalIDs[util.NetworkOwnerKey] != "" {
+		finalExternalIDs[util.NetworkOwnerKey] = pg.ExternalIDs[util.NetworkOwnerKey]
+	}
 
 	if pg != nil {
 		if !maps.Equal(pg.ExternalIDs, finalExternalIDs) {

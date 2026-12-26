@@ -5,6 +5,32 @@ pushes the images to `ghcr.io/cloudyfolks-io`, packages the Helm chart,
 pushes it to `oci://ghcr.io/cloudyfolks-io/charts` and makes the GitHub
 release. Nothing is released from a workstation.
 
+## Kubernetes version
+
+Fabric needs Kubernetes 1.31 or newer: its CRDs check addresses with CEL
+functions of 1.31. The chart (`kubeVersion`) and `install.sh` refuse an older
+cluster.
+
+## The kinds of the NAT and balancer rules
+
+`OvnEip`, `OvnFip`, `OvnSnatRule`, `OvnDnatRule`, `SwitchLBRule`,
+`RouterLBRule`, `Vip`, `LoadBalancerPool` and the `LoadBalancer` of
+`fabric.cloudyfolks.io` are gone. The public network API
+(`network.cloudyfolks.io`) replaces them. A cluster that has such objects
+moves them with `netconvert`: `netconvert plan` writes a runbook with the order.
+
+- Convert before the new `fabric-controller` starts. The controller reads
+  existing `Vip` objects to reserve their addresses and `OvnEip` objects to
+  recover router ports. It no longer reconciles the old rules, so other
+  addresses need their public objects before the allocator starts.
+- The controller does not delete the rows of these objects. The headless
+  Services of old balancer rules keep their frontends until somebody deletes
+  them.
+- `netconvert` blocks an `OvnDnatRule`. Delete it with the old controller, or
+  accept that its `Load_Balancer` row stays.
+- `helm upgrade` keeps the old CRDs. `netconvert cleanup -confirm` removes
+  them with their objects, as the last step.
+
 ## Base image
 
 `dist/images/Dockerfile` starts from `ghcr.io/cloudyfolks-io/fabric-base`.
@@ -303,15 +329,64 @@ then rerun the failed base-update sender to reconcile existing fixed checks.
 Upgrade the branch-bound executor and catalog on each release before accepting
 fresh approvals there.
 
-## Managed health-check VIP rollback
+## Health-check source address
 
-Before rolling back to a controller without managed probe VIP cleanup, stop
-creating new probes and drain the existing managed probes with the current
-controller. Managed VIPs carry `fabric.cloudyfolks.io/probe-vip-users`.
-Resolve pending allocations or remove their consumers, then wait for the
-controller to clear terminating managed VIPs and their
-`fabric.cloudyfolks.io/controller` finalizers. Leave finalizer removal to the
-controller so it can release the corresponding IPAM reservations first.
+The controller probes the backends of a rule Service from one address per
+Subnet and records it in the annotation
+`fabric.cloudyfolks.io/health_check_source` of that Subnet. It releases the
+address when the Subnet is deleted and no health check refers to it.
+
+The controller reconciles no `Vip`. It takes the address of a `Vip` which is
+named like the Subnet into that record, so a running health check keeps its
+source. It reserves the addresses of the other existing `Vip` objects and keeps
+their switch ports. A reserved address counts as used, so a Subnet waits for its
+`Vip` objects before it is deleted. It releases the `Vip` which is named like the
+Subnet by itself, once no health check refers to the Subnet.
+
+The controller does not remove the finalizers of a `Vip`. To delete one, remove
+its finalizers by hand. The controller releases its address when it next counts
+the addresses of the Subnet, and at the latest at its next start.
+
+A controller of v1.2.x does not read the annotation. After a rollback it probes
+from the `Vip` of the Subnet, and creates one with another address when there is
+none.
+
+## Allowed address pairs by Vip name
+
+The controller ignores the pod annotation `fabric.cloudyfolks.io/aaps`, and it
+does not update `virtual-parents` of the switch port of a `Vip`. A `Vip` with a
+`selector` no longer follows its pods. A `PrivateIP` with holders replaces this.
+
+For an offline conversion, pass `netconvert plan -config FILE` the `data` map
+of the destination `kube-system/fabric-network-config` ConfigMap in YAML or JSON.
+The plan checks transit, address reservations and port security with those values.
+Without that file it uses the defaults of a fresh Fabric install. Review the
+platform namespaces before applying the plan. A workload cannot grant its own
+namespace an exemption.
+
+An operator can list exact existing Subnet ranges in `retained-subnet-cidrs`.
+The adopted router must already have the range on a switch. This does not let
+tenants allocate new Subnets outside policy or use the platform or router links.
+For a router with no Subnets, the planner selects usable ranges from its SNAT
+rules. Shared services still translate their private source ranges independently.
+The plan blocks conflicting SNAT addresses and peering links whose two existing
+addresses cannot be kept on one IPv4 /30.
+
+`netconvert` makes a `PrivateIP` of each `Vip` which is not named like its
+Subnet, with the address and MAC of the `Vip`. Its holders are the virtual
+machines and pods whose living pods name the `Vip`. Read `Skipped` in the plan:
+
+- A stopped virtual machine runs no pod, so it is no holder.
+- A pod which does not match the `selector` of the `Vip`, or names a `Vip`
+  without `spec.namespace`, is no holder.
+
+Add to `spec.holders` each of them which needs the address.
+
+Follow the order of the runbook in the plan. While the controller is in dry run,
+a port security update keeps the address on the pods which are virtual parents
+of the `Vip` port. After that, the holders of the `PrivateIP` decide. Without the
+`PrivateIP` objects, the next port security update removes the address from a pod
+with port security, and the traffic of that address stops.
 
 ## Load balancer frontend ownership
 
@@ -338,8 +413,7 @@ their name, address or port:
   such a frontend by hand after checking that nothing uses it.
 - An existing health check is marked only when a live Service asks for a
   check on exactly that row and frontend. An unmarked check stays when that
-  Service opts out or goes away. So does a probe VIP without
-  `fabric.cloudyfolks.io/probe-vip-users`.
+  Service opts out or goes away.
 
 Rolling back to a controller without the records leaves the records in
 place. That controller rewrites frontends without updating them. Before
@@ -379,31 +453,14 @@ frontends are relied on:
 
 ## Health-check default
 
-Fabric and its converters do not agree on what an omitted setting means.
-
-- Fabric: `fabric.cloudyfolks.io/service_health_check` turns checks off only
-  when it is the literal `false`. A missing, empty or other value leaves
-  checks on for the addresses of a `SwitchLBRule` or `RouterLBRule` frontend
-  once it has backends, if at least one of them is IPv4. So on dual stack the
-  IPv6 addresses are checked too. A frontend with only IPv6 addresses is never
-  checked. A `LoadBalancer` parent forwards the annotation to its child only
-  when it is not empty.
-- Bedrock: a listener without `healthCheck` renders a direct rule with
-  `service_health_check: "false"`. The Network API planner has no
-  health-check field, so every listener it plans is rendered that way.
-
-A listener that omits the setting in Fabric and is converted without one is
-therefore switched from checked to unchecked. Fabric keeps its default: it is
-what every existing listener that omits the setting runs with. Record the
-intended setting of each listener and set it explicitly on both sides before
-converting it.
-
-Decision for fresh installs (December 2026): Fabric keeps "omitted means
-checked", and Bedrock writes the annotation explicitly, `"true"` or `"false"`,
-for every listener. `TestHealthCheckSettingContractOnEveryPath` pins the
-contract for a `SwitchLBRule`, a `RouterLBRule`, a `LoadBalancer` with a VIP
-or an EIP frontend, and a Service annotated directly: omitted and `"true"` are
-checked, `"false"` is not, and every change reaches the generated Service.
+`fabric.cloudyfolks.io/service_health_check` turns the checks of a Service off
+only when it is the literal `false`. A missing, empty or other value leaves
+them on for the addresses in `switch_lb_vip` or `router_lb_vip` of the Service
+once it has backends, if at least one of them is IPv4. So on dual stack the
+IPv6 addresses are checked too. A frontend with only IPv6 addresses is never
+checked. A public `LoadBalancer` says it for each listener in
+`healthCheck.enabled`, and `netconvert` sets it to `false` where the old
+object had the annotation `false`.
 
 ## Gateway failover announcements
 
@@ -417,9 +474,9 @@ switches learn the new location at once.
 - Existing routers get the options at the first VPC sync after the upgrade.
 - VPCs with dynamic routing are not changed: BGP announces their addresses.
 - Load balancer addresses attached to the router are not announced. A
-  LoadBalancerPool in l2 mode still sets `nat-addresses=router` without the
-  exclusion, which announces them as before.
-- A setting written by someone else (a pool or an explicit address list) is
+  Service of type LoadBalancer on an ExternalNetwork announced by L2 still sets
+  `nat-addresses=router` without the exclusion, which announces them.
+- A setting written by someone else (L2 load balancer addresses or an explicit address list) is
   left as it is. Turning the announcement off removes only the pair above.
 - A distributed FIP is announced with its own MAC from the chassis that hosts
   its port, the same place that answers ARP for it today.

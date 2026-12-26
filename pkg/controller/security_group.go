@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/cnf/structhash"
 	v1 "k8s.io/api/core/v1"
@@ -21,6 +20,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
@@ -249,6 +249,11 @@ func (c *Controller) syncSgACLs(sg *fabricv1.SecurityGroup, force bool) error {
 }
 
 func (c *Controller) programSgDirection(sg *fabricv1.SecurityGroup, direction string) error {
+	// The SecurityGroup that owns the record writes the ACLs. Rules of an earlier release
+	// that are still in the record would rank above its deny rules.
+	if sg.Labels[netv1.LabelOwnerUID] != "" {
+		return nil
+	}
 	if err := c.OVNNbClient.UpdateSgACL(sg, direction); err != nil {
 		return err
 	}
@@ -256,6 +261,11 @@ func (c *Controller) programSgDirection(sg *fabricv1.SecurityGroup, direction st
 }
 
 func (c *Controller) validateSgRule(sg *fabricv1.SecurityGroup) error {
+	// The engine does not program the rules of an owned record. A record of an earlier
+	// release keeps them, and they may name a group that is gone since.
+	if sg.Labels[netv1.LabelOwnerUID] != "" {
+		return nil
+	}
 	allRules := slices.Concat(sg.Spec.IngressRules, sg.Spec.EgressRules)
 	if err := util.ValidateSecurityGroupTier(sg.Spec.Tier); err != nil {
 		return err
@@ -437,9 +447,7 @@ func (c *Controller) syncSgLogicalPort(key string) error {
 // separated by commas and without white space or empty names.
 func podSecurityGroups(pod *v1.Pod, provider string) string {
 	annotation := pod.Annotations[fmt.Sprintf(util.SecurityGroupAnnotationTemplate, provider)]
-	return strings.Join(strings.FieldsFunc(annotation, func(r rune) bool {
-		return r == ',' || unicode.IsSpace(r)
-	}), ",")
+	return strings.Join(util.SecurityGroupNames(annotation), ",")
 }
 
 func (c *Controller) getPortSg(port *ovnnb.LogicalSwitchPort) ([]string, error) {

@@ -42,6 +42,8 @@ type VpcStatusApplyConfiguration struct {
 	ExtraExternalSubnets []string                         `json:"extraExternalSubnets,omitempty"`
 	EnableBfd            *bool                            `json:"enableBfd,omitempty"`
 	BFDPort              *BFDPortStatusApplyConfiguration `json:"bfdPort,omitempty"`
+	// ExternalPorts are the router ports on external subnets. Each keeps the address of its port.
+	ExternalPorts []VpcExternalPortApplyConfiguration `json:"externalPorts,omitempty"`
 }
 
 // VpcStatusApplyConfiguration constructs a declarative configuration of the VpcStatus type for use with
@@ -194,5 +196,18 @@ func (b *VpcStatusApplyConfiguration) WithEnableBfd(value bool) *VpcStatusApplyC
 // If called multiple times, the BFDPort field is set to the value of the last call.
 func (b *VpcStatusApplyConfiguration) WithBFDPort(value *BFDPortStatusApplyConfiguration) *VpcStatusApplyConfiguration {
 	b.BFDPort = value
+	return b
+}
+
+// WithExternalPorts adds the given value to the ExternalPorts field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ExternalPorts field.
+func (b *VpcStatusApplyConfiguration) WithExternalPorts(values ...*VpcExternalPortApplyConfiguration) *VpcStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithExternalPorts")
+		}
+		b.ExternalPorts = append(b.ExternalPorts, *values[i])
+	}
 	return b
 }

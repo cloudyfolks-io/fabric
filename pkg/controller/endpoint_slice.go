@@ -22,6 +22,7 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -273,7 +274,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					}
 				}
 				if healthCheck {
-					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip, svc); err != nil {
+					if checkIP, err = c.getHealthCheckVip(subnetName, lbVip); err != nil {
 						probeVipErr = err
 						// Dropping a check would send traffic to dead backends: keep an existing one,
 						// probing from the address it already uses.
@@ -668,10 +669,8 @@ func (c *Controller) programmedHealthCheck(lbName, vip string) (bool, string, er
 
 // serviceHealthChecksDisabled is the one place that defines Fabric's default:
 // checks are off only for the literal "false". A missing, empty or any other
-// value leaves them on, and they are then programmed for the IPv4 addresses of
-// a SwitchLBRule or RouterLBRule frontend once the Service has backends. The
-// LoadBalancer, SwitchLBRule and RouterLBRule handlers forward the annotation
-// only when it is not empty, so an omitted setting stays omitted all the way.
+// value leaves them on, and they are then programmed for the IPv4 addresses in
+// the switch_lb_vip or router_lb_vip annotation once the Service has backends.
 // Do not change this default without recording the intent of every existing
 // listener: see "Health-check default" in docs/release.md.
 func serviceHealthChecksDisabled(service *v1.Service) bool {
@@ -753,6 +752,12 @@ func (c *Controller) getDefaultVpcAndSubnet(service *v1.Service, vpcName, subnet
 }
 
 func (c *Controller) getVpcAndSubnetForEndpoints(endpointSlices []*discoveryv1.EndpointSlice, service *v1.Service) (vpcName, subnetName string, err error) {
+	if err := c.checkServiceScope(service); err != nil {
+		if refusal := new(netapi.Refusal); stderrors.As(err, &refusal) {
+			c.recorder.Event(service, v1.EventTypeWarning, "ServiceNotPermitted", refusal.Message)
+		}
+		return "", "", err
+	}
 	declaredVPC, declaredSubnet := getCustomServiceVpcAndSubnet(service)
 	if declaredVPC != "" && declaredSubnet != "" {
 		return declaredVPC, declaredSubnet, nil

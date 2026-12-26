@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/keymutex"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	v1alpha1 "sigs.k8s.io/network-policy-api/apis/v1alpha1"
 	netpolv1alpha2 "sigs.k8s.io/network-policy-api/apis/v1alpha2"
 	anpinformer "sigs.k8s.io/network-policy-api/pkg/client/informers/externalversions"
@@ -43,6 +44,8 @@ import (
 	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/informer"
 	ovnipam "github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/addresses"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -104,26 +107,10 @@ type Controller struct {
 	delDNSZoneQueue         workqueue.TypedRateLimitingInterface[string]
 	dnsZoneKeyMutex         keymutex.KeyMutex
 
-	routerLBRuleLister      fabriclister.RouterLBRuleLister
-	routerLBRuleSynced      cache.InformerSynced
-	loadBalancerLister      fabriclister.LoadBalancerLister
-	loadBalancerSynced      cache.InformerSynced
-	addLoadBalancerQueue    workqueue.TypedRateLimitingInterface[string]
-	delLoadBalancerQueue    workqueue.TypedRateLimitingInterface[loadBalancerDeletion]
-	addRouterLBRuleQueue    workqueue.TypedRateLimitingInterface[string]
-	updateRouterLBRuleQueue workqueue.TypedRateLimitingInterface[*RouterLBRuleInfo]
-	delRouterLBRuleQueue    workqueue.TypedRateLimitingInterface[*RouterLBRuleInfo]
-
-	loadBalancerPoolLister   fabriclister.LoadBalancerPoolLister
-	loadBalancerPoolSynced   cache.InformerSynced
 	addOrUpdateOvnLbSvcQueue workqueue.TypedRateLimitingInterface[string]
 	delOvnLbSvcQueue         workqueue.TypedRateLimitingInterface[*ovnLbSvcRelease]
-
-	switchLBRuleLister      fabriclister.SwitchLBRuleLister
-	switchLBRuleSynced      cache.InformerSynced
-	addSwitchLBRuleQueue    workqueue.TypedRateLimitingInterface[string]
-	updateSwitchLBRuleQueue workqueue.TypedRateLimitingInterface[*SwitchLBRuleInfo]
-	delSwitchLBRuleQueue    workqueue.TypedRateLimitingInterface[*SwitchLBRuleInfo]
+	externalNetworks         ctrlclient.Reader
+	serviceAddressClaims     netapi.Addresses
 
 	subnetsLister           fabriclister.SubnetLister
 	subnetSynced            cache.InformerSynced
@@ -147,37 +134,10 @@ type Controller struct {
 	updateIPQueue workqueue.TypedRateLimitingInterface[string]
 	delIPQueue    workqueue.TypedRateLimitingInterface[*fabricv1.IP]
 
-	virtualIpsLister          fabriclister.VipLister
-	virtualIpsSynced          cache.InformerSynced
-	addVirtualIPQueue         workqueue.TypedRateLimitingInterface[string]
-	updateVirtualIPQueue      workqueue.TypedRateLimitingInterface[string]
-	updateVirtualParentsQueue workqueue.TypedRateLimitingInterface[string]
-	delVirtualIPQueue         workqueue.TypedRateLimitingInterface[*fabricv1.Vip]
-
-	ovnEipsLister     fabriclister.OvnEipLister
-	ovnEipSynced      cache.InformerSynced
-	addOvnEipQueue    workqueue.TypedRateLimitingInterface[string]
-	updateOvnEipQueue workqueue.TypedRateLimitingInterface[string]
-	resetOvnEipQueue  workqueue.TypedRateLimitingInterface[string]
-	delOvnEipQueue    workqueue.TypedRateLimitingInterface[*fabricv1.OvnEip]
-
-	ovnFipsLister     fabriclister.OvnFipLister
-	ovnFipSynced      cache.InformerSynced
-	addOvnFipQueue    workqueue.TypedRateLimitingInterface[string]
-	updateOvnFipQueue workqueue.TypedRateLimitingInterface[string]
-	delOvnFipQueue    workqueue.TypedRateLimitingInterface[string]
-
-	ovnSnatRulesLister     fabriclister.OvnSnatRuleLister
-	ovnSnatRuleSynced      cache.InformerSynced
-	addOvnSnatRuleQueue    workqueue.TypedRateLimitingInterface[string]
-	updateOvnSnatRuleQueue workqueue.TypedRateLimitingInterface[string]
-	delOvnSnatRuleQueue    workqueue.TypedRateLimitingInterface[string]
-
-	ovnDnatRulesLister     fabriclister.OvnDnatRuleLister
-	ovnDnatRuleSynced      cache.InformerSynced
-	addOvnDnatRuleQueue    workqueue.TypedRateLimitingInterface[string]
-	updateOvnDnatRuleQueue workqueue.TypedRateLimitingInterface[string]
-	delOvnDnatRuleQueue    workqueue.TypedRateLimitingInterface[string]
+	// heldVips are the names of the Vips of an earlier release whose addresses IPAM holds.
+	heldVips sync.Map
+	// heldLspEips maps the switch ports of legacy OvnEips to their IPAM subnets.
+	heldLspEips sync.Map
 
 	providerNetworksLister fabriclister.ProviderNetworkLister
 	providerNetworkSynced  cache.InformerSynced
@@ -277,6 +237,7 @@ type Controller struct {
 	serviceCIDRInformerFactory kubeinformers.SharedInformerFactory
 
 	recorder              record.EventRecorder
+	publicAPI             publicAPI
 	informerFactory       kubeinformers.SharedInformerFactory
 	cmInformerFactory     kubeinformers.SharedInformerFactory
 	deployInformerFactory kubeinformers.SharedInformerFactory
@@ -293,17 +254,6 @@ func newTypedRateLimitingQueue[T comparable](name string, rateLimiter workqueue.
 		rateLimiter = workqueue.DefaultTypedControllerRateLimiter[T]()
 	}
 	return workqueue.NewTypedRateLimitingQueueWithConfig(rateLimiter, workqueue.TypedRateLimitingQueueConfig[T]{Name: name})
-}
-
-func enqueueUpdateIfTerminatingWithFinalizer(queue workqueue.TypedRateLimitingInterface[string], key, kind string, deletionTimestamp *metav1.Time, finalizers []string) bool {
-	if deletionTimestamp.IsZero() {
-		return false
-	}
-	if len(finalizers) != 0 {
-		klog.V(3).Infof("enqueue update to clean %s %s", kind, key)
-		queue.Add(key)
-	}
-	return true
 }
 
 func Run(ctx context.Context, config *Configuration) {
@@ -364,7 +314,6 @@ func Run(ctx context.Context, config *Configuration) {
 	subnetInformer := fabricInformerFactory.Fabric().V1().Subnets()
 	ippoolInformer := fabricInformerFactory.Fabric().V1().IPPools()
 	ipInformer := fabricInformerFactory.Fabric().V1().IPs()
-	virtualIPInformer := fabricInformerFactory.Fabric().V1().Vips()
 	vlanInformer := fabricInformerFactory.Fabric().V1().Vlans()
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	sgInformer := fabricInformerFactory.Fabric().V1().SecurityGroups()
@@ -377,14 +326,6 @@ func Run(ctx context.Context, config *Configuration) {
 	configMapInformer := cmInformerFactory.Core().V1().ConfigMaps()
 	npInformer := informerFactory.Networking().V1().NetworkPolicies()
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
-	routerLBRuleInformer := fabricInformerFactory.Fabric().V1().RouterLBRules()
-	loadBalancerInformer := fabricInformerFactory.Fabric().V1().LoadBalancers()
-	loadBalancerPoolInformer := fabricInformerFactory.Fabric().V1().LoadBalancerPools()
-	switchLBRuleInformer := fabricInformerFactory.Fabric().V1().SwitchLBRules()
-	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
-	ovnFipInformer := fabricInformerFactory.Fabric().V1().OvnFips()
-	ovnSnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnSnatRules()
-	ovnDnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnDnatRules()
 	anpInformer := anpInformerFactory.Policy().V1alpha1().AdminNetworkPolicies()
 	banpInformer := anpInformerFactory.Policy().V1alpha1().BaselineAdminNetworkPolicies()
 	cnpInformer := anpInformerFactory.Policy().V1alpha2().ClusterNetworkPolicies()
@@ -427,13 +368,6 @@ func Run(ctx context.Context, config *Configuration) {
 		addIPQueue:    newTypedRateLimitingQueue[string]("AddIP", nil),
 		updateIPQueue: newTypedRateLimitingQueue[string]("UpdateIP", nil),
 		delIPQueue:    newTypedRateLimitingQueue[*fabricv1.IP]("DeleteIP", nil),
-
-		virtualIpsLister:          virtualIPInformer.Lister(),
-		virtualIpsSynced:          virtualIPInformer.Informer().HasSynced,
-		addVirtualIPQueue:         newTypedRateLimitingQueue[string]("AddVirtualIP", nil),
-		updateVirtualIPQueue:      newTypedRateLimitingQueue[string]("UpdateVirtualIP", nil),
-		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
-		delVirtualIPQueue:         newTypedRateLimitingQueue[*fabricv1.Vip]("DeleteVirtualIP", nil),
 
 		vlansLister:     vlanInformer.Lister(),
 		vlanSynced:      vlanInformer.Informer().HasSynced,
@@ -493,31 +427,6 @@ func Run(ctx context.Context, config *Configuration) {
 		delSgQueue:         newTypedRateLimitingQueue[string]("DeleteSecurityGroup", nil),
 		syncSgPortsQueue:   newTypedRateLimitingQueue[string]("SyncSecurityGroupPorts", nil),
 
-		ovnEipsLister:     ovnEipInformer.Lister(),
-		ovnEipSynced:      ovnEipInformer.Informer().HasSynced,
-		addOvnEipQueue:    newTypedRateLimitingQueue("AddOvnEip", custCrdRateLimiter),
-		updateOvnEipQueue: newTypedRateLimitingQueue("UpdateOvnEip", custCrdRateLimiter),
-		resetOvnEipQueue:  newTypedRateLimitingQueue("ResetOvnEip", custCrdRateLimiter),
-		delOvnEipQueue:    newTypedRateLimitingQueue[*fabricv1.OvnEip]("DeleteOvnEip", nil),
-
-		ovnFipsLister:     ovnFipInformer.Lister(),
-		ovnFipSynced:      ovnFipInformer.Informer().HasSynced,
-		addOvnFipQueue:    newTypedRateLimitingQueue("AddOvnFip", custCrdRateLimiter),
-		updateOvnFipQueue: newTypedRateLimitingQueue("UpdateOvnFip", custCrdRateLimiter),
-		delOvnFipQueue:    newTypedRateLimitingQueue("DeleteOvnFip", custCrdRateLimiter),
-
-		ovnSnatRulesLister:     ovnSnatRuleInformer.Lister(),
-		ovnSnatRuleSynced:      ovnSnatRuleInformer.Informer().HasSynced,
-		addOvnSnatRuleQueue:    newTypedRateLimitingQueue("AddOvnSnatRule", custCrdRateLimiter),
-		updateOvnSnatRuleQueue: newTypedRateLimitingQueue("UpdateOvnSnatRule", custCrdRateLimiter),
-		delOvnSnatRuleQueue:    newTypedRateLimitingQueue("DeleteOvnSnatRule", custCrdRateLimiter),
-
-		ovnDnatRulesLister:     ovnDnatRuleInformer.Lister(),
-		ovnDnatRuleSynced:      ovnDnatRuleInformer.Informer().HasSynced,
-		addOvnDnatRuleQueue:    newTypedRateLimitingQueue("AddOvnDnatRule", custCrdRateLimiter),
-		updateOvnDnatRuleQueue: newTypedRateLimitingQueue("UpdateOvnDnatRule", custCrdRateLimiter),
-		delOvnDnatRuleQueue:    newTypedRateLimitingQueue("DeleteOvnDnatRule", custCrdRateLimiter),
-
 		csrLister:           csrInformer.Lister(),
 		csrSynced:           csrInformer.Informer().HasSynced,
 		addOrUpdateCsrQueue: newTypedRateLimitingQueue("AddOrUpdateCSR", custCrdRateLimiter),
@@ -559,51 +468,8 @@ func Run(ctx context.Context, config *Configuration) {
 	); err != nil {
 		util.LogFatalAndExit(err, "failed to create ovn sb client")
 	}
-	if config.EnableLb {
-		controller.routerLBRuleLister = routerLBRuleInformer.Lister()
-		controller.routerLBRuleSynced = routerLBRuleInformer.Informer().HasSynced
-		controller.loadBalancerLister = loadBalancerInformer.Lister()
-		controller.loadBalancerSynced = loadBalancerInformer.Informer().HasSynced
-		controller.addLoadBalancerQueue = newTypedRateLimitingQueue("AddLoadBalancer", custCrdRateLimiter)
-		controller.delLoadBalancerQueue = newTypedRateLimitingQueue[loadBalancerDeletion]("DeleteLoadBalancer", nil)
-		controller.addRouterLBRuleQueue = newTypedRateLimitingQueue("AddRouterLBRule", custCrdRateLimiter)
-		controller.delRouterLBRuleQueue = newTypedRateLimitingQueue(
-			"DeleteRouterLBRule",
-			workqueue.NewTypedMaxOfRateLimiter(
-				workqueue.NewTypedItemExponentialFailureRateLimiter[*RouterLBRuleInfo](time.Duration(config.CustCrdRetryMinDelay)*time.Second, time.Duration(config.CustCrdRetryMaxDelay)*time.Second),
-				&workqueue.TypedBucketRateLimiter[*RouterLBRuleInfo]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
-			),
-		)
-		controller.updateRouterLBRuleQueue = newTypedRateLimitingQueue(
-			"UpdateRouterLBRule",
-			workqueue.NewTypedMaxOfRateLimiter(
-				workqueue.NewTypedItemExponentialFailureRateLimiter[*RouterLBRuleInfo](time.Duration(config.CustCrdRetryMinDelay)*time.Second, time.Duration(config.CustCrdRetryMaxDelay)*time.Second),
-				&workqueue.TypedBucketRateLimiter[*RouterLBRuleInfo]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
-			),
-		)
-
-		controller.switchLBRuleLister = switchLBRuleInformer.Lister()
-		controller.switchLBRuleSynced = switchLBRuleInformer.Informer().HasSynced
-		controller.addSwitchLBRuleQueue = newTypedRateLimitingQueue("AddSwitchLBRule", custCrdRateLimiter)
-		controller.delSwitchLBRuleQueue = newTypedRateLimitingQueue(
-			"DeleteSwitchLBRule",
-			workqueue.NewTypedMaxOfRateLimiter(
-				workqueue.NewTypedItemExponentialFailureRateLimiter[*SwitchLBRuleInfo](time.Duration(config.CustCrdRetryMinDelay)*time.Second, time.Duration(config.CustCrdRetryMaxDelay)*time.Second),
-				&workqueue.TypedBucketRateLimiter[*SwitchLBRuleInfo]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
-			),
-		)
-		controller.updateSwitchLBRuleQueue = newTypedRateLimitingQueue(
-			"UpdateSwitchLBRule",
-			workqueue.NewTypedMaxOfRateLimiter(
-				workqueue.NewTypedItemExponentialFailureRateLimiter[*SwitchLBRuleInfo](time.Duration(config.CustCrdRetryMinDelay)*time.Second, time.Duration(config.CustCrdRetryMaxDelay)*time.Second),
-				&workqueue.TypedBucketRateLimiter[*SwitchLBRuleInfo]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
-			),
-		)
-	}
-
 	if config.EnableOvnLbSvc && config.EnableLb {
-		controller.loadBalancerPoolLister = loadBalancerPoolInformer.Lister()
-		controller.loadBalancerPoolSynced = loadBalancerPoolInformer.Informer().HasSynced
+		controller.serviceAddressClaims = addresses.New(controller.ipam)
 		controller.addOrUpdateOvnLbSvcQueue = newTypedRateLimitingQueue("AddOrUpdateOvnLbSvc", custCrdRateLimiter)
 		controller.delOvnLbSvcQueue = newTypedRateLimitingQueue(
 			"DeleteOvnLbSvc",
@@ -689,19 +555,11 @@ func Run(ctx context.Context, config *Configuration) {
 	klog.Info("Waiting for informer caches to sync")
 	cacheSyncs := []cache.InformerSynced{
 		controller.vpcSynced, controller.subnetSynced,
-		controller.ipSynced, controller.virtualIpsSynced,
+		controller.ipSynced,
 		controller.vlanSynced, controller.podsSynced, controller.namespacesSynced, controller.nodesSynced,
 		controller.serviceSynced, controller.endpointSlicesSynced, controller.deploymentsSynced, controller.configMapsSynced,
-		controller.ovnEipSynced, controller.ovnFipSynced, controller.ovnSnatRuleSynced,
-		controller.ovnDnatRuleSynced,
-	}
-	if controller.config.EnableLb {
-		cacheSyncs = append(cacheSyncs, controller.routerLBRuleSynced, controller.switchLBRuleSynced, controller.loadBalancerSynced)
 	}
 	cacheSyncs = append(cacheSyncs, controller.dnsZoneSynced)
-	if controller.ovnLbSvcEnabled() {
-		cacheSyncs = append(cacheSyncs, controller.loadBalancerPoolSynced)
-	}
 	if controller.config.EnableNP {
 		cacheSyncs = append(cacheSyncs, controller.npsSynced)
 	}
@@ -808,91 +666,9 @@ func Run(ctx context.Context, config *Configuration) {
 		util.LogFatalAndExit(err, "failed to add security group event handler")
 	}
 
-	if _, err = virtualIPInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    controller.enqueueAddVirtualIP,
-		UpdateFunc: controller.enqueueUpdateVirtualIP,
-		DeleteFunc: controller.enqueueDelVirtualIP,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add virtual ip event handler")
-	}
-
-	if _, err = ovnEipInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    controller.enqueueAddOvnEip,
-		UpdateFunc: controller.enqueueUpdateOvnEip,
-		DeleteFunc: controller.enqueueDelOvnEip,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add ovn eip event handler")
-	}
-
-	if _, err = ovnFipInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    controller.enqueueAddOvnFip,
-		UpdateFunc: controller.enqueueUpdateOvnFip,
-		DeleteFunc: controller.enqueueDelOvnFip,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add ovn fip event handler")
-	}
-
-	if _, err = ovnSnatRuleInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    controller.enqueueAddOvnSnatRule,
-		UpdateFunc: controller.enqueueUpdateOvnSnatRule,
-		DeleteFunc: controller.enqueueDelOvnSnatRule,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add ovn snat rule event handler")
-	}
-
-	if _, err = ovnDnatRuleInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    controller.enqueueAddOvnDnatRule,
-		UpdateFunc: controller.enqueueUpdateOvnDnatRule,
-		DeleteFunc: controller.enqueueDelOvnDnatRule,
-	}); err != nil {
-		util.LogFatalAndExit(err, "failed to add ovn dnat rule event handler")
-	}
-
-	if config.EnableLb {
-		if _, err = routerLBRuleInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueAddRouterLBRule,
-			UpdateFunc: controller.enqueueUpdateRouterLBRule,
-			DeleteFunc: controller.enqueueDeleteRouterLBRule,
-		}); err != nil {
-			util.LogFatalAndExit(err, "failed to add router lb rule event handler")
-		}
-
-		if _, err = switchLBRuleInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueAddSwitchLBRule,
-			UpdateFunc: controller.enqueueUpdateSwitchLBRule,
-			DeleteFunc: controller.enqueueDeleteSwitchLBRule,
-		}); err != nil {
-			util.LogFatalAndExit(err, "failed to add switch lb rule event handler")
-		}
-
-		if _, err = loadBalancerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueAddLoadBalancer,
-			UpdateFunc: controller.enqueueUpdateLoadBalancer,
-			DeleteFunc: controller.enqueueDeleteLoadBalancer,
-		}); err != nil {
-			util.LogFatalAndExit(err, "failed to add loadbalancer event handler")
-		}
-
-		childToOwner := cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueLoadBalancerForChild,
-			UpdateFunc: func(_, newObj any) { controller.enqueueLoadBalancerForChild(newObj) },
-			DeleteFunc: controller.enqueueLoadBalancerForChild,
-		}
-		if _, err = switchLBRuleInformer.Informer().AddEventHandler(childToOwner); err != nil {
-			util.LogFatalAndExit(err, "failed to add loadbalancer child (slr) event handler")
-		}
-		if _, err = routerLBRuleInformer.Informer().AddEventHandler(childToOwner); err != nil {
-			util.LogFatalAndExit(err, "failed to add loadbalancer child (rlr) event handler")
-		}
-	}
-
 	if controller.ovnLbSvcEnabled() {
-		if _, err = loadBalancerPoolInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    controller.enqueueAddLoadBalancerPool,
-			UpdateFunc: controller.enqueueUpdateLoadBalancerPool,
-			DeleteFunc: controller.enqueueDeleteLoadBalancerPool,
-		}); err != nil {
-			util.LogFatalAndExit(err, "failed to add loadbalancer pool event handler")
+		if err = controller.startExternalNetworkSource(ctx); err != nil {
+			util.LogFatalAndExit(err, "failed to watch external networks")
 		}
 	}
 
@@ -1015,6 +791,10 @@ func (c *Controller) Run(ctx context.Context) {
 
 	c.startFabricTLSManager(ctx)
 
+	if err := c.startNetworkAPI(ctx); err != nil {
+		util.LogFatalAndExit(err, "failed to start the network API")
+	}
+
 	c.startWorkers(ctx)
 
 	c.initResourceOnce()
@@ -1107,18 +887,6 @@ func (c *Controller) shutdown() {
 	c.updateVpcStatusQueue.ShutDown()
 	c.delVpcQueue.ShutDown()
 
-	if c.config.EnableLb {
-		c.addRouterLBRuleQueue.ShutDown()
-		c.addLoadBalancerQueue.ShutDown()
-		c.delLoadBalancerQueue.ShutDown()
-		c.delRouterLBRuleQueue.ShutDown()
-		c.updateRouterLBRuleQueue.ShutDown()
-
-		c.addSwitchLBRuleQueue.ShutDown()
-		c.delSwitchLBRuleQueue.ShutDown()
-		c.updateSwitchLBRuleQueue.ShutDown()
-	}
-
 	if c.ovnLbSvcEnabled() {
 		c.addOrUpdateOvnLbSvcQueue.ShutDown()
 		c.delOvnLbSvcQueue.ShutDown()
@@ -1127,28 +895,6 @@ func (c *Controller) shutdown() {
 	c.addIPQueue.ShutDown()
 	c.updateIPQueue.ShutDown()
 	c.delIPQueue.ShutDown()
-
-	c.addVirtualIPQueue.ShutDown()
-	c.updateVirtualIPQueue.ShutDown()
-	c.updateVirtualParentsQueue.ShutDown()
-	c.delVirtualIPQueue.ShutDown()
-
-	c.addOvnEipQueue.ShutDown()
-	c.updateOvnEipQueue.ShutDown()
-	c.resetOvnEipQueue.ShutDown()
-	c.delOvnEipQueue.ShutDown()
-
-	c.addOvnFipQueue.ShutDown()
-	c.updateOvnFipQueue.ShutDown()
-	c.delOvnFipQueue.ShutDown()
-
-	c.addOvnSnatRuleQueue.ShutDown()
-	c.updateOvnSnatRuleQueue.ShutDown()
-	c.delOvnSnatRuleQueue.ShutDown()
-
-	c.addOvnDnatRuleQueue.ShutDown()
-	c.updateOvnDnatRuleQueue.ShutDown()
-	c.delOvnDnatRuleQueue.ShutDown()
 
 	if c.config.EnableNP {
 		c.updateNpQueue.ShutDown()
@@ -1235,24 +981,12 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	}
 
 	if c.config.EnableLb {
-		go wait.Until(c.gcProbeVIPs, 15*time.Second, ctx.Done())
 		go wait.Until(runWorker("delete service", c.deleteServiceQueue, c.handleDeleteService), time.Second, ctx.Done())
-
-		go wait.Until(runWorker("add/update router lb rule", c.addRouterLBRuleQueue, c.handleAddOrUpdateRouterLBRule), time.Second, ctx.Done())
-		go wait.Until(runWorker("add/update loadbalancer", c.addLoadBalancerQueue, c.handleAddOrUpdateLoadBalancer), time.Second, ctx.Done())
-		go wait.Until(runWorker("delete loadbalancer", c.delLoadBalancerQueue, c.handleDelLoadBalancer), time.Second, ctx.Done())
-		go wait.Until(runWorker("delete router lb rule", c.delRouterLBRuleQueue, c.handleDelRouterLBRule), time.Second, ctx.Done())
-		go wait.Until(runWorker("update router lb rule", c.updateRouterLBRuleQueue, c.handleUpdateRouterLBRule), time.Second, ctx.Done())
-
-		go wait.Until(runWorker("add/update switch lb rule", c.addSwitchLBRuleQueue, c.handleAddOrUpdateSwitchLBRule), time.Second, ctx.Done())
-		go wait.Until(runWorker("delete switch lb rule", c.delSwitchLBRuleQueue, c.handleDelSwitchLBRule), time.Second, ctx.Done())
-		go wait.Until(runWorker("delete switch lb rule", c.updateSwitchLBRuleQueue, c.handleUpdateSwitchLBRule), time.Second, ctx.Done())
 	}
 
 	if c.ovnLbSvcEnabled() {
 		go wait.Until(runWorker("add/update ovn lb service", c.addOrUpdateOvnLbSvcQueue, c.handleAddOrUpdateOvnLbSvc), time.Second, ctx.Done())
 		go wait.Until(runWorker("delete ovn lb service", c.delOvnLbSvcQueue, c.handleDelOvnLbSvc), time.Second, ctx.Done())
-		go wait.Until(c.resyncLoadBalancerPoolStatus, 30*time.Second, ctx.Done())
 	}
 
 	for range c.config.WorkerNum {
@@ -1304,35 +1038,15 @@ func (c *Controller) startWorkers(ctx context.Context) {
 	go wait.Until(c.checkSubnetGateway, 5*time.Second, ctx.Done())
 	go wait.Until(c.syncDistributedSubnetRoutes, 5*time.Second, ctx.Done())
 
-	go wait.Until(runWorker("add ovn eip", c.addOvnEipQueue, c.handleAddOvnEip), time.Second, ctx.Done())
-	go wait.Until(runWorker("update ovn eip", c.updateOvnEipQueue, c.handleUpdateOvnEip), time.Second, ctx.Done())
-	go wait.Until(runWorker("reset ovn eip", c.resetOvnEipQueue, c.handleResetOvnEip), time.Second, ctx.Done())
-	go wait.Until(runWorker("delete ovn eip", c.delOvnEipQueue, c.handleDelOvnEip), time.Second, ctx.Done())
+	go wait.Until(c.reconcileRouterPortGateways, 10*time.Second, ctx.Done())
 
-	go wait.Until(runWorker("add ovn fip", c.addOvnFipQueue, c.handleAddOvnFip), time.Second, ctx.Done())
-	go wait.Until(c.resyncDynamicRoutingOvnFips, time.Minute, ctx.Done())
 	go wait.Until(c.holdNotReadyGateways, 5*time.Second, ctx.Done())
-	go wait.Until(runWorker("update ovn fip", c.updateOvnFipQueue, c.handleUpdateOvnFip), time.Second, ctx.Done())
-	go wait.Until(runWorker("delete ovn fip", c.delOvnFipQueue, c.handleDelOvnFip), time.Second, ctx.Done())
-
-	go wait.Until(runWorker("add ovn snat rule", c.addOvnSnatRuleQueue, c.handleAddOvnSnatRule), time.Second, ctx.Done())
-	go wait.Until(runWorker("update ovn snat rule", c.updateOvnSnatRuleQueue, c.handleUpdateOvnSnatRule), time.Second, ctx.Done())
-	go wait.Until(runWorker("delete ovn snat rule", c.delOvnSnatRuleQueue, c.handleDelOvnSnatRule), time.Second, ctx.Done())
-
-	go wait.Until(runWorker("add ovn dnat", c.addOvnDnatRuleQueue, c.handleAddOvnDnatRule), time.Second, ctx.Done())
-	go wait.Until(runWorker("update ovn dnat", c.updateOvnDnatRuleQueue, c.handleUpdateOvnDnatRule), time.Second, ctx.Done())
-	go wait.Until(runWorker("delete ovn dnat", c.delOvnDnatRuleQueue, c.handleDelOvnDnatRule), time.Second, ctx.Done())
 
 	go wait.Until(c.CheckNodePortGroup, time.Duration(c.config.NodePgProbeTime)*time.Minute, ctx.Done())
 
 	go wait.Until(runWorker("add ip", c.addIPQueue, c.handleAddReservedIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("update ip", c.updateIPQueue, c.handleUpdateIP), time.Second, ctx.Done())
 	go wait.Until(runWorker("delete ip", c.delIPQueue, c.handleDelIP), time.Second, ctx.Done())
-
-	go wait.Until(runWorker("add vip", c.addVirtualIPQueue, c.handleAddVirtualIP), time.Second, ctx.Done())
-	go wait.Until(runWorker("update vip", c.updateVirtualIPQueue, c.handleUpdateVirtualIP), time.Second, ctx.Done())
-	go wait.Until(runWorker("update virtual parent for vip", c.updateVirtualParentsQueue, c.handleUpdateVirtualParents), time.Second, ctx.Done())
-	go wait.Until(runWorker("delete vip", c.delVirtualIPQueue, c.handleDelVirtualIP), time.Second, ctx.Done())
 
 	if c.config.EnableANP {
 		go wait.Until(runWorker("add admin network policy", c.addAnpQueue, c.handleAddAnp), time.Second, ctx.Done())
@@ -1426,8 +1140,6 @@ func getWorkItemKey(obj any) string {
 		return cache.MetaObjectToName(obj.(*vpcService).Svc).String()
 	case *AdminNetworkPolicyChangedDelta:
 		return v.key
-	case *SwitchLBRuleInfo:
-		return v.Name
 	case *ovnLbSvcRelease:
 		return v.key
 	default:

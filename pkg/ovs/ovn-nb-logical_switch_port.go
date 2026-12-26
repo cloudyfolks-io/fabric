@@ -526,7 +526,7 @@ const (
 // the NAT addresses (EIP, FIP, SNAT) are announced, never the load balancer
 // addresses attached to the router. The exclusion also marks the setting as
 // ours. A port that already has nat-addresses, for example "router" without
-// the exclusion written for a LoadBalancerPool in l2 mode, or an explicit
+// the exclusion written for load balancer addresses announced by L2, or an explicit
 // address list, is left as it is.
 //
 // Turning it off removes the setting only when it carries our mark, so a
@@ -606,7 +606,8 @@ func (c *OVNNbClient) SetLogicalSwitchPortSecurity(portSecurity bool, lspName, m
 		addresses = append(addresses, mac)
 		addresses = append(addresses, ipList...)
 
-		if vips != "" {
+		// Without addresses the port is held to its MAC alone, which a vip would undo.
+		if vips != "" && ips != "" {
 			addresses = append(addresses, vipList...)
 		}
 

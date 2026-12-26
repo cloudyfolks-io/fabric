@@ -25,10 +25,10 @@ func TestGatewayGarpOptions(t *testing.T) {
 		{"announce on a port without the setting", map[string]string{"router-port": "lrp"}, true, ours, true},
 		{"announce on a port without options", nil, true, map[string]string{NatAddressesOption: NatAddressesRouter, ExcludeLBVipsFromGarpOption: "true"}, true},
 		{"announce keeps our setting", ours, true, ours, false},
-		{"announce keeps a LoadBalancerPool setting with load balancer addresses", pool, true, pool, false},
+		{"announce keeps an L2 load balancer setting with load balancer addresses", pool, true, pool, false},
 		{"announce keeps an explicit address list", explicit, true, explicit, false},
 		{"stop removes our setting only", ours, false, map[string]string{"router-port": "lrp"}, true},
-		{"stop keeps a LoadBalancerPool setting", pool, false, pool, false},
+		{"stop keeps an L2 load balancer setting", pool, false, pool, false},
 		{"stop keeps an explicit address list", explicit, false, explicit, false},
 		{"stop on a port without the setting", map[string]string{"router-port": "lrp"}, false, map[string]string{"router-port": "lrp"}, false},
 	}
@@ -81,12 +81,12 @@ func (suite *OvnClientTestSuite) testSetGatewayLogicalSwitchPortGarp() {
 		require.NoError(t, nbClient.SetGatewayLogicalSwitchPortGarp(lspName, true), "a second sync is a no-op")
 	})
 
-	t.Run("a LoadBalancerPool in l2 mode takes over and announces its addresses", func(t *testing.T) {
+	t.Run("a Service announced by L2 takes over and announces its addresses", func(t *testing.T) {
 		require.NoError(t, nbClient.SetLogicalSwitchPortNatAddresses(lspName, NatAddressesRouter))
 		require.Equal(t, map[string]string{"router-port": lrpName, NatAddressesOption: NatAddressesRouter}, options())
 	})
 
-	t.Run("the pool setting survives both announce and stop", func(t *testing.T) {
+	t.Run("the load balancer setting survives both announce and stop", func(t *testing.T) {
 		require.NoError(t, nbClient.SetGatewayLogicalSwitchPortGarp(lspName, true))
 		require.NoError(t, nbClient.SetGatewayLogicalSwitchPortGarp(lspName, false))
 		require.Equal(t, map[string]string{"router-port": lrpName, NatAddressesOption: NatAddressesRouter}, options())

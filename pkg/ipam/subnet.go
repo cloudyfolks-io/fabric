@@ -561,17 +561,18 @@ func (s *Subnet) releaseV4Addr(podName, nicName string) {
 	if len(oldPods) > 1 {
 		newPods := util.RemoveString(oldPods, podName)
 		s.V4IPToPod[ip.String()] = strings.Join(newPods, ",")
+		// The other holders keep the address, this nic does not.
+		delete(s.V4NicToIP, nicName)
+		if _, hasV6 := s.V6NicToIP[nicName]; !hasV6 {
+			s.releaseNicMac(podName, nicName)
+		}
 		return
 	}
 	delete(s.V4NicToIP, nicName)
 	delete(s.V4IPToPod, ip.String())
-	var mac string
-	if m, hasMac := s.NicToMac[nicName]; hasMac {
-		mac = m
-		if _, hasV6 := s.V6NicToIP[nicName]; !hasV6 {
-			delete(s.NicToMac, nicName)
-			delete(s.MacToPod, mac)
-		}
+	mac := s.NicToMac[nicName]
+	if _, hasV6 := s.V6NicToIP[nicName]; !hasV6 {
+		s.releaseNicMac(podName, nicName)
 	}
 	var changed bool
 
@@ -609,17 +610,18 @@ func (s *Subnet) releaseV6Addr(podName, nicName string) {
 	if len(oldPods) > 1 {
 		newPods := util.RemoveString(oldPods, podName)
 		s.V6IPToPod[ip.String()] = strings.Join(newPods, ",")
+		// The other holders keep the address, this nic does not.
+		delete(s.V6NicToIP, nicName)
+		if _, hasV4 := s.V4NicToIP[nicName]; !hasV4 {
+			s.releaseNicMac(podName, nicName)
+		}
 		return
 	}
 	delete(s.V6NicToIP, nicName)
 	delete(s.V6IPToPod, ip.String())
-	var mac string
-	if m, hasMac := s.NicToMac[nicName]; hasMac {
-		mac = m
-		if _, hasV4 := s.V4NicToIP[nicName]; !hasV4 {
-			delete(s.NicToMac, nicName)
-			delete(s.MacToPod, mac)
-		}
+	mac := s.NicToMac[nicName]
+	if _, hasV4 := s.V4NicToIP[nicName]; !hasV4 {
+		s.releaseNicMac(podName, nicName)
 	}
 	var changed bool
 	if !s.V6CIDR.Contains(net.IP(ip)) {
@@ -657,10 +659,26 @@ func (s *Subnet) releaseAddr(podName, nicName string) {
 	if _, hasV6 := s.V6NicToIP[nicName]; hasV6 {
 		return
 	}
-	if mac, ok := s.NicToMac[nicName]; ok {
-		delete(s.NicToMac, nicName)
-		delete(s.MacToPod, mac)
+	s.releaseNicMac(podName, nicName)
+}
+
+// releaseNicMac forgets the MAC of a nic. It stays reserved while another nic has it,
+// which happens when holders share an address.
+func (s *Subnet) releaseNicMac(podName, nicName string) {
+	mac, ok := s.NicToMac[nicName]
+	if !ok {
+		return
 	}
+	delete(s.NicToMac, nicName)
+	for pod, nics := range s.PodToNicList {
+		if slices.ContainsFunc(nics, func(nic string) bool { return nic != nicName && s.NicToMac[nic] == mac }) {
+			if s.MacToPod[mac] == podName {
+				s.MacToPod[mac] = pod
+			}
+			return
+		}
+	}
+	delete(s.MacToPod, mac)
 }
 
 func (s *Subnet) ReleaseAddress(podName string) {

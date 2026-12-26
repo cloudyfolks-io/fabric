@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -15,13 +16,13 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/set"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -49,10 +50,7 @@ func (c *Controller) gc() error {
 		c.gcStaticRoute,
 		c.gcLogicalRouterPort,
 		c.gcIP,
-		c.gcVip,
 		c.gcLbSvcPods,
-		c.gcRouterLBRules,
-		c.gcOvnLbSvcEips,
 	}
 	for _, gcFunc := range gcFunctions {
 		if err := gcFunc(); err != nil {
@@ -97,7 +95,9 @@ func (c *Controller) gcLogicalSwitch() error {
 		return err
 	}
 
-	lss, err := c.OVNNbClient.ListLogicalSwitchNames(false, nil)
+	lss, err := c.OVNNbClient.ListLogicalSwitchNames(false, func(ls *ovnnb.LogicalSwitch) bool {
+		return !netapi.Owned(ls.ExternalIDs)
+	})
 	if err != nil {
 		klog.Errorf("failed to list logical switch: %v", err)
 		return err
@@ -140,7 +140,9 @@ func (c *Controller) gcCustomLogicalRouter() error {
 		return err
 	}
 
-	lrs, err := c.OVNNbClient.ListLogicalRouterNames(false, nil)
+	lrs, err := c.OVNNbClient.ListLogicalRouterNames(false, func(lr *ovnnb.LogicalRouter) bool {
+		return !netapi.Owned(lr.ExternalIDs)
+	})
 	if err != nil {
 		klog.Errorf("failed to list logical router, %v", err)
 		return err
@@ -210,7 +212,7 @@ func (c *Controller) gcNode() error {
 	policies = append(policies, gatewayRouterPolicies...)
 	for _, policy := range policies {
 		owner, ok := policy.ExternalIDs["node"]
-		if !ok || nodeNames.Has(owner) {
+		if !ok || nodeNames.Has(owner) || netapi.Owned(policy.ExternalIDs) {
 			continue
 		}
 		err = c.gcStaleNode(owner, func() error {
@@ -238,42 +240,6 @@ func (c *Controller) gcStaleNode(node string, cleanup func() error) error {
 	}
 	klog.Infof("gc node %s", node)
 	return cleanup()
-}
-
-func (c *Controller) gcVip() error {
-	klog.Infof("start to gc vips")
-	selector, err := util.LabelSelectorNotEmpty(util.IPReservedLabel)
-	if err != nil {
-		klog.Errorf("failed to generate selector for label %s: %v", util.IPReservedLabel, err)
-		return err
-	}
-	vips, err := c.virtualIpsLister.List(selector)
-	if err != nil {
-		klog.Errorf("failed to list vips: %v", err)
-		return err
-	}
-	for _, vip := range vips {
-		portName := vip.Labels[util.IPReservedLabel]
-		portNameSplits := strings.Split(portName, ".")
-		if len(portNameSplits) >= 2 {
-			podName := portNameSplits[0]
-			namespace := portNameSplits[1]
-			_, err := c.podsLister.Pods(namespace).Get(podName)
-			if err != nil {
-				if k8serrors.IsNotFound(err) {
-					if err = c.releaseVip(vip.Name); err != nil {
-						klog.Errorf("failed to clean label from vip %s, %v", vip.Name, err)
-						return err
-					}
-					continue
-				}
-				klog.Error(err)
-				return err
-			}
-		}
-	}
-	klog.Infof("finish to gc vips")
-	return nil
 }
 
 func (c *Controller) checkIPOwnerExists(ip *fabricv1.IP) (bool, error) {
@@ -432,9 +398,20 @@ func (c *Controller) markAndCleanLSP() error {
 		if node.Annotations[util.AllocatedAnnotation] == "true" {
 			ipMap.Add(util.NodeLspName(node.Name))
 		}
+	}
 
-		if _, err := c.ovnEipsLister.Get(node.Name); err == nil {
-			ipMap.Add(node.Name)
+	// An OvnEip of an earlier release may have a port of its name. It goes with the object.
+	oldEips, err := c.legacyEips(context.Background())
+	if err != nil {
+		klog.Error(err)
+		return err
+	}
+	activeLspEips := strset.New()
+	for i := range oldEips {
+		eip := &oldEips[i]
+		ipMap.Add(eip.GetName())
+		if legacyEipType(eip) == util.OvnEipTypeLSP && eip.GetDeletionTimestamp() == nil {
+			activeLspEips.Add(eip.GetName())
 		}
 	}
 
@@ -445,29 +422,22 @@ func (c *Controller) markAndCleanLSP() error {
 	}
 	ipMap.Add(vmLsps...)
 
-	vips, err := c.virtualIpsLister.List(labels.Everything())
+	vips, err := c.existingVips()
 	if err != nil {
-		klog.Errorf("failed to list virtual ip, %v", err)
+		klog.Error(err)
 		return err
 	}
 	vipsMap := strset.NewWithSize(len(vips))
 	for _, vip := range vips {
-		if vip.Spec.Type != "" {
-			subnetName := vip.Spec.Subnet
-			if subnetName == "" {
-				klog.Errorf("failed to gc vip '%s', subnet should be set", vip.Name)
-				continue
-			}
-
-			subnet, err := c.subnetsLister.Get(subnetName)
-			if err != nil {
-				klog.Errorf("failed to get subnet %s: %v", subnetName, err)
-				continue
-			}
-
-			portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, subnet.Spec.Provider)
-			vipsMap.Add(portName)
+		if vip.kind == "" {
+			continue
 		}
+		subnet, err := c.subnetsLister.Get(vip.subnet)
+		if err != nil {
+			klog.Errorf("failed to get subnet %s: %v", vip.subnet, err)
+			continue
+		}
+		vipsMap.Add(ovs.PodNameToPortName(vip.name, vip.namespace, subnet.Spec.Provider))
 	}
 	lsps, err := c.OVNNbClient.ListNormalLogicalSwitchPorts(false, nil)
 	if err != nil {
@@ -479,7 +449,7 @@ func (c *Controller) markAndCleanLSP() error {
 	lspMap := strset.NewWithSize(len(lsps))
 	for _, lsp := range lsps {
 		lspMap.Add(lsp.Name)
-		if ipMap.Has(lsp.Name) {
+		if ipMap.Has(lsp.Name) || netapi.Owned(lsp.ExternalIDs) {
 			continue
 		}
 		if vipsMap.Has(lsp.Name) {
@@ -495,6 +465,7 @@ func (c *Controller) markAndCleanLSP() error {
 			klog.Errorf("failed to delete lsp %s: %v", lsp.Name, err)
 			return err
 		}
+		lspMap.Remove(lsp.Name)
 		ipCR, err := c.config.FabricClient.FabricV1().IPs().Get(context.Background(), lsp.Name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
@@ -526,6 +497,17 @@ func (c *Controller) markAndCleanLSP() error {
 		}
 	}
 	lastNoPodLSP = noPodLSP
+	// A legacy EIP has no watch. Its port can still be live on the first GC
+	// pass after the object disappears, so wait until both are gone.
+	c.heldLspEips.Range(func(key, value any) bool {
+		name, subnet := key.(string), value.(string)
+		if !activeLspEips.Has(name) && !lspMap.Has(name) {
+			c.ipam.ReleaseAddressByPod(legacyLspKey(name), subnet)
+			c.heldLspEips.Delete(name)
+			c.updateSubnetStatusQueue.Add(subnet)
+		}
+		return true
+	})
 
 	// The add handler creates the port of an allocated node again; nothing else does before a restart.
 	for _, node := range nodes {
@@ -550,17 +532,6 @@ func (c *Controller) markAndCleanLSP() error {
 
 func (c *Controller) gcLoadBalancer() error {
 	klog.Infof("start to gc load balancers")
-
-	dnats, err := c.ovnDnatRulesLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list dnats, %v", err)
-		return err
-	}
-
-	vpcLbs := strset.NewWithSize(len(dnats))
-	for _, dnat := range dnats {
-		vpcLbs.Add(dnat.Name)
-	}
 
 	if !c.config.EnableLb {
 		vpcs, err := c.vpcsLister.List(labels.Everything())
@@ -608,10 +579,7 @@ func (c *Controller) gcLoadBalancer() error {
 		}
 
 		if err = c.OVNNbClient.DeleteLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
-			if lb.ExternalIDs["vendor"] != util.VendorTag {
-				return false
-			}
-			return !vpcLbs.Has(lb.Name)
+			return c.isEngineLoadBalancer(lb)
 		}); err != nil {
 			klog.Errorf("delete all load balancers: %v", err)
 			return err
@@ -625,6 +593,8 @@ func (c *Controller) gcLoadBalancer() error {
 		klog.Errorf("failed to list svc, %v", err)
 		return err
 	}
+
+	vpcLbs := strset.New()
 
 	// Frontends are collected by their ownership records only. A record goes
 	// when its Service is gone, was replaced under the same name, or no longer
@@ -695,11 +665,9 @@ func (c *Controller) gcLoadBalancer() error {
 		}
 	}
 
-	// A row is only ours to delete when it carries the vendor tag that
-	// CreateLoadBalancer sets: an unexpected name alone proves nothing.
 	if err = c.OVNNbClient.DeleteLoadBalancers(
 		func(lb *ovnnb.LoadBalancer) bool {
-			return lb.ExternalIDs["vendor"] == util.VendorTag && !vpcLbs.Has(lb.Name)
+			return !vpcLbs.Has(lb.Name) && c.isEngineLoadBalancer(lb)
 		},
 	); err != nil {
 		klog.Errorf("delete load balancers: %v", err)
@@ -707,6 +675,22 @@ func (c *Controller) gcLoadBalancer() error {
 	}
 	klog.Infof("finish to gc load balancers")
 	return nil
+}
+
+var vpcLoadBalancerName = regexp.MustCompile(`^vpc-.+-(tcp|udp|sctp)(-sess)?-load$`)
+
+// isEngineLoadBalancer tells whether the engine made the row and may delete it: it has
+// the vendor tag that CreateLoadBalancer sets and a name that the engine gives. A row of
+// another name, such as one of an OvnDnatRule of an earlier release, is not ours.
+func (c *Controller) isEngineLoadBalancer(lb *ovnnb.LoadBalancer) bool {
+	if lb.ExternalIDs["vendor"] != util.VendorTag || netapi.Owned(lb.ExternalIDs) {
+		return false
+	}
+	return vpcLoadBalancerName.MatchString(lb.Name) || slices.Contains([]string{
+		c.config.ClusterTCPLoadBalancer, c.config.ClusterTCPSessionLoadBalancer,
+		c.config.ClusterUDPLoadBalancer, c.config.ClusterUDPSessionLoadBalancer,
+		c.config.ClusterSctpLoadBalancer, c.config.ClusterSctpSessionLoadBalancer,
+	}, lb.Name)
 }
 
 func (c *Controller) gcAddressSet() error {
@@ -720,6 +704,9 @@ func (c *Controller) gcAddressSet() error {
 
 	asList := make([]string, 0)
 	for _, as := range addressSets {
+		if netapi.Owned(as.ExternalIDs) {
+			continue
+		}
 		if vpc := as.ExternalIDs[u2oOverlayCIDRsVpcKey]; vpc != "" && as.ExternalIDs[u2oOverlayCIDRsKey] == "true" {
 			if err := c.deleteOrphanedU2OOverlayCIDRsAddressSets(vpc); err != nil {
 				return err
@@ -774,7 +761,7 @@ func (c *Controller) gcSecurityGroup() error {
 	denyAllPg := ovs.GetSgPortGroupName(util.DenyAllSecurityGroup)
 	defaultPg := ovs.GetSgPortGroupName(util.DefaultSecurityGroupName)
 	for _, pg := range pgs {
-		if pg.Name == denyAllPg || pg.Name == defaultPg || pg.ExternalIDs[networkPolicyKey] != "" {
+		if pg.Name == denyAllPg || pg.Name == defaultPg || pg.ExternalIDs[networkPolicyKey] != "" || netapi.Owned(pg.ExternalIDs) {
 			continue
 		}
 		sg := pg.ExternalIDs[sgKey]
@@ -856,7 +843,7 @@ func (c *Controller) gcNetworkPolicy() error {
 
 	for _, pg := range pgs {
 		np := strings.Split(pg.ExternalIDs[networkPolicyKey], "/")
-		if len(np) != 2 {
+		if len(np) != 2 || netapi.Owned(pg.ExternalIDs) {
 			continue
 		}
 		if !npNames.Has(pg.ExternalIDs[networkPolicyKey]) {
@@ -902,7 +889,7 @@ func (c *Controller) gcRoutePolicy() error {
 
 	for _, policy := range policies {
 		parts := strings.Split(policy.Match, "==")
-		if len(parts) != 2 {
+		if len(parts) != 2 || netapi.Owned(policy.ExternalIDs) {
 			continue
 		}
 		srcIP := strings.TrimSpace(parts[1])
@@ -933,6 +920,9 @@ func (c *Controller) gcStaticRoute() error {
 	}
 	var keepStaticRoute bool
 	for _, route := range routes {
+		if netapi.Owned(route.ExternalIDs) {
+			continue
+		}
 		keepStaticRoute = false
 		for _, item := range defaultVpc.Spec.StaticRoutes {
 			if route.IPPrefix == item.CIDR && route.Nexthop == item.NextHopIP && route.RouteTable == item.RouteTable {
@@ -1142,65 +1132,9 @@ func (c *Controller) gcLbSvcPods() error {
 	return nil
 }
 
-func (c *Controller) gcRouterLBRules() error {
-	if !c.config.EnableLb {
-		return nil
-	}
-
-	klog.Infof("start to gc router lb rules")
-
-	rlrs, err := c.routerLBRuleLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list RouterLBRules: %v", err)
-		return err
-	}
-
-	expectedSvcs := make(map[string]struct{}, len(rlrs))
-	for _, rlr := range rlrs {
-		namespace := rlr.Spec.Namespace
-		if namespace == "" {
-			namespace = metav1.NamespaceDefault
-		}
-		expectedSvcs[namespace+"/"+generateRlrSvcName(rlr.Name)] = struct{}{}
-	}
-
-	svcs, err := c.servicesLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list services for RouterLBRule gc: %v", err)
-		return err
-	}
-
-	for _, svc := range svcs {
-		if svc.Annotations[util.RouterLBRuleVipsAnnotation] == "" {
-			continue
-		}
-		if _, ok := expectedSvcs[svc.Namespace+"/"+svc.Name]; ok {
-			continue
-		}
-
-		klog.Infof("gc: cleaning up orphaned RouterLBRule service %s/%s", svc.Namespace, svc.Name)
-		ports := make([]int32, 0, len(svc.Spec.Ports))
-		for _, p := range svc.Spec.Ports {
-			ports = append(ports, p.Port)
-		}
-		info := &RouterLBRuleInfo{
-			Name:      strings.TrimPrefix(svc.Name, "rlr-"),
-			Namespace: svc.Namespace,
-			Ports:     ports,
-		}
-		if err = c.handleDelRouterLBRule(info); err != nil {
-			klog.Errorf("gc: failed to cleanup orphaned RouterLBRule service %s/%s: %v", svc.Namespace, svc.Name, err)
-			return err
-		}
-	}
-
-	klog.Infof("finish to gc router lb rules")
-	return nil
-}
-
 func logicalRouterPortFilter(exceptPeerPorts *strset.Set) func(lrp *ovnnb.LogicalRouterPort) bool {
 	return func(lrp *ovnnb.LogicalRouterPort) bool {
-		if lrp.ExternalIDs["vendor"] != util.VendorTag {
+		if lrp.ExternalIDs["vendor"] != util.VendorTag || netapi.Owned(lrp.ExternalIDs) {
 			return false
 		}
 
@@ -1210,58 +1144,4 @@ func logicalRouterPortFilter(exceptPeerPorts *strset.Set) func(lrp *ovnnb.Logica
 
 		return lrp.Peer != nil && len(*lrp.Peer) != 0
 	}
-}
-
-func (c *Controller) gcOvnLbSvcEips() error {
-	if !c.ovnLbSvcEnabled() {
-		return nil
-	}
-
-	klog.Infof("start to gc ovn loadbalancer service eips")
-
-	requirement, err := labels.NewRequirement(util.LoadBalancerServiceLabel, selection.Exists, nil)
-	if err != nil {
-		klog.Error(err)
-		return err
-	}
-	eips, err := c.ovnEipsLister.List(labels.NewSelector().Add(*requirement))
-	if err != nil {
-		klog.Errorf("failed to list ovn eips: %v", err)
-		return err
-	}
-
-	for _, eip := range eips {
-		claimants, err := c.remainingOvnLbSvcClaimants("", ovnEipIPs(eip))
-		if err != nil {
-			klog.Error(err)
-			return err
-		}
-		if len(claimants) != 0 {
-			continue
-		}
-		if c.ovnLbSvcEipHasOwner(eip) {
-			continue
-		}
-
-		klog.Infof("gc: releasing orphaned ovn loadbalancer service eip %s", eip.Name)
-		if err = c.config.FabricClient.FabricV1().OvnEips().Delete(context.Background(), eip.Name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("gc: failed to delete ovn eip %s: %v", eip.Name, err)
-			return err
-		}
-	}
-
-	klog.Infof("finish to gc ovn loadbalancer service eips")
-	return nil
-}
-
-func (c *Controller) ovnLbSvcEipHasOwner(eip *fabricv1.OvnEip) bool {
-	namespace, name, ok := parseOvnLbSvcLabelValue(eip.Labels[util.LoadBalancerServiceLabel])
-	if !ok {
-		return false
-	}
-	svc, err := c.servicesLister.Services(namespace).Get(name)
-	if err != nil {
-		return false
-	}
-	return isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) && ovnLbSvcEipName(svc.UID) == eip.Name
 }

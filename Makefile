@@ -23,6 +23,9 @@ CONTROL_PLANE_TAINTS = node-role.kubernetes.io/master node-role.kubernetes.io/co
 FRR_VERSION = 9.1.3
 FRR_IMAGE = quay.io/frrouting/frr:$(FRR_VERSION)
 
+# The data plane of the platform gateway: the image of charts/fabric/values.yaml.
+ENVOY_IMAGE = docker.io/envoyproxy/envoy:distroless-v1.39.6@sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994
+
 # renovate: datasource=github-releases depName=multus packageName=k8snetworkplumbingwg/multus-cni
 MULTUS_VERSION = v4.3.0
 MULTUS_IMAGE = ghcr.io/k8snetworkplumbingwg/multus-cni:$(MULTUS_VERSION)-thick
@@ -194,9 +197,11 @@ install-chart:
 		--set global.images.fabric.tag=$(VERSION) \
 		--set networking.stack=$(subst dual,Dual,$(subst ipv6,IPv6,$(subst ipv4,IPv4,$(or $(NET_STACK),ipv4)))) \
 		--set networking.enableSsl=$(or $(ENABLE_SSL),false) \
+		--set api.lockRecords=$(LOCK_RECORDS) \
 		$(HELM_OVN_DB_TLS_ARGS) \
 		--set cni.nonPrimaryCNI=$(or $(ENABLE_NON_PRIMARY_CNI),false) \
-		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01)
+		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01) \
+		$(HELM_EXTRA_ARGS)
 
 .PHONY: upgrade-chart
 upgrade-chart:
@@ -206,6 +211,7 @@ upgrade-chart:
 		--set global.images.fabric.tag=$(VERSION) \
 		--set networking.stack=$(subst dual,Dual,$(subst ipv6,IPv6,$(subst ipv4,IPv4,$(or $(NET_STACK),ipv4)))) \
 		--set networking.enableSsl=$(or $(ENABLE_SSL),false) \
+		--set api.lockRecords=$(LOCK_RECORDS) \
 		$(HELM_OVN_DB_TLS_ARGS) \
 		--set cni.nonPrimaryCNI=$(or $(ENABLE_NON_PRIMARY_CNI),false) \
 		--set cni.configPriority=$(or $(CNI_CONFIG_PRIORITY),01)
