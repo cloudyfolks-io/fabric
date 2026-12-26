@@ -58,9 +58,12 @@ TENANT_E2E_IMAGES=${TENANT_E2E_IMAGES:-"ghcr.io/kubeovn/pause:3.9 ghcr.io/kubeov
 
 CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.15.3}
 METALLB_VERSION=${METALLB_VERSION:-v0.14.8}
-KAMAJI_CHART_VERSION=${KAMAJI_CHART_VERSION:-1.0.0}
-KAMAJI_CHART_SOURCE_COMMIT=${KAMAJI_CHART_SOURCE_COMMIT:-5ce3f6c337edc63347a32b2b3e6927429181e44c}
-KAMAJI_CHART_SHA256=${KAMAJI_CHART_SHA256:-2e642a485eae8bd964c0a363b4ce01bd8379d05b42960b7919676f96f7c63b36}
+# Chart 1.0.0 rejects tenant Kubernetes versions after 1.30. The newer
+# chart and controller use rolling tags, so pin the contents of both.
+KAMAJI_CHART_VERSION=${KAMAJI_CHART_VERSION:-0.0.0+latest}
+KAMAJI_CHART_SOURCE_COMMIT=${KAMAJI_CHART_SOURCE_COMMIT:-a8e67521088f14f93dd276ad3a199c059d9332a9}
+KAMAJI_CHART_SHA256=${KAMAJI_CHART_SHA256:-c1c9b263c51777c0e058eb3f408f2a5c8a6c235dca2e950ea1d82757fa56cfbf}
+KAMAJI_IMAGE_DIGEST=${KAMAJI_IMAGE_DIGEST:-sha256:10fe540fa1876131abf89f88694c258c9a2e88b5069ec1d05b0c0dcec185e3f3}
 KAMAJI_CHART_URL=${KAMAJI_CHART_URL:-https://raw.githubusercontent.com/clastix/charts/$KAMAJI_CHART_SOURCE_COMMIT/kamaji-$KAMAJI_CHART_VERSION.tgz}
 
 FABRIC_IMAGE=${FABRIC_IMAGE:-ghcr.io/cloudyfolks-io/fabric:dev}
@@ -672,6 +675,8 @@ EOF
   helm upgrade --install --kube-context="kind-$MGMT_KIND_NAME" \
     kamaji "$JOB_DIR/kamaji-$KAMAJI_CHART_VERSION.tgz" \
     --namespace kamaji-system --create-namespace \
+    --set-string "image.tag=26.8.6-edge@$KAMAJI_IMAGE_DIGEST" \
+    --set 'telemetry.disabled=true' \
     --set 'resources=null'
   kubectl --context="kind-$MGMT_KIND_NAME" -n kamaji-system wait \
     --for=condition=Available deploy --all --timeout=180s

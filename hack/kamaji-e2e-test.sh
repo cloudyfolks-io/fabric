@@ -192,9 +192,13 @@ require_text "$SCRIPT" "maxPerCore: 0"
 require_text "$SCRIPT" "min: 0"
 reject_text "$SCRIPT" "clastix.github.io/charts"
 reject_text "$SCRIPT" "helm repo add clastix"
-require_text "$SCRIPT" "KAMAJI_CHART_VERSION=\${KAMAJI_CHART_VERSION:-1.0.0}"
-require_text "$SCRIPT" "5ce3f6c337edc63347a32b2b3e6927429181e44c"
-require_text "$SCRIPT" "2e642a485eae8bd964c0a363b4ce01bd8379d05b42960b7919676f96f7c63b36"
+require_text "$SCRIPT" "KAMAJI_CHART_VERSION=\${KAMAJI_CHART_VERSION:-0.0.0+latest}"
+require_text "$SCRIPT" "a8e67521088f14f93dd276ad3a199c059d9332a9"
+require_text "$SCRIPT" "c1c9b263c51777c0e058eb3f408f2a5c8a6c235dca2e950ea1d82757fa56cfbf"
+require_text "$SCRIPT" 'KAMAJI_IMAGE_DIGEST=${KAMAJI_IMAGE_DIGEST:-sha256:10fe540fa1876131abf89f88694c258c9a2e88b5069ec1d05b0c0dcec185e3f3}'
+require_text "$SCRIPT" '--set-string "image.tag=26.8.6-edge@$KAMAJI_IMAGE_DIGEST"'
+require_text "$SCRIPT" "--set 'telemetry.disabled=true'"
+require_text "$SCRIPT" 'TENANT_K8S_VERSION=${TENANT_K8S_VERSION:-v1.31.4}'
 require_text "$SCRIPT" "KAMAJI_CHART_URL=\${KAMAJI_CHART_URL:-https://raw.githubusercontent.com/clastix/charts/\$KAMAJI_CHART_SOURCE_COMMIT/kamaji-\$KAMAJI_CHART_VERSION.tgz}"
 require_text "$SCRIPT" "--retry 5"
 require_text "$SCRIPT" "--retry-all-errors"
