@@ -95,7 +95,17 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		address := map[string]string{}
 		snat := func(router, source string) {
 			ginkgo.GinkgoHelper()
-			_, stderr, err := framework.NBExec("ovn-nbctl", "--gateway-port="+router+"-"+externalSubnet, "lr-nat-add", router, "snat", address[router], source)
+			// Fabric 1.2 left SNAT options empty. On spoke A, exercise the
+			// explicit default of lr-nat-add for both the /24 and the /8.
+			args := []string{"ovn-nbctl",
+				"--", "--id=@port", "get", "Logical_Router_Port", router + "-" + externalSubnet,
+				"--", "--id=@snat", "create", "NAT", "type=snat", "external_ip=" + address[router], "logical_ip=" + source, "gateway_port=@port",
+			}
+			if router == a {
+				args = append(args, "options:stateless=false")
+			}
+			args = append(args, "--", "add", "Logical_Router", router, "nat", "@snat")
+			_, stderr, err := framework.NBExec(args...)
 			framework.ExpectNoError(err, "adding SNAT for %s on %s: %s", source, router, stderr)
 		}
 		for _, name := range []string{hub, a, b} {

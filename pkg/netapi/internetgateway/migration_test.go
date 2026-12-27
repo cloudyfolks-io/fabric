@@ -41,8 +41,14 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 			r := reconciler{client: api.Client, deps: f.Deps}
 			require.NoError(t, f.OVN.CreateLogicalRouter(ns))
 			require.NoError(t, f.OVN.CreateLogicalRouterPort(ns, ns+"-"+ns, "00:00:5e:00:53:01", []string{"192.0.2.2/24"}))
+			var options map[string]string
+			if step == "delete before first sync" {
+				// Both rows have the lr-nat-add default. The finalizer may
+				// withdraw only the source recorded by the converter.
+				options = map[string]string{"stateless": "false"}
+			}
 			for _, source := range []string{broad, manual} {
-				require.NoError(t, f.OVN.AddNat(ns, ovnnb.NATTypeSNAT, address, source, "", "", "", nil))
+				require.NoError(t, f.OVN.AddNat(ns, ovnnb.NATTypeSNAT, address, source, "", "", "", options))
 			}
 			rows := func() map[string]string {
 				all, err := f.OVN.ListNats(ns, "", "", nil)

@@ -217,6 +217,17 @@ func TestMigrateSNATRequiresTheExactUnownedTuple(t *testing.T) {
 	require.True(t, matches(router, row, legacy))
 	require.False(t, matches("another", row, legacy))
 	require.False(t, matches(router, row, nil))
+	explicit := row
+	explicit.Options = map[string]string{"stateless": "false"}
+	require.True(t, matches(router, explicit, legacy))
+	require.False(t, matches(router, explicit, nil))
+	s := state{
+		routers: []ovnnb.LogicalRouter{{Name: router, Nat: []string{row.UUID}}},
+		nats:    map[string]ovnnb.NAT{row.UUID: explicit},
+	}
+	_, err := findNAT(&s, &s.routers[0], eip, legacy[0], legacy, nil, nil)
+	var refused *netapi.Refusal
+	require.ErrorAs(t, err, &refused)
 	for _, change := range []func(*ovnnb.NAT){
 		func(r *ovnnb.NAT) { r.Type = ovnnb.NATTypeDNATAndSNAT },
 		func(r *ovnnb.NAT) { r.ExternalIP = "203.0.113.5" },
@@ -396,10 +407,9 @@ func TestNATMigrationRetriesAFailedTransaction(t *testing.T) {
 		t.Run(tc.owner.Kind, func(t *testing.T) {
 			nb, f := newNB(t)
 			for _, old := range tc.old {
-				var options map[string]string
-				if old.Type == ovnnb.NATTypeDNATAndSNAT {
-					options = map[string]string{"stateless": "false"}
-				}
+				// ovn-nbctl writes the explicit default for both types. The
+				// broad SNAT and the retained one must both be recognized.
+				options := map[string]string{"stateless": "false"}
 				require.NoError(t, nb.AddNat(router, old.Type, old.ExternalIP, old.LogicalIP, old.LogicalMAC, old.LogicalPort, "", options))
 			}
 			before := read(t, nb)

@@ -405,6 +405,13 @@ func (s *state) legacyNATs(legacy []netapi.NAT) (map[string]bool, error) {
 				}
 				continue
 			}
+			// ovn-nbctl writes the stateful default explicitly. Normalize
+			// only this copy of an exact converted SNAT tuple. Without saved
+			// evidence an unowned SNAT must still match the engine's empty
+			// options, and any additional option still prevents adoption.
+			if row.Type == ovnnb.NATTypeSNAT && len(row.Options) == 1 && row.Options["stateless"] == "false" {
+				row.Options = nil
+			}
 			if err := s.checkAdoption(router, row); err != nil {
 				return nil, err
 			}
