@@ -97,7 +97,8 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 			ginkgo.GinkgoHelper()
 			// Fabric 1.2 left SNAT options empty. On spoke A, exercise the
 			// explicit default of lr-nat-add for both the /24 and the /8.
-			args := []string{"ovn-nbctl",
+			args := []string{
+				"ovn-nbctl",
 				"--", "--id=@port", "get", "Logical_Router_Port", router + "-" + externalSubnet,
 				"--", "--id=@snat", "create", "NAT", "type=snat", "external_ip=" + address[router], "logical_ip=" + source, "gateway_port=@port",
 			}
