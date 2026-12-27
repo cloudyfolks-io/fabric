@@ -124,8 +124,20 @@ func (c *Controller) serviceExternalPorts(svc *corev1.Service) ([]corev1.Service
 	}), nil
 }
 
-// The allocator has one worker. A live read includes the previous grant
-// even if the informer has not delivered its UpdateStatus yet.
+// The allocator has one worker. A new or edited sharer must see the
+// previous grant before it can take over the shared IPAM claim, even
+// when the informer has not delivered that UpdateStatus yet.
+func needsLiveServicePeers(svc *corev1.Service) bool {
+	shared := svc.Annotations[util.LoadBalancerSharedIPAnnotation] != ""
+	if len(serviceAddresses(svc)) == 0 {
+		return shared
+	}
+	previous := acceptedServiceListeners(svc)
+	// A user can drop the sharing key in the same edit that changes a
+	// listener. The old address can still be in use by another Service.
+	return shared && !previous.recorded || previous.String() != requestedServiceListeners(svc).String()
+}
+
 func (c *Controller) liveServicePeers(svc *corev1.Service) ([]*corev1.Service, error) {
 	services, err := c.config.KubeClient.CoreV1().Services(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
 	if err != nil {
@@ -138,6 +150,9 @@ func (c *Controller) liveServicePeers(svc *corev1.Service) ([]*corev1.Service, e
 			others = append(others, other)
 		}
 	}
+	slices.SortFunc(others, func(a, b *corev1.Service) int {
+		return strings.Compare(serviceOwnerOf(a).key, serviceOwnerOf(b).key)
+	})
 	return others, nil
 }
 
@@ -152,14 +167,6 @@ func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string) 
 	if len(current) == 0 && !shared {
 		return nil
 	}
-	others, err := c.liveServicePeers(svc)
-	if err != nil {
-		return err
-	}
-	if _, err := serviceAddressUsers(svc, others, ips); err != nil {
-		return err
-	}
-
 	// A legacy assignment can predate the current spec. Check actual owners
 	// before touching any row, then retire only this UID's obsolete records.
 	// Keep the old reservation until every release has succeeded.

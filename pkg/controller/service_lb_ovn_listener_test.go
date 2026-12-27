@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
@@ -148,17 +149,64 @@ func TestServiceSharedListenerMoveAndReuse(t *testing.T) {
 }
 
 func TestServiceSharedListenerAdmissionReadsLivePeers(t *testing.T) {
-	a, b := sharedListenerService("a", 80, listenerIP), sharedListenerService("b", 80)
-	f := newLbFixture(t, []*corev1.Service{a, b}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	// A would become the holder by name if the informer were trusted.
+	holder, joining := sharedListenerService("z", 80, listenerIP), sharedListenerService("a", 80)
+	f := newLbFixture(t, []*corev1.Service{holder, joining}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", serviceOwnerOf(holder).claimKey(), listenerIP)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	stale := a.DeepCopy()
+	stale := holder.DeepCopy()
 	stale.Spec.Ports[0].Port = 8080
 	require.NoError(t, indexer.Add(stale))
-	require.NoError(t, indexer.Add(b))
+	require.NoError(t, indexer.Add(joining))
 	f.c.servicesLister = corelisters.NewServiceLister(indexer)
-	require.ErrorContains(t, f.c.handleAddOrUpdateOvnLbSvc("default/b"), "default/a")
-	require.Empty(t, serviceAddresses(f.get("b")))
-	require.Equal(t, reasonOvnLbSvcPortConflict, f.reason("b"))
+	require.ErrorContains(t, f.c.handleAddOrUpdateOvnLbSvc("default/a"), "default/z")
+	require.Empty(t, serviceAddresses(f.get("a")))
+	require.Equal(t, reasonOvnLbSvcPortConflict, f.reason("a"))
+	require.Equal(t, []string{listenerIP}, f.held("pool", "z"))
+	require.Empty(t, f.held("pool", "a"))
+}
+
+func TestServiceSharedListenerEditDropsSharingKey(t *testing.T) {
+	first := sharedListenerService("a", 443, listenerIP)
+	peer := sharedListenerService("b", 80, listenerIP)
+	setOvnLbSvcAllocation(first, []string{listenerIP}, first.Generation)
+	allocation := meta.FindStatusCondition(first.Status.Conditions, ovnLbSvcAllocatedCondition)
+	allocation.Message += " on TCP/443"
+	delete(first.Annotations, util.LoadBalancerSharedIPAnnotation)
+	first.Spec.Ports[0].Port = 80
+	first.Generation++
+	f := newLbFixture(t, []*corev1.Service{first, peer}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", serviceOwnerOf(first).claimKey(), listenerIP)
+	// The peer has just received its grant and is absent from the cache.
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(first))
+	f.c.servicesLister = corelisters.NewServiceLister(indexer)
+	require.ErrorContains(t, f.c.handleAddOrUpdateOvnLbSvc("default/a"), "default/b")
+	require.Equal(t, "TCP/443", acceptedServiceListeners(f.get("a")).String())
+	require.Equal(t, []string{listenerIP}, f.held("pool", "a"))
+}
+
+func TestServiceSharedListenerReadsPeersOncePerGrant(t *testing.T) {
+	a, b := sharedListenerService("a", 80, listenerIP), sharedListenerService("b", 443)
+	f := newLbFixture(t, []*corev1.Service{a, b}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	client := f.c.config.KubeClient.(*fake.Clientset)
+	checkReads := func(want int) {
+		t.Helper()
+		client.ClearActions()
+		require.NoError(t, f.sync("b"))
+		lists := 0
+		for _, action := range client.Actions() {
+			if action.Matches("list", "services") {
+				lists++
+			}
+		}
+		require.Equal(t, want, lists)
+	}
+	checkReads(1)
+	checkReads(0)
+	f.editListener("b", 8443, corev1.ProtocolTCP)
+	checkReads(1)
+	checkReads(0)
 }
 
 func TestServiceSharedListenerUpgradeAndClass(t *testing.T) {

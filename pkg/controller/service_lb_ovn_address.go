@@ -148,6 +148,9 @@ func intersects(a, b []string) bool {
 }
 
 func (c *Controller) otherOvnLbServices(svc *corev1.Service) ([]*corev1.Service, error) {
+	if needsLiveServicePeers(svc) {
+		return c.liveServicePeers(svc)
+	}
 	claimed, err := c.claimedOvnLbServices()
 	if err != nil {
 		return nil, err
