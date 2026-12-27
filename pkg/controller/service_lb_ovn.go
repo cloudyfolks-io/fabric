@@ -131,11 +131,12 @@ func newOvnLbSvcRelease(svc *corev1.Service, defaultVpc string) *ovnLbSvcRelease
 	if vpc == "" {
 		vpc = defaultVpc
 	}
+	assigned, _ := serviceAssignment(svc)
 	return &ovnLbSvcRelease{
 		serviceOwner:    serviceOwnerOf(svc),
 		resourceVersion: svc.ResourceVersion,
 		vpc:             vpc,
-		addresses:       serviceAddresses(svc),
+		addresses:       assigned,
 		clusterIPs:      util.ServiceClusterIPs(*svc),
 		ports:           svc.Spec.Ports,
 	}
@@ -213,6 +214,12 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		return nil
 	}
 	klog.V(3).Infof("handle add/update ovn lb service %s", key)
+
+	if _, lost := serviceAssignment(svc); lost {
+		// Retire the old OVN records before giving up the address. Updating
+		// status queues a new reconcile with the remaining ingress entries.
+		return c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter), false)
+	}
 
 	network, err := c.serviceExternalNetwork(ctx, svc)
 	if err != nil {
@@ -453,7 +460,7 @@ func (c *Controller) setOvnLbSvcCondition(svc *corev1.Service, status metav1.Con
 // Change only Fabric's entries on a copy of the Service, before updating the
 // conditions that identify them. Passing no IPs withdraws the allocation.
 func setOvnLbSvcIngress(svc *corev1.Service, ips []string) {
-	current := serviceAddresses(svc)
+	current, _ := serviceAssignment(svc)
 	if slices.Equal(current, ips) {
 		return
 	}
@@ -506,8 +513,8 @@ func (c *Controller) handleDelOvnLbSvc(rel *ovnLbSvcRelease) error {
 	return c.withdrawOvnLbSvc(rel, false)
 }
 
-// A move keeps the reservation for the next reconcile. A deletion or a class
-// change gives it back. In either case only the original UID owns the records.
+// Only a move keeps the reservation for the next reconcile. Deletion,
+// a class change or loss of ingress gives it back to the pool.
 func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 	namespace, name, err := cache.SplitMetaNamespaceKey(rel.key)
 	if err != nil {
@@ -527,7 +534,10 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 		moving = false
 	} else {
 		if !moving && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
-			return nil
+			assigned, lost := serviceAssignment(svc)
+			if !lost || svc.ResourceVersion != rel.resourceVersion || !slices.Equal(assigned, rel.addresses) {
+				return nil
+			}
 		}
 		if moving && (svc.ResourceVersion != rel.resourceVersion || !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) ||
 			len(rel.addresses) == 0 || !slices.Equal(rel.addresses, serviceAddresses(svc))) {

@@ -94,35 +94,51 @@ func legacyServiceAllocation(message string) string {
 	return ""
 }
 
-// Other controllers may append or replace ingress entries while leaving our
-// conditions intact. Only addresses in both the assignment and ingress count.
-// A failed move changes Ready but leaves the successful assignment in place.
-func serviceAddresses(svc *corev1.Service) []string {
+// An assignment bound to this UID is also evidence for withdrawing a
+// frontend after another controller has replaced the ingress list. A
+// legacy Ready message alone cannot prove ownership of a missing address.
+func serviceAssignment(svc *corev1.Service) (ips []string, lost bool) {
 	condition := meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition)
 	if condition == nil {
 		condition = meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcReadyCondition)
 	}
 	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != reasonOvnLbSvcAllocated {
-		return nil
+		return nil, false
 	}
 	var assigned string
 	if condition.Type == ovnLbSvcAllocatedCondition {
 		var ok bool
 		if assigned, ok = strings.CutPrefix(condition.Message, serviceAllocationPrefix(svc)); !ok || svc.UID == "" {
-			return nil
+			return nil, false
 		}
+		assigned, _, _ = strings.Cut(assigned, " on ")
 	} else {
 		assigned = legacyServiceAllocation(condition.Message)
 	}
 	ingress := ingressIPs(svc)
-	var ips []string
 	for ip := range strings.SplitSeq(assigned, ",") {
 		if ip != strings.TrimSpace(ip) || canonicalIP(ip) == "" {
-			return nil
+			return nil, false
 		}
-		if containsServiceIP(ingress, ip) && !containsServiceIP(ips, ip) {
+		if !containsServiceIP(ingress, ip) {
+			if condition.Type != ovnLbSvcAllocatedCondition {
+				return nil, false
+			}
+			lost = true
+		}
+		if !containsServiceIP(ips, ip) {
 			ips = append(ips, ip)
 		}
+	}
+	return ips, lost
+}
+
+// IPAM holds both families under one key. Never serve part of a missing
+// assignment. A refused move still has its entire old assignment.
+func serviceAddresses(svc *corev1.Service) []string {
+	ips, lost := serviceAssignment(svc)
+	if lost {
+		return nil
 	}
 	return ips
 }
@@ -331,7 +347,11 @@ func restoreServiceClaims(ctx context.Context, reader client.Reader) ([]netapi.C
 		return nil, fmt.Errorf("list services: %w", err)
 	}
 	served := slices.DeleteFunc(services.Items, func(svc corev1.Service) bool {
-		return !isOvnLbSvc(&svc, true) || len(serviceAddresses(&svc)) == 0
+		if !isOvnLbSvc(&svc, true) && meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition) == nil {
+			return true
+		}
+		ips, _ := serviceAssignment(&svc)
+		return len(ips) == 0
 	})
 	if len(served) == 0 {
 		return nil, nil
@@ -350,7 +370,9 @@ func restoreServiceClaims(ctx context.Context, reader client.Reader) ([]netapi.C
 	var claims []netapi.Claim
 	taken := map[string]bool{}
 	for _, svc := range served {
-		current := serviceAddresses(&svc)
+		// Reserve a lost assignment until its UID's old OVN records are gone.
+		// The new ingress of another controller never enters this list.
+		current, _ := serviceAssignment(&svc)
 		i := slices.IndexFunc(networks, func(n *netv1.ExternalNetwork) bool {
 			return n.Status.OVNName != "" && networkContains(n, current)
 		})

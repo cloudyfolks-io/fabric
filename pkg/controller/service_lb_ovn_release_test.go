@@ -232,6 +232,9 @@ func TestServiceAllocationWithConcurrentForeignIngress(t *testing.T) {
 			require.NotNil(t, meta.FindStatusCondition(allocated.Status.Conditions, ovnLbSvcAllocatedCondition))
 			rel := newOvnLbSvcRelease(allocated, util.DefaultVpc)
 			require.Equal(t, []string{native}, rel.addresses)
+			if replaced {
+				f.expectServiceFrontends(allocated, cluster, native)
+			}
 
 			// A second controller preserves the old conditions but writes its own
 			// ingress before the next reconcile and before the queued withdrawal.
@@ -248,6 +251,15 @@ func TestServiceAllocationWithConcurrentForeignIngress(t *testing.T) {
 			var want []netapi.Claim
 			frontends := []string{cluster}
 			if replaced {
+				// The old address was already serving traffic. Stop serving it
+				// before dropping its reservation, even with no class change.
+				f.fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", native+":80", rel.key, string(rel.uid)).Return(false, errors.New("OVN unavailable"))
+				require.ErrorContains(t, f.sync("web"), "OVN unavailable")
+				require.Equal(t, []string{native}, f.held("pool", "web"))
+				f.fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", native+":80", rel.key, string(rel.uid)).Return(true, nil)
+				require.NoError(t, f.sync("web"))
+				require.Empty(t, f.held("pool", "web"))
+				require.Empty(t, f.get("web").Annotations[util.RouterLBRuleVipsAnnotation])
 				require.ErrorContains(t, f.sync("web"), "ingress")
 			} else {
 				require.NoError(t, f.sync("web"))
@@ -272,4 +284,51 @@ func TestServiceAllocationWithConcurrentForeignIngress(t *testing.T) {
 			require.Empty(t, f.held("pool", "web"))
 		})
 	}
+}
+
+func TestServiceLostIngressKeepsItsReservationUntilWithdrawal(t *testing.T) {
+	const old, foreign = "192.0.2.10", "192.0.2.20"
+	network := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	svc := servedService("web", 80, map[string]string{
+		util.VpcAnnotation: util.DefaultVpc, util.RouterLBRuleVipsAnnotation: old,
+	}, old)
+	setOvnLbSvcAllocation(svc, []string{old}, svc.Generation)
+	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: foreign}}
+	require.Empty(t, serviceAddresses(svc))
+	owner := serviceOwnerOf(svc)
+	claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, network, svc))
+	require.NoError(t, err)
+	require.Equal(t, []netapi.Claim{{Pool: "pool", Key: owner.claimKey(), Addresses: []string{old}}}, claims)
+
+	// A delete event may arrive before the first reconcile after a restart.
+	// Its final snapshot has no ingress entry that names the old address.
+	f := newLbFixture(t, nil, network)
+	f.hold("pool", owner.claimKey(), old)
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "tcp"}}
+	require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Update(vpc))
+	rel := newOvnLbSvcRelease(svc, util.DefaultVpc)
+	require.Equal(t, []string{old}, rel.addresses)
+	f.fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", old+":80", owner.key, string(owner.uid)).Return(true, nil)
+	require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+	_, held := f.addresses.Held("pool", owner.claimKey())
+	require.False(t, held)
+}
+
+func TestServicePartialIngressCannotRecreateTheMissingFamily(t *testing.T) {
+	const v4, v6, foreign = "192.0.2.10", "2001:db8::10", "2001:db8::20"
+	network := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	network.Spec.CIDRs = append(network.Spec.CIDRs, "2001:db8::/64")
+	svc := servedService("web", 80, map[string]string{util.RouterLBRuleVipsAnnotation: v4 + "," + v6}, v4, v6)
+	setOvnLbSvcAllocation(svc, []string{v4, v6}, svc.Generation)
+	svc.Status.LoadBalancer.Ingress[1].IP = foreign
+	require.Empty(t, serviceAddresses(svc))
+	claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, network, svc))
+	require.NoError(t, err)
+	require.Equal(t, []netapi.Claim{{Pool: "pool", Key: serviceOwnerOf(svc).claimKey(), Addresses: []string{v4, v6}}}, claims)
+	f := newLbFixture(t, []*corev1.Service{svc}, network)
+	f.hold("pool", serviceOwnerOf(svc).claimKey(), v4, v6)
+	require.NoError(t, f.sync("web"))
+	require.Empty(t, f.held("pool", "web"))
+	require.Equal(t, []string{foreign}, ingressIPs(f.get("web")))
+	require.False(t, hasOvnLbSvcStatus(f.get("web")))
 }
