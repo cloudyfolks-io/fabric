@@ -582,7 +582,7 @@ func TestServiceBorrowerWithdrawsDespiteOtherPoolReservation(t *testing.T) {
 	f.c.OVNNbClient = ovn
 	ovn.EXPECT().ListLoadBalancers(gomock.Any()).Return([]ovnnb.LoadBalancer{row}, nil).Times(2)
 	// A is still using the borrowed IP. No live peer is left on pending.
-	ovn.EXPECT().LoadBalancerReleaseVip(row.Name, pending+":80", "default/gone", "old-uid").Return(true, nil).MinTimes(1).MaxTimes(2)
+	ovn.EXPECT().LoadBalancerReleaseVip(row.Name, pending+":80", "default/gone", "old-uid").Return(true, nil).MaxTimes(2).MinTimes(1)
 	ovn.EXPECT().LoadBalancerReleaseVip(row.Name, listenerIP+":443", rel.key, string(rel.uid)).Return(false, errors.New("withdrawal failed"))
 	require.ErrorContains(t, f.c.handleDelOvnLbSvc(rel), "withdrawal failed")
 	require.True(t, hasOvnLbSvcReservation(f.get("b")))
@@ -619,7 +619,7 @@ func TestServiceSharedFinalReleaseRetiresDeletedPeer(t *testing.T) {
 	f.c.OVNNbClient = ovn
 	ovn.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":80", rel.key, string(rel.uid)).Return(true, nil).Times(2)
 	// The first sweep may encounter the peer's error before this stale row.
-	ovn.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":8081", rel.key, string(rel.uid)).Return(true, nil).MinTimes(1).MaxTimes(2)
+	ovn.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":8081", rel.key, string(rel.uid)).Return(true, nil).MaxTimes(2).MinTimes(1)
 	ovn.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
 		require.True(t, filter(&row))
 		return []ovnnb.LoadBalancer{row}, nil
