@@ -181,13 +181,13 @@ func (c *Controller) retireRemovedServiceListeners(svc *corev1.Service) error {
 	return nil
 }
 
-func (c *Controller) releaseRecordedServiceAddresses(svc *corev1.Service, ips []string) error {
+func (c *Controller) releaseRecordedServiceAddresses(svc *corev1.Service, ips []string, keepRows ...string) error {
 	if len(ips) == 0 {
 		return nil
 	}
 	return c.releaseServiceFrontends(nil, nil, &ovnLbSvcRelease{
 		serviceOwner: serviceOwnerOf(svc), addresses: ips, unknownPorts: true,
-	})
+	}, keepRows...)
 }
 
 // The allocator has one worker. A new or edited sharer must see the
@@ -226,8 +226,7 @@ func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string, 
 	previous := acceptedServiceListeners(svc)
 	requested := requestedServiceListeners(svc)
 	shared := svc.Annotations[util.LoadBalancerSharedIPAnnotation] != ""
-	moved := previous.vpc != "" && previous.vpc != vpcName
-	if !moved && slices.Equal(current, ips) && (previous.recorded || !shared) && previous.String() == requested.String() {
+	if previous.vpc == vpcName && previous.recorded && slices.Equal(current, ips) && previous.String() == requested.String() {
 		return nil
 	}
 	if len(current) == 0 && !shared {
@@ -275,9 +274,13 @@ func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string, 
 			}
 		}
 	}
-	if moved {
-		// Do not carry forwarding to the old VPC across the new grant.
-		return c.releaseRecordedServiceAddresses(svc, current)
+	if previous.vpc != vpcName {
+		// Legacy grants did not record their router. Retire this UID's
+		// records on every other router before publishing the new grant.
+		// The rows of the resolved VPC have already been checked above.
+		if err := c.releaseRecordedServiceAddresses(svc, current, vpcLoadBalancerNames(vpc)...); err != nil {
+			return err
+		}
 	}
 	for _, old := range obsolete {
 		if _, err := c.OVNNbClient.LoadBalancerReleaseVip(old.lb, old.socket, owner.key, string(owner.uid)); err != nil {

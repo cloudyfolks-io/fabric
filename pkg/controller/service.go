@@ -377,8 +377,11 @@ func (l serviceListeners) vips(ips []string, vpc string) []serviceVIP {
 func (c *Controller) activeServiceVIPs(services []*v1.Service) map[serviceVIP]struct{} {
 	active := make(map[serviceVIP]struct{})
 	for _, svc := range services {
+		// A stale annotation on a former borrower cannot keep an OVN
+		// record alive when the endpoint writer no longer serves it.
+		frontends, _, _ := c.serviceFrontendIPs(svc)
 		for _, vpc := range serviceVIPScopes(svc) {
-			vips := serviceVIPs(svc, vpc)
+			vips := requestedServiceListeners(svc).vips(frontends, vpc)
 			if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 				vips = requestedServiceListeners(svc).vips(util.ServiceClusterIPs(*svc), vpc)
 				accepted := acceptedServiceListeners(svc)

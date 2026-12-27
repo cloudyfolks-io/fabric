@@ -129,6 +129,34 @@ func TestClaimSharedKeepsBothFamiliesUntilTheLastRelease(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestReservationsByExactServiceKeyAndPool(t *testing.T) {
+	const key, replacement = "Service/default/web/old", "Service/default/web/new"
+	i := newIPAM(t)
+	require.NoError(t, i.AddOrUpdateSubnet("dual", "198.51.100.0/29,2001:db8::/125", "198.51.100.1,2001:db8::1", nil))
+	a := New(i)
+	for _, claim := range []netapi.Claim{
+		{Pool: pool, Key: key, Addresses: []string{"203.0.113.2"}},
+		{Pool: "dual", Key: key, Addresses: []string{"198.51.100.3", "2001:db8::3"}},
+		{Pool: pool, Key: key + "/next", Addresses: []string{"203.0.113.4"}},
+		{Pool: pool, Key: replacement, Addresses: []string{"203.0.113.5"}},
+	} {
+		_, err := a.Claim(t.Context(), claim)
+		require.NoError(t, err)
+	}
+	held := a.Reservations(key)
+	require.Equal(t, map[string][]string{
+		pool:   {"203.0.113.2"},
+		"dual": {"198.51.100.3", "2001:db8::3"},
+	}, held)
+	held[pool][0] = "203.0.113.6"
+	require.Equal(t, []string{"203.0.113.2"}, a.Reservations(key)[pool])
+	a.Release(pool, key)
+	a.Release("dual", key)
+	require.Empty(t, a.Reservations(key))
+	require.Equal(t, []string{"203.0.113.4"}, a.Reservations(key + "/next")[pool])
+	require.Equal(t, []string{"203.0.113.5"}, a.Reservations(replacement)[pool])
+}
+
 // inStatus is a restorer for one object that holds one address in its status.
 func inStatus(key, address string) netapi.Restorer {
 	return func(context.Context, client.Reader) ([]netapi.Claim, error) {

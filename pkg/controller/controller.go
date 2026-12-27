@@ -110,7 +110,7 @@ type Controller struct {
 	delOvnLbSvcQueue         workqueue.TypedRateLimitingInterface[*ovnLbSvcRelease]
 	externalNetworks         ctrlclient.Reader
 	serviceAddressClaims     addresses.Claims
-	serviceClaimMutex        sync.Mutex
+	serviceClaimMutex        sync.RWMutex
 
 	subnetsLister           fabriclister.SubnetLister
 	subnetSynced            cache.InformerSynced

@@ -40,6 +40,7 @@ func Replaces(replaced func(holder string) bool, reader client.Reader, restorers
 type Claims interface {
 	netapi.Addresses
 	ClaimShared(holders []string, successor netapi.Claim) error
+	Reservations(key string) map[string][]string
 }
 
 // New returns the Addresses over the IPAM.
@@ -53,6 +54,20 @@ func New(i *ipam.IPAM, options ...Option) Claims {
 
 func (a *addresses) Claim(ctx context.Context, c netapi.Claim) (netapi.Claim, error) {
 	return a.claim(c, func(address string) (bool, error) { return a.recorded(ctx, c, address) })
+}
+
+// Reservations returns a snapshot by pool for the exact IPAM key. A
+// Service's replacement and its pending move have different keys.
+func (a *addresses) Reservations(key string) map[string][]string {
+	held := make(map[string][]string)
+	for _, entry := range a.ipam.GetPodAddress(key) {
+		// A dual-stack subnet can report a nil address for a missing family.
+		if ip, err := netip.ParseAddr(entry.IP); err == nil {
+			pool := entry.Subnet.Name
+			held[pool] = append(held[pool], ip.Unmap().String())
+		}
+	}
+	return held
 }
 
 // ClaimShared reserves the successor's assigned addresses before the caller

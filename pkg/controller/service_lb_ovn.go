@@ -571,13 +571,18 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	}
 	klog.Infof("release ovn lb service %s (%s)", rel.key, rel.uid)
 
+	networks, err := addressNetworks(ctx, c.externalNetworks)
+	if err != nil {
+		return err
+	}
+	var held map[string][]string
+	if gone || replaced {
+		held = c.serviceAddressClaims.Reservations(rel.claimKey())
+		rel = rel.withReservations(networks, held)
+	}
 	remaining, err := c.remainingOvnLbSvcClaimants(ctx, rel)
 	if err != nil {
 		klog.Error(err)
-		return err
-	}
-	networks, err := addressNetworks(ctx, c.externalNetworks)
-	if err != nil {
 		return err
 	}
 
@@ -613,10 +618,8 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 		klog.Error(err)
 		return err
 	}
-	if len(remaining) == 0 && len(rel.addresses) != 0 {
-		if err = c.releaseDeletedServicePeers(ctx, rel); err != nil {
-			return err
-		}
+	if err = c.releaseDeletedServiceRecords(ctx, rel, gone || replaced, len(remaining) == 0); err != nil {
+		return err
 	}
 
 	// Detachment excludes a Service by name, which would also exclude its replacement.
@@ -628,7 +631,7 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	}
 
 	if len(remaining) != 0 {
-		if err = c.retainServiceAddresses(networks, rel, remaining); err != nil {
+		if err = c.retainServiceAddresses(networks, rel, remaining, held); err != nil {
 			return err
 		}
 	}
@@ -653,11 +656,14 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	return nil
 }
 
-// Two sharing Services can both be absent from the API before the first
-// delete reaches this worker. Retire a peer's stale OVN record, just as
-// startup GC would, before returning the address to the pool. Never remove
-// the records of a live Service, including a legacy RouterLBRule frontend.
-func (c *Controller) releaseDeletedServicePeers(ctx context.Context, rel *ovnLbSvcRelease) error {
+// A tombstone may predate a port change, or a ClusterIP may be on a
+// different router from the external grant after a refused move. Once the
+// UID is gone all of its records can be retired. On the last shared release,
+// check for peers that disappeared before either deletion was processed.
+func (c *Controller) releaseDeletedServiceRecords(ctx context.Context, rel *ovnLbSvcRelease, deleted, last bool) error {
+	if !deleted && (!last || len(rel.addresses) == 0) {
+		return nil
+	}
 	rows, err := c.OVNNbClient.ListLoadBalancers(c.isEngineLoadBalancer)
 	if err != nil {
 		return err
@@ -665,23 +671,27 @@ func (c *Controller) releaseDeletedServicePeers(ctx context.Context, rel *ovnLbS
 	for i := range rows {
 		for socket, owners := range ovs.LoadBalancerVipOwners(&rows[i]) {
 			ip, _, err := net.SplitHostPort(socket)
-			if err != nil || !containsServiceIP(rel.addresses, ip) {
-				continue
-			}
+			checkPeers := last && err == nil && containsServiceIP(rel.addresses, ip)
 			for _, peer := range owners {
 				if peer.Owner == rel.key && peer.UID == string(rel.uid) {
-					continue
-				}
-				namespace, name, err := cache.SplitMetaNamespaceKey(peer.Owner)
-				if err != nil || namespace == "" || name == "" {
-					continue
-				}
-				live, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
-				if err != nil && !k8serrors.IsNotFound(err) {
-					return err
-				}
-				if err == nil && string(live.UID) == peer.UID {
-					continue
+					if !deleted {
+						continue
+					}
+				} else {
+					if !checkPeers {
+						continue
+					}
+					namespace, name, err := cache.SplitMetaNamespaceKey(peer.Owner)
+					if err != nil || namespace == "" || name == "" {
+						continue
+					}
+					live, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+					if err != nil && !k8serrors.IsNotFound(err) {
+						return err
+					}
+					if err == nil && string(live.UID) == peer.UID {
+						continue
+					}
 				}
 				if _, err = c.OVNNbClient.LoadBalancerReleaseVip(rows[i].Name, socket, peer.Owner, peer.UID); err != nil && !k8serrors.IsNotFound(err) {
 					return err

@@ -119,7 +119,7 @@ func (c *Controller) attachVpcLBsToRouter(vpcName string) error {
 // A legacy assignment can predate an edit to the Service ports. In that case
 // the recorded owner on the original IP identifies the listener to withdraw.
 // The OVN client rechecks the UID at the time of each release.
-func (c *Controller) releaseServiceFrontends(lbNames set.Set[string], vips []string, rel *ovnLbSvcRelease) error {
+func (c *Controller) releaseServiceFrontends(lbNames set.Set[string], vips []string, rel *ovnLbSvcRelease, keepRows ...string) error {
 	if (len(vips) == 0 && !rel.unknownPorts) || rel.key == "" || rel.uid == "" {
 		return nil
 	}
@@ -132,7 +132,7 @@ func (c *Controller) releaseServiceFrontends(lbNames set.Set[string], vips []str
 	}
 	if lbNames == nil || rel.unknownPorts {
 		lbs, err := c.OVNNbClient.ListLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
-			return len(lb.ExternalIDs) != 0
+			return len(lb.ExternalIDs) != 0 && !slices.Contains(keepRows, lb.Name)
 		})
 		if err != nil {
 			return err

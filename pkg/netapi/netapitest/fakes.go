@@ -203,6 +203,19 @@ func (a *Addresses) Held(pool, key string) (netapi.Claim, bool) {
 	return c, ok
 }
 
+// Reservations returns a detached snapshot of all claims for an exact key.
+func (a *Addresses) Reservations(key string) map[string][]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	held := make(map[string][]string)
+	for _, claim := range a.claims {
+		if claim.Key == key {
+			held[claim.Pool] = slices.Clone(claim.Addresses)
+		}
+	}
+	return held
+}
+
 // RouterPorts records which routers exist and where they attach.
 type RouterPorts struct {
 	failure

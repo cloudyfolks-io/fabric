@@ -370,27 +370,59 @@ func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Se
 	return err
 }
 
-// Reserve the surviving assignment before clearing the departing Service's
-// status. A failed transfer leaves the old claim in place for a retry.
-func (c *Controller) retainServiceAddresses(networks []*netv1.ExternalNetwork, rel *ovnLbSvcRelease, remaining []*corev1.Service) error {
-	assigned, _ := serviceAssignment(remaining[0])
-	// A just-published borrower may sort first while a different live
-	// Service still holds the reservation. Only transfer identical claims.
-	holders := []string{rel.claimKey()}
-	for _, peer := range remaining[1:] {
-		ips, _ := serviceAssignment(peer)
-		if sameServiceIPs(ips, assigned) {
-			holders = append(holders, serviceOwnerOf(peer).claimKey())
+// A deletion tombstone can predate a grant, a move or a shared handoff.
+// Prefer the actual reservations of the departing UID. Work on a private
+// copy so a retry always starts from the original watch event.
+func (rel ovnLbSvcRelease) withReservations(networks []*netv1.ExternalNetwork, held map[string][]string) *ovnLbSvcRelease {
+	rel.clusterIPs = slices.Clone(rel.clusterIPs)
+	rel.ports = slices.Clone(rel.ports)
+	var current []string
+	for _, network := range networks {
+		if ips := held[network.Status.OVNName]; len(ips) != 0 {
+			current = mergeServiceIPs(current, ips)
 		}
 	}
+	if len(current) == 0 {
+		current = slices.Clone(rel.addresses)
+	}
+	rel.addresses = current
+	return &rel
+}
+
+// Reserve the surviving assignment before clearing the departing Service's
+// status. A failed transfer leaves the old claim in place for a retry.
+func (c *Controller) retainServiceAddresses(networks []*netv1.ExternalNetwork, rel *ovnLbSvcRelease, remaining []*corev1.Service, held map[string][]string) error {
 	for _, network := range networks {
 		pool := network.Status.OVNName
-		if pool == "" || !networkContains(network, rel.addresses) {
+		if pool == "" {
 			continue
 		}
-		claim := netapi.Claim{Pool: pool, Key: serviceOwnerOf(remaining[0]).claimKey(), Addresses: assigned}
+		current := rel.addresses
+		if len(held) != 0 {
+			current = held[pool]
+		} else if !networkContains(network, current) {
+			continue
+		}
+		// The first live borrower may have published more recently than the
+		// current holder. Only transfer identical assignments within this pool.
+		holders := []string{rel.claimKey()}
+		claim := netapi.Claim{Pool: pool}
+		for _, peer := range remaining {
+			ips, _ := serviceAssignment(peer)
+			if !intersects(current, ips) {
+				continue
+			}
+			if claim.Key == "" {
+				claim.Key, claim.Addresses = serviceOwnerOf(peer).claimKey(), ips
+			} else if sameServiceIPs(ips, claim.Addresses) {
+				holders = append(holders, serviceOwnerOf(peer).claimKey())
+			}
+		}
+		if claim.Key == "" {
+			continue
+		}
 		if err := c.serviceAddressClaims.ClaimShared(holders, claim); err != nil {
-			return fmt.Errorf("keep %s claimed: %w", strings.Join(assigned, ","), err)
+			return fmt.Errorf("keep %s claimed: %w", strings.Join(claim.Addresses, ","), err)
 		}
 		for _, holder := range holders[1:] {
 			c.serviceAddressClaims.Release(pool, holder)

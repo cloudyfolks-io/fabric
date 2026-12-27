@@ -127,6 +127,15 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		klog.Error(err)
 		return err
 	}
+	// A different Service's deletion can retire this UID's last listener
+	// and free the shared address. Keep the live read and all external OVN
+	// writes on the same side of that withdrawal. Take the Service key
+	// first, as the allocator does, and the health-check subnet lock last.
+	if c.ovnLbSvcEnabled() && (cachedService.Spec.Type == v1.ServiceTypeLoadBalancer ||
+		cachedService.Spec.ClusterIP == v1.ClusterIPNone || len(cachedService.Status.LoadBalancer.Ingress) != 0) {
+		c.serviceClaimMutex.RLock()
+		defer c.serviceClaimMutex.RUnlock()
+	}
 	ctx := context.Background()
 	svc, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
