@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -157,4 +159,98 @@ func TestServiceLegacyRuleRequiresItsOwnFrontendRecord(t *testing.T) {
 	}}
 	f.fc.mockOvnClient.EXPECT().GetLoadBalancer("tcp", true).Return(row, nil).AnyTimes()
 	f.expectServiceFrontends(svc, "192.0.2.10")
+}
+
+func TestServiceForeignIngressNeverBecomesAnAllocation(t *testing.T) {
+	const cluster, foreign = "10.96.0.10", "192.0.2.20"
+	network := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	network.Spec.ExcludeIPs = []string{foreign}
+	for _, tc := range []struct {
+		name, pool, request, reason, wantError string
+	}{
+		{"missing pool", "missing", "", reasonOvnLbSvcNetworkSelectionFailed, ""},
+		{"excluded request", "", foreign, reasonOvnLbSvcAllocationFailed, foreign},
+		{"existing foreign ingress", "", "", reasonOvnLbSvcAllocationFailed, "ingress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := servedService("web", 80, map[string]string{
+				util.VpcAnnotation: util.DefaultVpc, util.ServiceHealthCheck: "false",
+				util.LoadBalancerPoolAnnotation: tc.pool, util.LoadBalancerIPsAnnotation: tc.request,
+				util.RouterLBRuleVipsAnnotation: foreign,
+			})
+			svc.Spec.ClusterIP, svc.Spec.LoadBalancerClass = cluster, nil
+			svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: foreign}, {Hostname: "lb.example.com"}}
+			svc.Status.Conditions = []metav1.Condition{{Type: "example.com/Ready", Status: metav1.ConditionTrue, Reason: "Ready"}}
+			f := newLbFixture(t, []*corev1.Service{svc}, network)
+			f.c.config.DefaultLoadBalancerClass, f.c.config.EnableOVNLBPreferLocal = true, true
+			f.addresses.Add("pool", "192.0.2.10")
+
+			// A second pass sees the diagnostic written by the first one.
+			for range 2 {
+				err := f.sync("web")
+				if tc.wantError == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
+				}
+			}
+			got := f.get("web")
+			require.Equal(t, tc.reason, f.reason("web"))
+			require.Nil(t, meta.FindStatusCondition(got.Status.Conditions, ovnLbSvcAllocatedCondition))
+			require.Empty(t, serviceAddresses(got))
+			require.Empty(t, f.held("pool", "web"))
+			require.Empty(t, f.held("pool", "web/next"))
+			require.Equal(t, svc.Status.LoadBalancer, got.Status.LoadBalancer)
+			claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, network, got))
+			require.NoError(t, err)
+			require.Empty(t, claims)
+			// No VIP or external traffic policy write for the foreign address.
+			f.expectServiceFrontends(got, cluster)
+
+			rel := newOvnLbSvcRelease(got, util.DefaultVpc)
+			require.Empty(t, rel.addresses)
+			got.Spec.LoadBalancerClass = new("other.example/lb")
+			_, err = f.c.config.KubeClient.CoreV1().Services(got.Namespace).Update(t.Context(), got, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+			require.Equal(t, svc.Status, f.get("web").Status)
+			require.Equal(t, svc.Annotations, f.get("web").Annotations)
+		})
+	}
+}
+
+func TestServiceLegacyAllocationSurvivesRefusedMove(t *testing.T) {
+	const cluster, assigned, excluded = "10.96.0.10", "192.0.2.10", "192.0.2.20"
+	network := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	network.Spec.ExcludeIPs = []string{assigned, excluded}
+	for _, source := range []string{"pool services-plane", "external network public"} {
+		t.Run(source, func(t *testing.T) {
+			svc := servedService("web", 80, map[string]string{
+				util.VpcAnnotation: util.DefaultVpc, util.ServiceHealthCheck: "false",
+				util.LoadBalancerIPsAnnotation: excluded, util.RouterLBRuleVipsAnnotation: excluded,
+			}, assigned)
+			svc.Spec.ClusterIP, svc.Generation = cluster, 3
+			svc.Status.Conditions[0].ObservedGeneration = 2
+			svc.Status.Conditions[0].Message = "assigned " + assigned + " from " + source
+			want := []netapi.Claim{{Pool: "pool", Key: serviceOwnerOf(svc).claimKey(), Addresses: []string{assigned}}}
+			claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, network, svc))
+			require.NoError(t, err)
+			require.Equal(t, want, claims)
+			f := newLbFixture(t, []*corev1.Service{svc}, network)
+			f.hold("pool", want[0].Key, assigned)
+			for range 2 {
+				require.ErrorContains(t, f.sync("web"), excluded)
+			}
+			got := f.get("web")
+			require.Equal(t, reasonOvnLbSvcAllocationFailed, f.reason("web"))
+			allocation := meta.FindStatusCondition(got.Status.Conditions, ovnLbSvcAllocatedCondition)
+			require.NotNil(t, allocation)
+			require.Equal(t, int64(2), allocation.ObservedGeneration)
+			require.Equal(t, want[0].Addresses, f.held("pool", "web"))
+			claims, err = restoreServiceClaims(t.Context(), externalNetworkClient(t, network, got))
+			require.NoError(t, err)
+			require.Equal(t, want, claims)
+			f.expectServiceFrontends(got, cluster, assigned)
+		})
+	}
 }

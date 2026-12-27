@@ -137,7 +137,7 @@ func (c *Controller) serviceExternalNetwork(ctx context.Context, svc *corev1.Ser
 	permitted := func(network *netv1.ExternalNetwork) (bool, error) {
 		return netapi.Permitted(ctx, c.externalNetworks, "", network.Spec.AllowedNamespaces, svc.Namespace)
 	}
-	current := ingressIPs(svc)
+	current := serviceAddresses(svc)
 	if name := svc.Annotations[util.LoadBalancerPoolAnnotation]; name != "" {
 		i := slices.IndexFunc(networks, func(n *netv1.ExternalNetwork) bool { return n.Name == name })
 		if i < 0 {
@@ -186,9 +186,7 @@ func (c *Controller) serviceExternalNetwork(ctx context.Context, svc *corev1.Ser
 				return network, nil
 			}
 		}
-		if servedByOvnLb(svc) {
-			return nil, noServiceNetwork(netv1.ReasonRefNotFound, "no external network that permits namespace %s holds %s", svc.Namespace, strings.Join(current, ","))
-		}
+		return nil, noServiceNetwork(netv1.ReasonRefNotFound, "no external network that permits namespace %s holds %s", svc.Namespace, strings.Join(current, ","))
 	}
 	if len(selecting) != 0 {
 		return selecting[0], nil

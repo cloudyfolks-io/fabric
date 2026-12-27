@@ -30,7 +30,8 @@ import (
 )
 
 const (
-	ovnLbSvcReadyCondition = "fabric.cloudyfolks.io/LoadBalancerReady"
+	ovnLbSvcReadyCondition     = "fabric.cloudyfolks.io/LoadBalancerReady"
+	ovnLbSvcAllocatedCondition = "fabric.cloudyfolks.io/LoadBalancerAllocated"
 
 	reasonOvnLbSvcAllocated               = "Allocated"
 	reasonOvnLbSvcAllocationFailed        = "AllocationFailed"
@@ -47,7 +48,6 @@ type ovnLbSvcRelease struct {
 	resourceVersion string
 	vpc             string
 	addresses       []string
-	vips            []string
 	clusterIPs      []string
 	ports           []corev1.ServicePort
 }
@@ -131,15 +131,11 @@ func newOvnLbSvcRelease(svc *corev1.Service, defaultVpc string) *ovnLbSvcRelease
 	if vpc == "" {
 		vpc = defaultVpc
 	}
-	// A legacy annotation can locate an old UID's OVN record for withdrawal.
-	// Never use it to create or transfer an IPAM claim.
-	vips := mergeServiceIPs(splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation]), ingressIPs(svc))
 	return &ovnLbSvcRelease{
 		serviceOwner:    serviceOwnerOf(svc),
 		resourceVersion: svc.ResourceVersion,
 		vpc:             vpc,
 		addresses:       serviceAddresses(svc),
-		vips:            vips,
 		clusterIPs:      util.ServiceClusterIPs(*svc),
 		ports:           svc.Spec.Ports,
 	}
@@ -193,7 +189,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	if err != nil {
 		return err
 	}
-	if !isOvnLbSvc(cached, c.config.DefaultLoadBalancerClass) && !servedByOvnLb(cached) {
+	if !isOvnLbSvc(cached, c.config.DefaultLoadBalancerClass) && !hasOvnLbSvcStatus(cached) {
 		return nil
 	}
 	ctx := context.Background()
@@ -210,7 +206,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		return nil
 	}
 	if !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
-		if servedByOvnLb(svc) {
+		if hasOvnLbSvcStatus(svc) {
 			klog.Infof("service %s lost its ovn loadbalancer claim, releasing", key)
 			return c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter), false)
 		}
@@ -271,7 +267,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	}
 	requested := slices.DeleteFunc([]string{requestedV4, requestedV6}, func(ip string) bool { return ip == "" })
 
-	current := ingressIPs(svc)
+	current := serviceAddresses(svc)
 	moved := slices.ContainsFunc(requested, func(ip string) bool { return !containsServiceIP(current, ip) })
 	if len(current) != 0 && (moved || !networkContains(network, current)) {
 		// the old address goes only when the next one can be had
@@ -304,7 +300,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 
 	// Publish the allocation before mirroring it. Use the version returned by
 	// UpdateStatus so a concurrent edit or replacement cannot receive this patch.
-	allocated := !slices.Equal(serviceAddresses(svc), lbIPs)
+	allocated := !slices.Equal(current, lbIPs)
 	if svc, err = c.updateOvnLbSvcStatus(svc, lbIPs, network.Name); err != nil {
 		return err
 	}
@@ -419,8 +415,26 @@ func (c *Controller) claimedOvnLbServices() ([]*corev1.Service, error) {
 	return claimed, nil
 }
 
+func setOvnLbSvcAllocation(svc *corev1.Service, ips []string, generation int64) {
+	meta.SetStatusCondition(&svc.Status.Conditions, metav1.Condition{
+		Type:               ovnLbSvcAllocatedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             reasonOvnLbSvcAllocated,
+		Message:            serviceAllocationPrefix(svc) + strings.Join(ips, ","),
+		ObservedGeneration: generation,
+	})
+}
+
 func (c *Controller) setOvnLbSvcCondition(svc *corev1.Service, status metav1.ConditionStatus, reason, message string) {
 	newSvc := svc.DeepCopy()
+	// Migrate a legacy assignment in the same write that replaces its only
+	// evidence with a diagnostic. A refusal never establishes a new claim.
+	if meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition) == nil {
+		if ips := serviceAddresses(svc); len(ips) != 0 {
+			ready := meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcReadyCondition)
+			setOvnLbSvcAllocation(newSvc, ips, ready.ObservedGeneration)
+		}
+	}
 	meta.SetStatusCondition(&newSvc.Status.Conditions, metav1.Condition{
 		Type:               ovnLbSvcReadyCondition,
 		Status:             status,
@@ -436,13 +450,26 @@ func (c *Controller) setOvnLbSvcCondition(svc *corev1.Service, status metav1.Con
 	}
 }
 
-func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network string) (*corev1.Service, error) {
-	newSvc := svc.DeepCopy()
-	ingress := make([]corev1.LoadBalancerIngress, 0, len(lbIPs))
-	for _, ip := range lbIPs {
+// Change only Fabric's entries on a copy of the Service, before updating the
+// conditions that identify them. Passing no IPs withdraws the allocation.
+func setOvnLbSvcIngress(svc *corev1.Service, ips []string) {
+	current := serviceAddresses(svc)
+	if slices.Equal(current, ips) {
+		return
+	}
+	ingress := slices.DeleteFunc(svc.Status.LoadBalancer.Ingress, func(i corev1.LoadBalancerIngress) bool {
+		return containsServiceIP(current, i.IP)
+	})
+	for _, ip := range ips {
 		ingress = append(ingress, corev1.LoadBalancerIngress{IP: ip})
 	}
-	newSvc.Status.LoadBalancer.Ingress = ingress
+	svc.Status.LoadBalancer.Ingress = ingress
+}
+
+func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network string) (*corev1.Service, error) {
+	newSvc := svc.DeepCopy()
+	setOvnLbSvcIngress(newSvc, lbIPs)
+	setOvnLbSvcAllocation(newSvc, lbIPs, svc.Generation)
 	meta.SetStatusCondition(&newSvc.Status.Conditions, metav1.Condition{
 		Type:               ovnLbSvcReadyCondition,
 		Status:             metav1.ConditionTrue,
@@ -502,7 +529,8 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 		if !moving && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 			return nil
 		}
-		if moving && (svc.ResourceVersion != rel.resourceVersion || !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass)) {
+		if moving && (svc.ResourceVersion != rel.resourceVersion || !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) ||
+			len(rel.addresses) == 0 || !slices.Equal(rel.addresses, serviceAddresses(svc))) {
 			return fmt.Errorf("service %s changed before its address could be moved", rel.key)
 		}
 	}
@@ -522,7 +550,7 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 		return err
 	}
 
-	vips := rel.vips
+	vips := rel.addresses
 	if gone || replaced {
 		vips = mergeServiceIPs(vips, rel.clusterIPs)
 	}
@@ -556,23 +584,24 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 	}
 
 	// Detachment excludes a Service by name, which would also exclude its replacement.
-	if !replaced && remaining == nil {
+	if !replaced && remaining == nil && len(rel.addresses) != 0 {
 		if err = c.detachVpcLBsFromRouterIfUnused(rel.vpc, rel.key, vpcLBNames); err != nil {
 			klog.Error(err)
 			return err
 		}
 	}
 
-	if !gone && !replaced && (moving || servedByOvnLb(svc)) {
+	if !gone && !replaced && hasOvnLbSvcStatus(svc) {
 		// On conflict leave the durable allocation and IPAM claim for a retry.
 		// The patch response supplies the resource version for the status write.
-		if svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" {
+		if len(rel.addresses) != 0 && svc.Annotations[util.RouterLBRuleVipsAnnotation] == strings.Join(rel.addresses, ",") {
 			if svc, err = c.patchOvnLbSvcVIP(ctx, svc, nil); err != nil {
 				return err
 			}
 		}
 		newSvc := svc.DeepCopy()
-		newSvc.Status.LoadBalancer.Ingress = nil
+		setOvnLbSvcIngress(newSvc, nil)
+		meta.RemoveStatusCondition(&newSvc.Status.Conditions, ovnLbSvcAllocatedCondition)
 		meta.RemoveStatusCondition(&newSvc.Status.Conditions, ovnLbSvcReadyCondition)
 		if _, err = services.UpdateStatus(ctx, newSvc, metav1.UpdateOptions{}); err != nil {
 			return err

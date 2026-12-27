@@ -239,6 +239,19 @@ func TestServiceOnASharedServicesNetwork(t *testing.T) {
 		require.Equal(t, []netapi.Claim{{Pool: "services", Key: "Service/default/web/uid-web", Addresses: []string{"100.66.0.10"}}}, claims)
 	})
 
+	t.Run("foreign ingress cannot select the old pool", func(t *testing.T) {
+		svc := servedService("web", 80, pool("services-plane"))
+		svc.Spec.LoadBalancerClass = nil
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "100.66.0.10"}}
+		f := newLbFixture(t, []*corev1.Service{svc}, services)
+		f.c.config.DefaultLoadBalancerClass = true
+		for range 2 {
+			require.NoError(t, f.sync("web"))
+			require.Equal(t, reasonOvnLbSvcNetworkSelectionFailed, f.reason("web"))
+		}
+		require.Empty(t, f.held("services", "web"))
+	})
+
 	t.Run("not the default of a service", func(t *testing.T) {
 		f := newLbFixture(t, []*corev1.Service{servedService("web", 80, nil)}, services)
 		f.addresses.Add("services", "100.66.0.20")

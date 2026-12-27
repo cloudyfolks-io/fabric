@@ -372,6 +372,13 @@ rules. Shared services still translate their private source ranges independently
 The plan blocks conflicting SNAT addresses and peering links whose two existing
 addresses cannot be kept on one IPv4 /30.
 
+For a converted gateway or floating IP, the controller checks the old router
+and translation against OVN before adopting or retiring an unowned NAT row.
+If the same tuple appears twice, a row belongs to multiple routers, or it
+carries a policy the old controller did not create, the controller reports
+`AddressInUse` and leaves the transaction unapplied. Check the conflicting
+rows and their owners before retrying the migration.
+
 `netconvert` makes a `PrivateIP` of each `Vip` which is not named like its
 Subnet, with the address and MAC of the `Vip`. Its holders are the virtual
 machines and pods whose living pods name the `Vip`. Read `Skipped` in the plan:
@@ -463,10 +470,18 @@ checked. A public `LoadBalancer` says it for each listener in
 `healthCheck.enabled`, and `netconvert` sets it to `false` where the old
 object had the annotation `false`.
 
-The native allocator records its claim in Service status. A requester cannot
-allocate an address by setting `router_lb_vip` or `switch_lb_vip`. Where
-the native allocator or tenant policy applies, legacy headless Services
-retain only the frontends that OVN records for the same Service UID.
+The native allocator records the Service UID and its assigned addresses in
+the `fabric.cloudyfolks.io/LoadBalancerAllocated` condition. It serves only
+the assigned addresses that also appear in the Service's ingress status.
+`fabric.cloudyfolks.io/LoadBalancerReady` reports the latest attempt. A
+failed move can leave Ready false while the previously assigned address
+still serves traffic. On upgrade, Fabric recognizes a successful legacy
+assignment that names the ingress addresses and the pool or external network.
+
+A requester cannot allocate an address by setting `router_lb_vip` or
+`switch_lb_vip`. Where the native allocator or tenant policy applies,
+legacy headless Services retain only the frontends that OVN records for
+the same Service UID.
 For a checked ClusterIP, set the annotation to the address Kubernetes
 assigned to that Service.
 

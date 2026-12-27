@@ -54,7 +54,10 @@ func servedService(name string, port int32, annotations map[string]string, ingre
 		svc.Status.LoadBalancer.Ingress = append(svc.Status.LoadBalancer.Ingress, corev1.LoadBalancerIngress{IP: ip})
 	}
 	if len(ingress) != 0 {
-		svc.Status.Conditions = []metav1.Condition{{Type: ovnLbSvcReadyCondition, Status: metav1.ConditionTrue, Reason: reasonOvnLbSvcAllocated}}
+		svc.Status.Conditions = []metav1.Condition{{
+			Type: ovnLbSvcReadyCondition, Status: metav1.ConditionTrue, Reason: reasonOvnLbSvcAllocated,
+			Message: "assigned " + strings.Join(ingress, ",") + " from external network public",
+		}}
 	}
 	return svc
 }
@@ -352,4 +355,51 @@ func TestRestoreServiceClaims(t *testing.T) {
 		{Pool: "pool", Key: "Service/default/web/uid-web", Addresses: []string{"192.0.2.11"}},
 	}, claims)
 	require.NotEmpty(t, netapi.Restorers())
+}
+
+func TestServiceAddressesRequireAnExactAssignment(t *testing.T) {
+	const ip = "192.0.2.10"
+	for _, tc := range []struct {
+		name, message, reason string
+		status                metav1.ConditionStatus
+	}{
+		{"empty message", "", reasonOvnLbSvcAllocated, metav1.ConditionTrue},
+		{"event instead of condition", "assigned ip 192.0.2.10 from pool old", reasonOvnLbSvcAllocated, metav1.ConditionTrue},
+		{"address prefix", "assigned 192.0.2.100 from pool old", reasonOvnLbSvcAllocated, metav1.ConditionTrue},
+		{"invalid address list", "assigned 192.0.2.10,garbage from pool old", reasonOvnLbSvcAllocated, metav1.ConditionTrue},
+		{"invalid source", "assigned 192.0.2.10 from external network ", reasonOvnLbSvcAllocated, metav1.ConditionTrue},
+		{"wrong reason", "assigned 192.0.2.10 from pool old", reasonOvnLbSvcAllocationFailed, metav1.ConditionTrue},
+		{"false", "assigned 192.0.2.10 from pool old", reasonOvnLbSvcAllocated, metav1.ConditionFalse},
+		{"unknown", "assigned 192.0.2.10 from pool old", reasonOvnLbSvcAllocated, metav1.ConditionUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := servedService("web", 80, map[string]string{util.RouterLBRuleVipsAnnotation: ip}, ip)
+			svc.Status.Conditions[0] = metav1.Condition{Type: ovnLbSvcReadyCondition, Status: tc.status, Reason: tc.reason, Message: tc.message}
+			require.Empty(t, serviceAddresses(svc))
+			require.Empty(t, newOvnLbSvcRelease(svc, util.DefaultVpc).addresses)
+		})
+	}
+
+	svc := servedService("web", 80, nil, ip, "2001:db8::1")
+	svc.Status.Conditions[0].Message = "assigned 192.0.2.10,2001:0db8::1 from pool old"
+	svc.Status.LoadBalancer.Ingress = append(svc.Status.LoadBalancer.Ingress, corev1.LoadBalancerIngress{IP: "192.0.2.11"})
+	require.Equal(t, []string{ip, "2001:0db8::1"}, serviceAddresses(svc))
+	setOvnLbSvcAllocation(svc, []string{ip}, svc.Generation)
+	require.Equal(t, []string{ip}, serviceAddresses(svc))
+	svc.UID = "replacement"
+	require.Empty(t, serviceAddresses(svc), "a different UID cannot fall back to a stale Ready condition")
+}
+
+func TestRestoreServiceClaimsSharesOnlyProvenAddresses(t *testing.T) {
+	network := lbExternalNetwork("public", "pool", "2001:db8::/64", true)
+	first := servedService("b", 80, nil, "2001:db8::10")
+	setOvnLbSvcAllocation(first, []string{"2001:db8::10"}, first.Generation)
+	first.Status.Conditions[0].Status = metav1.ConditionFalse
+	other := servedService("c", 443, nil, "2001:0db8::10")
+	foreign := servedService("a", 8080, nil, "2001:db8::10")
+	foreign.Status.Conditions[0].Status = metav1.ConditionFalse
+
+	claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, network, other, foreign, first))
+	require.NoError(t, err)
+	require.Equal(t, []netapi.Claim{{Pool: "pool", Key: serviceOwnerOf(first).claimKey(), Addresses: []string{"2001:db8::10"}}}, claims)
 }

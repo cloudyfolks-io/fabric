@@ -46,7 +46,7 @@ func (c *Controller) enqueueAddService(obj any) {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
 
-	if c.ovnLbSvcEnabled() && (svc.Spec.Type == v1.ServiceTypeLoadBalancer || servedByOvnLb(svc)) {
+	if c.ovnLbSvcEnabled() && (svc.Spec.Type == v1.ServiceTypeLoadBalancer || hasOvnLbSvcStatus(svc)) {
 		klog.V(3).Infof("enqueue add ovn lb service %s", key)
 		c.addOrUpdateOvnLbSvcQueue.Add(key)
 	}
@@ -410,13 +410,16 @@ func serviceIngressIPs(svc *v1.Service) []string {
 	if svc.Annotations[util.AttachmentProvider] != "" {
 		return nil
 	}
-	var ips []string
-	for _, ingress := range svc.Status.LoadBalancer.Ingress {
-		if ingress.IP != "" {
-			ips = append(ips, ingress.IP)
-		}
+	return ingressIPs(svc)
+}
+
+// Traffic policy updates can mutate an existing frontend without claiming it.
+// For native Services they must use the same allocation as the endpoint writer.
+func (c *Controller) serviceExternalTrafficIPs(svc *v1.Service) []string {
+	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+		return serviceAddresses(svc)
 	}
-	return ips
+	return ingressIPs(svc)
 }
 
 func getVipIps(svc *v1.Service) []string {

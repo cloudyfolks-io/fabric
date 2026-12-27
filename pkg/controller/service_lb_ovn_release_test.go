@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -207,4 +209,67 @@ func TestServiceVIPWritesUseTheVersionOfTheLastWrite(t *testing.T) {
 		require.Equal(t, []string{ip}, f.held("pool", "web"))
 		require.Equal(t, []string{ip}, ingressIPs(f.get("web")))
 	})
+}
+
+func TestServiceAllocationWithConcurrentForeignIngress(t *testing.T) {
+	const cluster, native, foreign = "10.96.0.10", "192.0.2.10", "192.0.2.20"
+	network := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	network.Spec.ExcludeIPs = []string{foreign}
+	for _, replaced := range []bool{false, true} {
+		name := "foreign ingress appended"
+		if replaced {
+			name = "foreign ingress replaced the allocation"
+		}
+		t.Run(name, func(t *testing.T) {
+			svc := servedService("web", 80, map[string]string{
+				util.VpcAnnotation: util.DefaultVpc, util.ServiceHealthCheck: "false",
+				util.LoadBalancerIPsAnnotation: native,
+			})
+			svc.Spec.ClusterIP = cluster
+			f := newLbFixture(t, []*corev1.Service{svc}, network)
+			require.NoError(t, f.sync("web"))
+			allocated := f.get("web")
+			require.NotNil(t, meta.FindStatusCondition(allocated.Status.Conditions, ovnLbSvcAllocatedCondition))
+			rel := newOvnLbSvcRelease(allocated, util.DefaultVpc)
+			require.Equal(t, []string{native}, rel.addresses)
+
+			// A second controller preserves the old conditions but writes its own
+			// ingress before the next reconcile and before the queued withdrawal.
+			others := []corev1.LoadBalancerIngress{{IP: foreign}, {Hostname: "other.example.com"}}
+			changed := allocated.DeepCopy()
+			changed.Status.LoadBalancer.Ingress = append(changed.Status.LoadBalancer.Ingress, others...)
+			if replaced {
+				changed.Status.LoadBalancer.Ingress = others
+			}
+			changed.ResourceVersion = "2"
+			services := f.c.config.KubeClient.CoreV1().Services(svc.Namespace)
+			_, err := services.UpdateStatus(t.Context(), changed, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			var want []netapi.Claim
+			frontends := []string{cluster}
+			if replaced {
+				require.ErrorContains(t, f.sync("web"), "ingress")
+			} else {
+				require.NoError(t, f.sync("web"))
+				want = []netapi.Claim{{Pool: "pool", Key: rel.claimKey(), Addresses: []string{native}}}
+				frontends = append(frontends, native)
+			}
+			current := f.get("web")
+			require.Equal(t, changed.Status.LoadBalancer, current.Status.LoadBalancer)
+			claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, network, current))
+			require.NoError(t, err)
+			require.Equal(t, want, claims)
+			f.expectServiceFrontends(current, frontends...)
+
+			current.Spec.LoadBalancerClass = new("other.example/lb")
+			_, err = services.Update(t.Context(), current, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			f.fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", native+":80", rel.key, string(rel.uid)).Return(true, nil)
+			require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+			got := f.get("web")
+			require.Equal(t, others, got.Status.LoadBalancer.Ingress)
+			require.False(t, hasOvnLbSvcStatus(got))
+			require.Empty(t, f.held("pool", "web"))
+		})
+	}
 }

@@ -151,7 +151,7 @@ func Test_newOvnLbSvcRelease(t *testing.T) {
 	assert.Equal(t, "ns1/svc1", rel.key)
 	assert.Equal(t, svc.UID, rel.uid)
 	assert.Equal(t, "ovn-cluster", rel.vpc)
-	assert.Nil(t, rel.vips)
+	assert.Nil(t, rel.addresses)
 	assert.Equal(t, svc.Spec.Ports, rel.ports)
 
 	svc.Annotations = map[string]string{
@@ -160,7 +160,7 @@ func Test_newOvnLbSvcRelease(t *testing.T) {
 	}
 	rel = newOvnLbSvcRelease(svc, "ovn-cluster")
 	assert.Equal(t, "vpc1", rel.vpc)
-	assert.Equal(t, []string{"10.0.0.1", "fd00::1"}, rel.vips)
+	assert.Empty(t, rel.addresses, "a VIP annotation is not an allocation")
 
 	svc.Annotations = map[string]string{util.LogicalRouterAnnotation: "vpc2"}
 	rel = newOvnLbSvcRelease(svc, "ovn-cluster")

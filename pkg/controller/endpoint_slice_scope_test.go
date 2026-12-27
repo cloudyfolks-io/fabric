@@ -289,7 +289,10 @@ func TestServiceHealthCheckUsesRetainedVMPort(t *testing.T) {
 	svc.UID, svc.ResourceVersion = "service-uid", "1"
 	svc.Spec.Type, svc.Spec.LoadBalancerClass = corev1.ServiceTypeLoadBalancer, new(util.LoadBalancerClass)
 	svc.Spec.Ports = []corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80}}
-	svc.Status.Conditions = []metav1.Condition{{Type: ovnLbSvcReadyCondition, Status: metav1.ConditionTrue, Reason: reasonOvnLbSvcAllocated}}
+	svc.Status.Conditions = []metav1.Condition{{
+		Type: ovnLbSvcReadyCondition, Status: metav1.ConditionTrue, Reason: reasonOvnLbSvcAllocated,
+		Message: "assigned 192.0.2.15 from external network public",
+	}}
 	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.15"}}
 	opts := twoInterfaceTestOptions(pod)
 	opts.IPs = []*fabricv1.IP{ip}

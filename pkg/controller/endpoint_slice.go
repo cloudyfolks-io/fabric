@@ -317,10 +317,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 				if isPreferLocalBackend &&
 					svc.Spec.Type == v1.ServiceTypeLoadBalancer &&
 					svc.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal &&
-					serviceL2StatusReady &&
-					slices.ContainsFunc(svc.Status.LoadBalancer.Ingress, func(ingress v1.LoadBalancerIngress) bool {
-						return ingress.IP == lbVip
-					}) {
+					serviceL2StatusReady && slices.Contains(c.serviceExternalTrafficIPs(svc), lbVip) {
 					vipNodeLSP := ""
 					if externalVIPNode != "" {
 						vipNodeLSP = util.NodeLspName(externalVIPNode)
@@ -575,10 +572,7 @@ func (c *Controller) clearLoadBalancerVIPExternalTrafficLocal(svc *v1.Service, t
 		return nil
 	}
 
-	for _, ingress := range svc.Status.LoadBalancer.Ingress {
-		if ingress.IP == "" {
-			continue
-		}
+	for _, ip := range c.serviceExternalTrafficIPs(svc) {
 		for _, port := range svc.Spec.Ports {
 			var lb string
 			switch port.Protocol {
@@ -592,7 +586,7 @@ func (c *Controller) clearLoadBalancerVIPExternalTrafficLocal(svc *v1.Service, t
 			if lb == "" {
 				continue
 			}
-			vip := util.JoinHostPort(ingress.IP, port.Port)
+			vip := util.JoinHostPort(ip, port.Port)
 			if err := c.OVNNbClient.SetLoadBalancerVIPExternalTrafficLocal(lb, vip, ""); err != nil {
 				return fmt.Errorf("couldn't clear external local vip marker %s on LB %s: %w", vip, lb, err)
 			}

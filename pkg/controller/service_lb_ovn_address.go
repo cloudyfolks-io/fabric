@@ -9,7 +9,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -18,8 +20,8 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-// The addresses of a Service are durable in status.loadBalancer.ingress. Services that
-// share an address have one claim, held by the first of them by key.
+// The allocation condition records which ingress addresses Fabric assigned.
+// Services that share an address have one claim, held by the first of them by key.
 
 func init() {
 	netapi.RegisterRestorer(restoreServiceClaims)
@@ -60,17 +62,69 @@ func containsServiceIP(ips []string, ip string) bool {
 	return addr != "" && slices.ContainsFunc(ips, func(held string) bool { return canonicalIP(held) == addr })
 }
 
-// The VIP annotation is writable by the requester. Only status proves an allocation.
-// A failed move changes the condition to False but keeps the old ingress in service.
-func serviceAddresses(svc *corev1.Service) []string {
-	if !servedByOvnLb(svc) {
-		return nil
-	}
-	return ingressIPs(svc)
+// A diagnostic alone can need cleanup after a class change. It grants no address.
+func hasOvnLbSvcStatus(svc *corev1.Service) bool {
+	return meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcReadyCondition) != nil ||
+		meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition) != nil
 }
 
-func servedByOvnLb(svc *corev1.Service) bool {
-	return meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcReadyCondition) != nil
+// The allocation message is durable status. Bind its address list to the UID
+// so copying an old status to a replacement cannot transfer the assignment.
+func serviceAllocationPrefix(svc *corev1.Service) string {
+	return "Service " + string(svc.UID) + " holds "
+}
+
+// Before the allocation had its own condition, both the pool controller and
+// the ExternalNetwork controller named the allocated IPs in a successful
+// Ready condition. No other message (including an empty one) binds an IP.
+func legacyServiceAllocation(message string) string {
+	assignment, ok := strings.CutPrefix(message, "assigned ")
+	if !ok {
+		return ""
+	}
+	ips, source, ok := strings.Cut(assignment, " from ")
+	if !ok {
+		return ""
+	}
+	for _, prefix := range []string{"pool ", "external network "} {
+		if name, ok := strings.CutPrefix(source, prefix); ok && len(validation.IsDNS1123Subdomain(name)) == 0 {
+			return ips
+		}
+	}
+	return ""
+}
+
+// Other controllers may append or replace ingress entries while leaving our
+// conditions intact. Only addresses in both the assignment and ingress count.
+// A failed move changes Ready but leaves the successful assignment in place.
+func serviceAddresses(svc *corev1.Service) []string {
+	condition := meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition)
+	if condition == nil {
+		condition = meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcReadyCondition)
+	}
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != reasonOvnLbSvcAllocated {
+		return nil
+	}
+	var assigned string
+	if condition.Type == ovnLbSvcAllocatedCondition {
+		var ok bool
+		if assigned, ok = strings.CutPrefix(condition.Message, serviceAllocationPrefix(svc)); !ok || svc.UID == "" {
+			return nil
+		}
+	} else {
+		assigned = legacyServiceAllocation(condition.Message)
+	}
+	ingress := ingressIPs(svc)
+	var ips []string
+	for ip := range strings.SplitSeq(assigned, ",") {
+		if ip != strings.TrimSpace(ip) || canonicalIP(ip) == "" {
+			return nil
+		}
+		if containsServiceIP(ingress, ip) && !containsServiceIP(ips, ip) {
+			ips = append(ips, ip)
+		}
+	}
+	return ips
 }
 
 func intersects(a, b []string) bool {
@@ -134,6 +188,12 @@ func newServiceAddresses(svc *corev1.Service, network *netv1.ExternalNetwork, ot
 			return nil, err
 		}
 	}
+	// A classless Service can still have another controller's ingress. Do
+	// not take it over, or withdraw a working address for a move that would
+	// leave only the other controller's entries on the next reconcile.
+	if len(svc.Status.LoadBalancer.Ingress) != len(serviceAddresses(svc)) {
+		return nil, &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: "service already has load balancer ingress outside its Fabric allocation"}
+	}
 	return want, nil
 }
 
@@ -167,7 +227,7 @@ func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Serv
 	owner := serviceOwnerOf(svc)
 	pool := network.Status.OVNName
 
-	want := ingressIPs(svc)
+	want := serviceAddresses(svc)
 	if len(want) == 0 {
 		if want, err = newServiceAddresses(svc, network, others, requested); err != nil {
 			return nil, err
@@ -228,7 +288,7 @@ func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Se
 	if len(users) != 0 {
 		return nil
 	}
-	current := ingressIPs(svc)
+	current := serviceAddresses(svc)
 	next := slices.DeleteFunc(slices.Clone(want), func(ip string) bool { return containsServiceIP(current, ip) })
 	if len(want) == 0 {
 		if err = c.holdServedAddresses(ctx, pool, network, others); err != nil {
@@ -290,7 +350,7 @@ func restoreServiceClaims(ctx context.Context, reader client.Reader) ([]netapi.C
 	var claims []netapi.Claim
 	taken := map[string]bool{}
 	for _, svc := range served {
-		current := ingressIPs(&svc)
+		current := serviceAddresses(&svc)
 		i := slices.IndexFunc(networks, func(n *netv1.ExternalNetwork) bool {
 			return n.Status.OVNName != "" && networkContains(n, current)
 		})
@@ -298,12 +358,12 @@ func restoreServiceClaims(ctx context.Context, reader client.Reader) ([]netapi.C
 			continue
 		}
 		pool := networks[i].Status.OVNName
-		free := slices.DeleteFunc(current, func(ip string) bool { return taken[pool+"/"+ip] })
+		free := slices.DeleteFunc(current, func(ip string) bool { return taken[pool+"/"+canonicalIP(ip)] })
 		if len(free) == 0 {
 			continue
 		}
 		for _, ip := range free {
-			taken[pool+"/"+ip] = true
+			taken[pool+"/"+canonicalIP(ip)] = true
 		}
 		claims = append(claims, netapi.Claim{Pool: pool, Key: serviceOwnerOf(&svc).claimKey(), Addresses: free})
 	}
