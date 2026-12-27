@@ -77,6 +77,7 @@ func TestServiceSharedListenerRefusal(t *testing.T) {
 			// The mock rejects any claim, release, policy marker or mapping
 			// mutation for A's listener, both before and after the refusal.
 			f.fc.mockOvnClient.EXPECT().LoadBalancerClaimVip("tcp", cluster+":80", claim).Return(nil).Times(2)
+			f.fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":443", "default/b", string(b.UID)).Return(true, nil).Times(2)
 			require.NoError(t, f.c.handleUpdateEndpointSlice("default/b"))
 			require.ErrorContains(t, f.sync("b"), "alpha/a")
 			require.Equal(t, reasonOvnLbSvcPortConflict, f.reason("b"))
@@ -89,7 +90,7 @@ func TestServiceSharedListenerRefusal(t *testing.T) {
 			require.ErrorContains(t, f.sync("c"), "default/b", "B still holds TCP/443")
 			require.Empty(t, serviceAddresses(f.get("c")))
 			active := f.c.activeServiceVIPs([]*corev1.Service{held})
-			for socket, want := range map[string]bool{cluster + ":80": true, cluster + ":443": false, listenerIP + ":80": false, listenerIP + ":443": true} {
+			for socket, want := range map[string]bool{cluster + ":80": true, cluster + ":443": false, listenerIP + ":80": false, listenerIP + ":443": false} {
 				require.Equal(t, want, serviceVIPActive(active, serviceVIP{vpc: util.DefaultVpc, protocol: corev1.ProtocolTCP, socket: socket}), socket)
 			}
 			require.Len(t, newOvnLbSvcRelease(held, util.DefaultVpc).ports, 2)
@@ -149,7 +150,7 @@ func TestServiceSharedListenerMoveAndReuse(t *testing.T) {
 }
 
 func TestServiceSharedListenerAdmissionReadsLivePeers(t *testing.T) {
-	// A would become the holder by name if the informer were trusted.
+	// A would receive a conflicting grant if the informer were trusted.
 	holder, joining := sharedListenerService("z", 80, listenerIP), sharedListenerService("a", 80)
 	f := newLbFixture(t, []*corev1.Service{holder, joining}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
 	f.hold("pool", serviceOwnerOf(holder).claimKey(), listenerIP)
@@ -164,6 +165,71 @@ func TestServiceSharedListenerAdmissionReadsLivePeers(t *testing.T) {
 	require.Equal(t, reasonOvnLbSvcPortConflict, f.reason("a"))
 	require.Equal(t, []string{listenerIP}, f.held("pool", "z"))
 	require.Empty(t, f.held("pool", "a"))
+}
+
+func TestServiceSharedClaimTransfersOnlyAfterPublication(t *testing.T) {
+	first := sharedListenerService("z", 80, listenerIP)
+	next := sharedListenerService("a", 443)
+	third := sharedListenerService("c", 8080)
+	f := newLbFixture(t, []*corev1.Service{first, next, third}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", serviceOwnerOf(first).claimKey(), listenerIP)
+	// A grant can still fail after IPAM, before its status is durable.
+	ips, err := f.c.claimServiceAddresses(t.Context(), next, lbExternalNetwork("public", "pool", "192.0.2.0/24", true), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{listenerIP}, ips)
+	require.Equal(t, []string{listenerIP}, f.held("pool", "z"))
+	require.Empty(t, f.held("pool", "a"))
+	require.NoError(t, f.sync("a"))
+	f.addresses.Fail(errors.New("IPAM unavailable"))
+	require.ErrorContains(t, f.sync("a"), "IPAM unavailable")
+	require.Equal(t, []string{listenerIP}, f.held("pool", "z"))
+	f.addresses.Fail(nil)
+	// The third Service sees two proven users. The current holder sorts
+	// last, so the transfer must consider both before releasing either.
+	require.NoError(t, f.sync("c"))
+	require.Equal(t, []string{listenerIP}, f.held("pool", "a"))
+	require.Empty(t, f.held("pool", "c"))
+	require.Empty(t, f.held("pool", "z"))
+	require.Equal(t, []string{listenerIP}, serviceAddresses(f.get("c")))
+}
+
+func TestServiceSharedClaimIgnoresFormerHolderInCache(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(map[bool]string{false: "deleted", true: "moved"}[moved], func(t *testing.T) {
+			former := sharedListenerService("a", 80, listenerIP)
+			current := sharedListenerService("b", 443, listenerIP)
+			setOvnLbSvcAllocation(current, []string{listenerIP}, current.Generation)
+			meta.FindStatusCondition(current.Status.Conditions, ovnLbSvcAllocatedCondition).Message += " on TCP/443 in " + util.DefaultVpc
+			live := []*corev1.Service{current}
+			const otherIP = "192.0.2.11"
+			if moved {
+				live = append(live, sharedListenerService("a", 80, otherIP))
+			}
+			f := newLbFixture(t, live, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+			f.hold("pool", serviceOwnerOf(current).claimKey(), listenerIP)
+			if moved {
+				f.hold("pool", serviceOwnerOf(former).claimKey(), otherIP)
+			}
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, indexer.Add(former))
+			require.NoError(t, indexer.Add(current))
+			f.c.servicesLister = corelisters.NewServiceLister(indexer)
+			require.NoError(t, f.c.handleAddOrUpdateOvnLbSvc("default/b"))
+			require.Equal(t, []string{listenerIP}, f.held("pool", "b"))
+			held, exists := f.addresses.Held("pool", serviceOwnerOf(former).claimKey())
+			require.Equal(t, moved, exists)
+			if moved {
+				require.Equal(t, []string{otherIP}, held.Addresses)
+			}
+		})
+	}
+}
+
+func TestServiceSharedClaimRefusesPartialDualStackOverlap(t *testing.T) {
+	peer := sharedListenerService("a", 80, listenerIP, "2001:db8::1")
+	svc := sharedListenerService("b", 443, listenerIP)
+	_, err := serviceAddressUsers(svc, []*corev1.Service{peer}, serviceAddresses(svc))
+	require.ErrorContains(t, err, "default/a")
 }
 
 func TestServiceSharedListenerEditDropsSharingKey(t *testing.T) {
@@ -267,7 +333,7 @@ func TestServiceSharedListenerEvidence(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, ports, "an affinity edit needs approval on the new row")
 	active := f.c.activeServiceVIPs([]*corev1.Service{edited})
-	require.True(t, serviceVIPActive(active, serviceVIP{vpc: util.DefaultVpc, socket: listenerIP + ":80", protocol: corev1.ProtocolUDP, session: true}))
+	require.False(t, serviceVIPActive(active, serviceVIP{vpc: util.DefaultVpc, socket: listenerIP + ":80", protocol: corev1.ProtocolUDP, session: true}))
 
 	edited.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
 	condition := meta.FindStatusCondition(edited.Status.Conditions, ovnLbSvcAllocatedCondition)
@@ -286,5 +352,61 @@ func TestServiceSharedListenerWaitsForPreviousOwner(t *testing.T) {
 		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":80/default/web": "previous-uid||10.0.0.1:8080",
 	}}
 	f.fc.mockOvnClient.EXPECT().GetLoadBalancer("tcp-session", true).Return(row, nil)
-	require.ErrorContains(t, f.c.prepareServiceListeners(svc, []string{listenerIP}), "default/web")
+	require.ErrorContains(t, f.c.prepareServiceListeners(svc, []string{listenerIP}, util.DefaultVpc), "default/web")
+}
+
+func TestServiceListenerRetirementUsesResolvedVPC(t *testing.T) {
+	const tenant = "tenant-router"
+	svc := sharedListenerService("web", 443, listenerIP)
+	delete(svc.Annotations, util.VpcAnnotation)
+	setOvnLbSvcAllocation(svc, []string{listenerIP}, svc.Generation)
+	meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition).Message += " on TCP/443 in " + tenant
+	svc.Spec.Ports[0].Port = 8443
+	svc.Generation++
+	f := newLbFixture(t, []*corev1.Service{svc})
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: tenant}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "tenant-tcp"}}
+	require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Add(vpc))
+	row := &ovnnb.LoadBalancer{ExternalIDs: map[string]string{
+		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":443/default/web": "uid-web||10.0.0.1:8080",
+	}}
+	// Allocation resolved the actual router before the endpoint worker could
+	// repair the missing VPC annotation. A failed release must stop publication.
+	ovn := f.fc.mockOvnClient.EXPECT()
+	ovn.GetLoadBalancer("tenant-tcp", true).Return(row, nil).Times(2)
+	ovn.LoadBalancerReleaseVip("tenant-tcp", listenerIP+":443", "default/web", string(svc.UID)).Return(false, errors.New("unavailable"))
+	_, err := f.c.updateOvnLbSvcStatus(svc, []string{listenerIP}, "public", tenant)
+	require.ErrorContains(t, err, "unavailable")
+	require.Equal(t, "TCP/443", acceptedServiceListeners(f.get("web")).String())
+	ovn.LoadBalancerReleaseVip("tenant-tcp", listenerIP+":443", "default/web", string(svc.UID)).Return(true, nil)
+	granted, err := f.c.updateOvnLbSvcStatus(svc, []string{listenerIP}, "public", tenant)
+	require.NoError(t, err)
+	require.Equal(t, "TCP/8443", acceptedServiceListeners(granted).String())
+	require.Equal(t, tenant, acceptedServiceListeners(granted).vpc)
+	granted.Annotations[util.VpcAnnotation] = "unrelated"
+	require.Equal(t, tenant, newOvnLbSvcRelease(granted, util.DefaultVpc).vpc)
+	active := f.c.activeServiceVIPs([]*corev1.Service{granted})
+	vip := serviceVIP{vpc: tenant, socket: listenerIP + ":8443", protocol: corev1.ProtocolTCP}
+	require.True(t, serviceVIPActive(active, vip))
+	vip.vpc = "unrelated"
+	require.False(t, serviceVIPActive(active, vip))
+}
+
+func TestServiceRefusedListenerCannotOutliveItsEndpoints(t *testing.T) {
+	svc := sharedListenerService("web", 80, listenerIP)
+	setOvnLbSvcAllocation(svc, []string{listenerIP}, svc.Generation)
+	meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition).Message += " on TCP/443 (ClientIP) in " + util.DefaultVpc
+	svc.Generation++
+	f := newLbFixture(t, []*corev1.Service{svc})
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc}, Status: fabricv1.VpcStatus{
+		TCPLoadBalancer: "tcp", TCPSessionLoadBalancer: "session",
+	}}
+	require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Update(vpc))
+	// Reconcile from status alone, as after a restart with no EndpointSlices.
+	useSharedParentSlices(t, f.c)
+	ovn := f.fc.mockOvnClient.EXPECT()
+	ovn.LoadBalancerReleaseVip("session", listenerIP+":443", "default/web", string(svc.UID)).Return(false, errors.New("unavailable"))
+	require.ErrorContains(t, f.c.handleUpdateEndpointSlice("default/web"), "unavailable")
+	ovn.LoadBalancerReleaseVip("session", listenerIP+":443", "default/web", string(svc.UID)).Return(true, nil)
+	require.NoError(t, f.c.handleUpdateEndpointSlice("default/web"))
+	require.Equal(t, []string{listenerIP}, serviceAddresses(f.get("web")))
 }

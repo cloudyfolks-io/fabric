@@ -2,6 +2,7 @@ package netapitest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -115,6 +116,18 @@ func (a *Addresses) Add(pool string, addresses ...string) {
 }
 
 func (a *Addresses) Claim(_ context.Context, c netapi.Claim) (netapi.Claim, error) {
+	return a.claim(c, nil)
+}
+
+func (a *Addresses) ClaimShared(holders []string, successor netapi.Claim) error {
+	if len(holders) == 0 || slices.Contains(holders, "") || successor.Key == "" || slices.Contains(holders, successor.Key) || len(successor.Addresses) == 0 {
+		return errors.New("shared reservation requires distinct keys and assigned addresses")
+	}
+	_, err := a.claim(successor, holders)
+	return err
+}
+
+func (a *Addresses) claim(c netapi.Claim, shared []string) (netapi.Claim, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.err != nil {
@@ -127,7 +140,7 @@ func (a *Addresses) Claim(_ context.Context, c netapi.Claim) (netapi.Claim, erro
 	}
 	for other, claim := range a.claims {
 		for _, address := range c.Addresses {
-			if other != key && claim.Pool == c.Pool && slices.Contains(claim.Addresses, address) {
+			if other != key && !slices.Contains(shared, claim.Key) && claim.Pool == c.Pool && slices.Contains(claim.Addresses, address) {
 				return netapi.Claim{}, &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: address + " is held by " + claim.Key}
 			}
 		}
@@ -159,7 +172,18 @@ func (a *Addresses) giveBack(c netapi.Claim) {
 	if a.free == nil {
 		a.free = map[string][]string{}
 	}
-	a.free[c.Pool] = append(a.free[c.Pool], c.Addresses...)
+	for _, address := range c.Addresses {
+		shared := false
+		for _, other := range a.claims {
+			if other.Key != c.Key && other.Pool == c.Pool && slices.Contains(other.Addresses, address) {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			a.free[c.Pool] = append(a.free[c.Pool], address)
+		}
+	}
 }
 
 func (a *Addresses) Release(pool, key string) {

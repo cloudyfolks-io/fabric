@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -66,6 +67,16 @@ func containsServiceIP(ips []string, ip string) bool {
 func hasOvnLbSvcStatus(svc *corev1.Service) bool {
 	return meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcReadyCondition) != nil ||
 		meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition) != nil
+}
+
+// After a class change only a UID-bound assignment can outlive the old
+// controller's ownership of the Service. A diagnostic alone cannot.
+func hasOvnLbSvcReservation(svc *corev1.Service) bool {
+	if meta.FindStatusCondition(svc.Status.Conditions, ovnLbSvcAllocatedCondition) == nil {
+		return false
+	}
+	assigned, _ := serviceAssignment(svc)
+	return len(assigned) != 0
 }
 
 // The allocation message is durable status. Bind its address list to the UID
@@ -147,7 +158,11 @@ func intersects(a, b []string) bool {
 	return slices.ContainsFunc(a, func(ip string) bool { return containsServiceIP(b, ip) })
 }
 
-func (c *Controller) otherOvnLbServices(svc *corev1.Service) ([]*corev1.Service, error) {
+func sameServiceIPs(a, b []string) bool {
+	return len(a) == len(b) && !slices.ContainsFunc(a, func(ip string) bool { return !containsServiceIP(b, ip) })
+}
+
+func (c *Controller) otherOvnLbServices(ctx context.Context, svc *corev1.Service) ([]*corev1.Service, error) {
 	if needsLiveServicePeers(svc) {
 		return c.liveServicePeers(svc)
 	}
@@ -155,10 +170,28 @@ func (c *Controller) otherOvnLbServices(svc *corev1.Service) ([]*corev1.Service,
 	if err != nil {
 		return nil, err
 	}
-	// The live read can already see a replacement while the informer still has its predecessor.
-	return slices.DeleteFunc(claimed, func(o *corev1.Service) bool {
-		return o.Namespace == svc.Namespace && o.Name == svc.Name
-	}), nil
+	// On an unchanged grant the informer can narrow the search to this
+	// address. Confirm every potential donor before changing its IPAM key.
+	// It may have moved or been deleted since the cached observation.
+	current := serviceAddresses(svc)
+	var peers []*corev1.Service
+	for _, other := range claimed {
+		assigned, _ := serviceAssignment(other)
+		if other.Namespace == svc.Namespace && other.Name == svc.Name || !intersects(current, assigned) {
+			continue
+		}
+		live, err := c.config.KubeClient.CoreV1().Services(other.Namespace).Get(ctx, other.Name, metav1.GetOptions{})
+		if k8serrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if isOvnLbSvc(live, c.config.DefaultLoadBalancerClass) {
+			peers = append(peers, live)
+		}
+	}
+	return peers, nil
 }
 
 func sharesAddress(svc, other *corev1.Service) bool {
@@ -171,11 +204,12 @@ func sharesAddress(svc, other *corev1.Service) bool {
 func serviceAddressUsers(svc *corev1.Service, others []*corev1.Service, ips []string) ([]serviceOwner, error) {
 	var users []serviceOwner
 	for _, o := range others {
-		if !intersects(ips, serviceAddresses(o)) {
+		assigned, _ := serviceAssignment(o)
+		if !intersects(ips, assigned) {
 			continue
 		}
 		owner := serviceOwnerOf(o)
-		if !sharesAddress(svc, o) {
+		if !sharesAddress(svc, o) || !sameServiceIPs(assigned, ips) {
 			return nil, &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: fmt.Sprintf("ip %s is in use by service %s", strings.Join(ips, ","), owner.key)}
 		}
 		accepted := acceptedServiceListeners(o)
@@ -243,7 +277,7 @@ func (c *Controller) holdServedAddresses(ctx context.Context, pool string, netwo
 // in IPAM. It keeps the ones of the status, else takes those of a Service that shares with
 // it, else the requested ones, else new ones. It never replaces the ones of the status.
 func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Service, network *netv1.ExternalNetwork, requested []string) ([]string, error) {
-	others, err := c.otherOvnLbServices(svc)
+	others, err := c.otherOvnLbServices(ctx, svc)
 	if err != nil {
 		return nil, err
 	}
@@ -262,30 +296,41 @@ func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Serv
 	}
 	c.serviceAddressClaims.Release(pool, owner.moveKey())
 
-	holder := owner
+	if len(users) != 0 {
+		// The first *published* Service holds the reservation. A new
+		// borrower may sort first but can still fail before UpdateStatus.
+		// Transfer only after it has a durable assignment of its own.
+		holder := users[0]
+		if len(serviceAddresses(svc)) != 0 && owner.key < holder.key {
+			holder = owner
+		}
+		var donors []string
+		for _, user := range append(users, owner) {
+			if user != holder {
+				donors = append(donors, user.claimKey())
+			}
+		}
+		claim := netapi.Claim{Pool: pool, Key: holder.claimKey(), Addresses: want}
+		if err = c.serviceAddressClaims.ClaimShared(donors, claim); err != nil {
+			return nil, err
+		}
+		for _, key := range donors {
+			c.serviceAddressClaims.Release(pool, key)
+		}
+		return want, nil
+	}
 	if len(want) == 0 {
 		if err = c.holdServedAddresses(ctx, pool, network, others); err != nil {
 			return nil, err
 		}
-	} else {
-		for _, user := range users {
-			if user.key < holder.key {
-				holder = user
-			}
-		}
-		for _, user := range append(users, owner) {
-			if user != holder {
-				c.serviceAddressClaims.Release(pool, user.claimKey())
-			}
-		}
 	}
-	claim, err := c.serviceAddressClaims.Claim(ctx, netapi.Claim{Pool: pool, Key: holder.claimKey(), Addresses: want})
+	claim, err := c.serviceAddressClaims.Claim(ctx, netapi.Claim{Pool: pool, Key: owner.claimKey(), Addresses: want})
 	if err != nil {
 		return nil, err
 	}
 	if len(want) == 0 {
 		if _, err = serviceAddressUsers(svc, others, claim.Addresses); err != nil {
-			c.serviceAddressClaims.Release(pool, holder.claimKey())
+			c.serviceAddressClaims.Release(pool, owner.claimKey())
 			return nil, err
 		}
 	}
@@ -295,7 +340,7 @@ func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Serv
 // reserveServiceAddresses makes sure that a Service which leaves its address can have
 // the next one. It changes nothing that the Service uses now.
 func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Service, network *netv1.ExternalNetwork, requested []string) error {
-	others, err := c.otherOvnLbServices(svc)
+	others, err := c.liveServicePeers(svc)
 	if err != nil {
 		return err
 	}
@@ -325,9 +370,36 @@ func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Se
 	return err
 }
 
-// releaseServiceAddresses gives the addresses of a released Service back. What other
-// Services still use stays claimed by the first of them.
-func (c *Controller) releaseServiceAddresses(ctx context.Context, networks []*netv1.ExternalNetwork, rel *ovnLbSvcRelease, remaining *corev1.Service, moving bool) error {
+// Reserve the surviving assignment before clearing the departing Service's
+// status. A failed transfer leaves the old claim in place for a retry.
+func (c *Controller) retainServiceAddresses(networks []*netv1.ExternalNetwork, rel *ovnLbSvcRelease, remaining []*corev1.Service) error {
+	assigned, _ := serviceAssignment(remaining[0])
+	// A just-published borrower may sort first while a different live
+	// Service still holds the reservation. Only transfer identical claims.
+	holders := []string{rel.claimKey()}
+	for _, peer := range remaining[1:] {
+		ips, _ := serviceAssignment(peer)
+		if sameServiceIPs(ips, assigned) {
+			holders = append(holders, serviceOwnerOf(peer).claimKey())
+		}
+	}
+	for _, network := range networks {
+		pool := network.Status.OVNName
+		if pool == "" || !networkContains(network, rel.addresses) {
+			continue
+		}
+		claim := netapi.Claim{Pool: pool, Key: serviceOwnerOf(remaining[0]).claimKey(), Addresses: assigned}
+		if err := c.serviceAddressClaims.ClaimShared(holders, claim); err != nil {
+			return fmt.Errorf("keep %s claimed: %w", strings.Join(assigned, ","), err)
+		}
+		for _, holder := range holders[1:] {
+			c.serviceAddressClaims.Release(pool, holder)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) releaseServiceAddresses(networks []*netv1.ExternalNetwork, rel *ovnLbSvcRelease, moving bool) {
 	for _, network := range networks {
 		pool := network.Status.OVNName
 		if pool == "" {
@@ -337,15 +409,7 @@ func (c *Controller) releaseServiceAddresses(ctx context.Context, networks []*ne
 			c.serviceAddressClaims.Release(pool, rel.moveKey())
 		}
 		c.serviceAddressClaims.Release(pool, rel.claimKey())
-		if remaining == nil || !networkContains(network, rel.addresses) {
-			continue
-		}
-		claim := netapi.Claim{Pool: pool, Key: serviceOwnerOf(remaining).claimKey(), Addresses: serviceAddresses(remaining)}
-		if _, err := c.serviceAddressClaims.Claim(ctx, claim); err != nil {
-			return fmt.Errorf("keep %s claimed: %w", strings.Join(claim.Addresses, ","), err)
-		}
 	}
-	return nil
 }
 
 func restoreServiceClaims(ctx context.Context, reader client.Reader) ([]netapi.Claim, error) {

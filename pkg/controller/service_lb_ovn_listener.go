@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -24,6 +25,7 @@ type serviceListeners struct {
 	ports    []corev1.ServicePort
 	session  bool
 	recorded bool
+	vpc      string
 }
 
 func requestedServiceListeners(svc *corev1.Service) serviceListeners {
@@ -61,8 +63,9 @@ func acceptedServiceListeners(svc *corev1.Service) serviceListeners {
 		}
 		return serviceListeners{}
 	}
+	raw, vpc, _ := strings.Cut(raw, " in ")
 	raw, session := strings.CutSuffix(raw, " (ClientIP)")
-	listeners := serviceListeners{session: session, recorded: true}
+	listeners := serviceListeners{session: session, recorded: true, vpc: vpc}
 	for socket := range strings.SplitSeq(raw, ",") {
 		proto, number, _ := strings.Cut(socket, "/")
 		protocol := corev1.Protocol(proto)
@@ -116,26 +119,88 @@ func (c *Controller) serviceExternalPorts(svc *corev1.Service) ([]corev1.Service
 		}
 		return svc.Spec.Ports, nil
 	}
-	if accepted.session != requestedServiceListeners(svc).session {
-		return nil, nil
+	return accepted.currentPorts(svc), nil
+}
+
+func (l serviceListeners) currentPorts(svc *corev1.Service) []corev1.ServicePort {
+	if l.session != requestedServiceListeners(svc).session {
+		return nil
 	}
 	return slices.DeleteFunc(slices.Clone(svc.Spec.Ports), func(port corev1.ServicePort) bool {
-		return !servicePortsOverlap(accepted.ports, []corev1.ServicePort{port})
-	}), nil
+		return !servicePortsOverlap(l.ports, []corev1.ServicePort{port})
+	})
+}
+
+// Keep the reservation through a refused edit, but retire a frontend whose
+// port has disappeared. There is no longer an EndpointSlice port to reconcile
+// it against, and a backend IP can be reused by an unrelated workload.
+func (c *Controller) retireRemovedServiceListeners(svc *corev1.Service) error {
+	if !c.ovnLbSvcEnabled() || !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+		return nil
+	}
+	ips := serviceAddresses(svc)
+	if len(ips) == 0 {
+		return nil
+	}
+	accepted := acceptedServiceListeners(svc)
+	requested := requestedServiceListeners(svc)
+	if accepted.String() == requested.String() {
+		return nil
+	}
+	if accepted.vpc == "" || len(accepted.ports) == 0 {
+		// With no recorded scope, only the UID on the assigned address can
+		// identify stale listeners. Current ports are reconciled below.
+		return c.releaseRecordedServiceAddresses(svc, ips)
+	}
+	vpc, err := c.vpcsLister.Get(accepted.vpc)
+	if k8serrors.IsNotFound(err) {
+		return c.releaseRecordedServiceAddresses(svc, ips)
+	}
+	if err != nil {
+		return err
+	}
+	lbs := recordedServiceLoadBalancers(vpc)
+	owner := serviceOwnerOf(svc)
+	current := requested.vips(ips, accepted.vpc)
+	for _, vip := range accepted.vips(ips, accepted.vpc) {
+		if slices.Contains(current, vip) {
+			continue
+		}
+		lb := serviceLoadBalancers(lbs, vip.protocol)
+		row := lb[0]
+		if vip.session {
+			row = lb[1]
+		}
+		if row == "" {
+			return c.releaseRecordedServiceAddresses(svc, ips)
+		}
+		if _, err := c.OVNNbClient.LoadBalancerReleaseVip(row, vip.socket, owner.key, string(owner.uid)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Controller) releaseRecordedServiceAddresses(svc *corev1.Service, ips []string) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	return c.releaseServiceFrontends(nil, nil, &ovnLbSvcRelease{
+		serviceOwner: serviceOwnerOf(svc), addresses: ips, unknownPorts: true,
+	})
 }
 
 // The allocator has one worker. A new or edited sharer must see the
 // previous grant before it can take over the shared IPAM claim, even
 // when the informer has not delivered that UpdateStatus yet.
 func needsLiveServicePeers(svc *corev1.Service) bool {
-	shared := svc.Annotations[util.LoadBalancerSharedIPAnnotation] != ""
 	if len(serviceAddresses(svc)) == 0 {
-		return shared
+		return true
 	}
 	previous := acceptedServiceListeners(svc)
 	// A user can drop the sharing key in the same edit that changes a
 	// listener. The old address can still be in use by another Service.
-	return shared && !previous.recorded || previous.String() != requestedServiceListeners(svc).String()
+	return !previous.recorded || previous.String() != requestedServiceListeners(svc).String()
 }
 
 func (c *Controller) liveServicePeers(svc *corev1.Service) ([]*corev1.Service, error) {
@@ -156,12 +221,13 @@ func (c *Controller) liveServicePeers(svc *corev1.Service) ([]*corev1.Service, e
 	return others, nil
 }
 
-func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string) error {
+func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string, vpcName string) error {
 	current := serviceAddresses(svc)
 	previous := acceptedServiceListeners(svc)
 	requested := requestedServiceListeners(svc)
 	shared := svc.Annotations[util.LoadBalancerSharedIPAnnotation] != ""
-	if slices.Equal(current, ips) && (previous.recorded || !shared) && previous.String() == requested.String() {
+	moved := previous.vpc != "" && previous.vpc != vpcName
+	if !moved && slices.Equal(current, ips) && (previous.recorded || !shared) && previous.String() == requested.String() {
 		return nil
 	}
 	if len(current) == 0 && !shared {
@@ -170,7 +236,7 @@ func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string) 
 	// A legacy assignment can predate the current spec. Check actual owners
 	// before touching any row, then retire only this UID's obsolete records.
 	// Keep the old reservation until every release has succeeded.
-	vpc, err := c.vpcsLister.Get(c.ovnLbSvcVpc(svc))
+	vpc, err := c.vpcsLister.Get(vpcName)
 	if err != nil {
 		return err
 	}
@@ -208,6 +274,10 @@ func (c *Controller) prepareServiceListeners(svc *corev1.Service, ips []string) 
 				}
 			}
 		}
+	}
+	if moved {
+		// Do not carry forwarding to the old VPC across the new grant.
+		return c.releaseRecordedServiceAddresses(svc, current)
 	}
 	for _, old := range obsolete {
 		if _, err := c.OVNNbClient.LoadBalancerReleaseVip(old.lb, old.socket, owner.key, string(owner.uid)); err != nil {

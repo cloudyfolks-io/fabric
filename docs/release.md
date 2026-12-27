@@ -478,9 +478,13 @@ checked. A public `LoadBalancer` says it for each listener in
 `healthCheck.enabled`, and `netconvert` sets it to `false` where the old
 object had the annotation `false`.
 
-The native allocator records the Service UID, addresses and listeners in
+The native allocator records the Service UID, addresses, VPC and listeners in
 the `fabric.cloudyfolks.io/LoadBalancerAllocated` condition. An edit that
 conflicts with a shared listener cannot add backends to that listener.
+Fabric keeps the reservation for the previous port but stops forwarding
+when the Service no longer declares that port. Restoring it lets Fabric
+reconcile its current backends. Cleanup uses the VPC recorded at allocation
+even if a Service update removes the VPC annotation.
 If another controller replaces an assigned ingress address, Fabric keeps
 the old reservation until it withdraws its OVN frontends. It leaves the
 other controller's ingress entries in place.

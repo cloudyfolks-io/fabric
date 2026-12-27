@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,8 +15,11 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
+	mockovs "github.com/cloudyfolks-io/fabric/mocks/pkg/ovs"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -331,4 +335,140 @@ func TestServicePartialIngressCannotRecreateTheMissingFamily(t *testing.T) {
 	require.Empty(t, f.held("pool", "web"))
 	require.Equal(t, []string{foreign}, ingressIPs(f.get("web")))
 	require.False(t, hasOvnLbSvcStatus(f.get("web")))
+}
+
+func TestServiceSharedClaimOutlivesLostBorrowerIngress(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		stale, changedClass bool
+	}{
+		{name: "terminating borrower"},
+		{name: "informer missed the borrower's grant", stale: true},
+		{name: "borrower has left the class", changedClass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := sharedListenerService("a", 80, listenerIP)
+			peer := sharedListenerService("b", 443, listenerIP)
+			setOvnLbSvcAllocation(peer, []string{listenerIP}, peer.Generation)
+			peer.Status.LoadBalancer.Ingress = nil
+			now := metav1.Now()
+			peer.DeletionTimestamp = &now
+			peer.Finalizers = []string{"example.org/drain"}
+			if tc.changedClass {
+				peer.Spec.Type, peer.Spec.LoadBalancerClass = corev1.ServiceTypeClusterIP, nil
+			}
+			require.Empty(t, serviceAddresses(peer))
+			other := servedService("other", 443, map[string]string{util.LoadBalancerIPsAnnotation: listenerIP})
+			f := newLbFixture(t, []*corev1.Service{peer, other}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+			rel := newOvnLbSvcRelease(owner, util.DefaultVpc)
+			f.hold("pool", rel.claimKey(), listenerIP)
+			require.NoError(t, f.sync("b"))
+			vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "tcp"}}
+			require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Update(vpc))
+			ovn := f.fc.mockOvnClient.EXPECT()
+			ovn.LoadBalancerReleaseVip("tcp", listenerIP+":80", rel.key, string(rel.uid)).Return(true, nil).Times(2)
+			lister := f.c.servicesLister
+			if tc.stale {
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+				f.c.servicesLister = corelisters.NewServiceLister(indexer)
+			}
+			f.addresses.Fail(errors.New("IPAM unavailable"))
+			require.ErrorContains(t, f.c.handleDelOvnLbSvc(rel), "IPAM unavailable")
+			held, exists := f.addresses.Held("pool", rel.claimKey())
+			require.True(t, exists)
+			require.Equal(t, []string{listenerIP}, held.Addresses)
+			f.addresses.Fail(nil)
+			require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+			f.c.servicesLister = lister
+			_, exists = f.addresses.Held("pool", rel.claimKey())
+			require.False(t, exists)
+			require.Equal(t, []string{listenerIP}, f.held("pool", "b"))
+			require.ErrorContains(t, f.sync("other"), listenerIP)
+			require.Empty(t, f.held("pool", "other"))
+			require.Empty(t, ingressIPs(f.get("other")))
+
+			// Its final snapshot still has no ingress. Only successful UID-checked
+			// withdrawal permits the unrelated Service to take the address.
+			require.NoError(t, f.c.config.KubeClient.CoreV1().Services(peer.Namespace).Delete(t.Context(), peer.Name, metav1.DeleteOptions{}))
+			f.c.delOvnLbSvcQueue = newTypedRateLimitingQueue[*ovnLbSvcRelease]("DelOvnLbSvc", nil)
+			t.Cleanup(f.c.delOvnLbSvcQueue.ShutDown)
+			f.c.enqueueDeleteService(cache.DeletedFinalStateUnknown{Key: "default/b", Obj: peer})
+			require.Equal(t, 1, f.c.delOvnLbSvcQueue.Len())
+			last, shutdown := f.c.delOvnLbSvcQueue.Get()
+			require.False(t, shutdown)
+			defer f.c.delOvnLbSvcQueue.Done(last)
+			require.Equal(t, []string{listenerIP}, last.addresses)
+			ovn.LoadBalancerReleaseVip("tcp", listenerIP+":443", last.key, string(last.uid)).Return(false, errors.New("OVN unavailable"))
+			require.ErrorContains(t, f.c.handleDelOvnLbSvc(last), "OVN unavailable")
+			require.Equal(t, []string{listenerIP}, f.held("pool", "b"))
+			ovn.LoadBalancerReleaseVip("tcp", listenerIP+":443", last.key, string(last.uid)).Return(true, nil)
+			require.NoError(t, f.c.handleDelOvnLbSvc(last))
+			require.Empty(t, f.held("pool", "b"))
+			f.hold("pool", serviceOwnerOf(other).claimKey(), listenerIP)
+		})
+	}
+}
+
+func TestServiceSharedReleaseRequiresFreshAssignments(t *testing.T) {
+	owner := sharedListenerService("a", 80, listenerIP)
+	rel := newOvnLbSvcRelease(owner, util.DefaultVpc)
+	f := newLbFixture(t, nil, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", rel.claimKey(), listenerIP)
+	f.c.config.KubeClient.(*fake.Clientset).PrependReactor("list", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("API unavailable")
+	})
+	require.ErrorContains(t, f.c.handleDelOvnLbSvc(rel), "API unavailable")
+	_, held := f.addresses.Held("pool", rel.claimKey())
+	require.True(t, held)
+}
+
+func TestServiceSharedReleaseSeesThePreviousHolder(t *testing.T) {
+	// The new first borrower has published its grant but has not yet
+	// reconciled again to take the reservation from the previous holder.
+	first := sharedListenerService("a", 80, listenerIP)
+	deleted := sharedListenerService("b", 443, listenerIP)
+	old := sharedListenerService("z", 8080, listenerIP)
+	f := newLbFixture(t, []*corev1.Service{old, first}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", serviceOwnerOf(old).claimKey(), listenerIP)
+	require.NoError(t, f.c.handleDelOvnLbSvc(newOvnLbSvcRelease(deleted, util.DefaultVpc)))
+	require.Equal(t, []string{listenerIP}, f.held("pool", "a"))
+	require.Empty(t, f.held("pool", "z"))
+	_, err := f.addresses.Claim(t.Context(), netapi.Claim{Pool: "pool", Key: "ElasticIP/default/other"})
+	require.Error(t, err, "releasing the previous holder must not put a shared address on the free list")
+}
+
+func TestServiceSharedFinalReleaseRetiresDeletedPeer(t *testing.T) {
+	owner := sharedListenerService("a", 80, listenerIP)
+	rel := newOvnLbSvcRelease(owner, util.DefaultVpc)
+	legacy := servedService("legacy", 8080, map[string]string{util.RouterLBRuleVipsAnnotation: listenerIP})
+	legacy.Spec.Type, legacy.Spec.LoadBalancerClass = corev1.ServiceTypeClusterIP, nil
+	f := newLbFixture(t, []*corev1.Service{legacy}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", rel.claimKey(), listenerIP)
+	f.c.config.ClusterTCPLoadBalancer = "tcp"
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "tcp"}}
+	require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Update(vpc))
+	row := ovnnb.LoadBalancer{Name: "tcp", ExternalIDs: map[string]string{
+		"vendor": util.VendorTag,
+		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":80/default/a":        "uid-a||10.0.0.1:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":443/default/b":       "uid-b||10.0.0.2:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":8080/default/legacy": "uid-legacy||10.0.0.3:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + "192.0.2.55:443/default/other":      "uid-other||10.0.0.4:8080",
+	}}
+	// Both sharing Services disappeared, but the second delete is queued
+	// behind the first one. A live legacy frontend and other IPs must survive.
+	ovn := mockovs.NewMockNbClient(gomock.NewController(t))
+	f.c.OVNNbClient = ovn
+	ovn.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":80", rel.key, string(rel.uid)).Return(true, nil).Times(2)
+	ovn.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(filter func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+		require.True(t, filter(&row))
+		return []ovnnb.LoadBalancer{row}, nil
+	}).Times(2)
+	ovn.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":443", "default/b", "uid-b").Return(false, errors.New("peer withdrawal failed"))
+	require.ErrorContains(t, f.c.handleDelOvnLbSvc(rel), "peer withdrawal failed")
+	_, held := f.addresses.Held("pool", rel.claimKey())
+	require.True(t, held)
+	ovn.EXPECT().LoadBalancerReleaseVip("tcp", listenerIP+":443", "default/b", "uid-b").Return(true, nil)
+	require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+	_, held = f.addresses.Held("pool", rel.claimKey())
+	require.False(t, held)
 }

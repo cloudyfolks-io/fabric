@@ -44,7 +44,6 @@ import (
 	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/informer"
 	ovnipam "github.com/cloudyfolks-io/fabric/pkg/ipam"
-	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/addresses"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -110,7 +109,8 @@ type Controller struct {
 	addOrUpdateOvnLbSvcQueue workqueue.TypedRateLimitingInterface[string]
 	delOvnLbSvcQueue         workqueue.TypedRateLimitingInterface[*ovnLbSvcRelease]
 	externalNetworks         ctrlclient.Reader
-	serviceAddressClaims     netapi.Addresses
+	serviceAddressClaims     addresses.Claims
+	serviceClaimMutex        sync.Mutex
 
 	subnetsLister           fabriclister.SubnetLister
 	subnetSynced            cache.InformerSynced

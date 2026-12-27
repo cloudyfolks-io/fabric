@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
+	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -125,10 +127,7 @@ func splitAnnotationIPs(annotation string) []string {
 }
 
 func newOvnLbSvcRelease(svc *corev1.Service, defaultVpc string) *ovnLbSvcRelease {
-	vpc := svc.Annotations[util.VpcAnnotation]
-	if vpc == "" {
-		vpc = svc.Annotations[util.LogicalRouterAnnotation]
-	}
+	vpc := serviceAllocationVpc(svc)
 	if vpc == "" {
 		vpc = defaultVpc
 	}
@@ -276,6 +275,11 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	}
 	requested := slices.DeleteFunc([]string{requestedV4, requestedV6}, func(ip string) bool { return ip == "" })
 
+	// The separate deletion worker must not miss a borrower between the
+	// IPAM decision and its status write. Always take the Service key first.
+	c.serviceClaimMutex.Lock()
+	defer c.serviceClaimMutex.Unlock()
+
 	current := serviceAddresses(svc)
 	moved := slices.ContainsFunc(requested, func(ip string) bool { return !containsServiceIP(current, ip) })
 	if len(current) != 0 && (moved || !networkContains(network, current)) {
@@ -283,7 +287,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		if err = c.reserveServiceAddresses(ctx, svc, network, requested); err != nil {
 			return c.refuseOvnLbSvcAddress(svc, err)
 		}
-		if err = c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter), true); err != nil {
+		if err = c.withdrawOvnLbSvcLocked(newOvnLbSvcRelease(svc, c.config.ClusterRouter), true); err != nil {
 			return err
 		}
 		return fmt.Errorf("service %s leaves %s for external network %s", key, strings.Join(current, ","), network.Name)
@@ -310,7 +314,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	// Publish the allocation before mirroring it. Use the version returned by
 	// UpdateStatus so a concurrent edit or replacement cannot receive this patch.
 	allocated := !slices.Equal(current, lbIPs)
-	if svc, err = c.updateOvnLbSvcStatus(svc, lbIPs, network.Name); err != nil {
+	if svc, err = c.updateOvnLbSvcStatus(svc, lbIPs, network.Name, vpcName); err != nil {
 		return err
 	}
 
@@ -376,11 +380,19 @@ func (c *Controller) checkBgpAnnouncePath(network, vpcName string) string {
 	return ""
 }
 
-func (c *Controller) ovnLbSvcVpc(svc *corev1.Service) string {
-	vpc := svc.Annotations[util.VpcAnnotation]
-	if vpc == "" {
-		vpc = svc.Annotations[util.LogicalRouterAnnotation]
+// The endpoint writer's annotation may have been removed or replaced since
+// the grant. Cleanup and detachment follow the VPC of the actual allocation.
+func serviceAllocationVpc(svc *corev1.Service) string {
+	if ips, _ := serviceAssignment(svc); len(ips) != 0 {
+		if vpc := acceptedServiceListeners(svc).vpc; vpc != "" {
+			return vpc
+		}
 	}
+	return serviceVIPVpc(svc)
+}
+
+func (c *Controller) ovnLbSvcVpc(svc *corev1.Service) string {
+	vpc := serviceAllocationVpc(svc)
 	if vpc == "" {
 		vpc = c.config.ClusterRouter
 	}
@@ -475,15 +487,15 @@ func setOvnLbSvcIngress(svc *corev1.Service, ips []string) {
 	svc.Status.LoadBalancer.Ingress = ingress
 }
 
-func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network string) (*corev1.Service, error) {
-	if err := c.prepareServiceListeners(svc, lbIPs); err != nil {
+func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network, vpcName string) (*corev1.Service, error) {
+	if err := c.prepareServiceListeners(svc, lbIPs, vpcName); err != nil {
 		return nil, c.refuseOvnLbSvcAddress(svc, err)
 	}
 	newSvc := svc.DeepCopy()
 	setOvnLbSvcIngress(newSvc, lbIPs)
 	setOvnLbSvcAllocation(newSvc, lbIPs, svc.Generation)
 	allocation := meta.FindStatusCondition(newSvc.Status.Conditions, ovnLbSvcAllocatedCondition)
-	allocation.Message += " on " + requestedServiceListeners(svc).String()
+	allocation.Message += " on " + requestedServiceListeners(svc).String() + " in " + vpcName
 	meta.SetStatusCondition(&newSvc.Status.Conditions, metav1.Condition{
 		Type:               ovnLbSvcReadyCondition,
 		Status:             metav1.ConditionTrue,
@@ -523,6 +535,12 @@ func (c *Controller) handleDelOvnLbSvc(rel *ovnLbSvcRelease) error {
 // Only a move keeps the reservation for the next reconcile. Deletion,
 // a class change or loss of ingress gives it back to the pool.
 func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
+	c.serviceClaimMutex.Lock()
+	defer c.serviceClaimMutex.Unlock()
+	return c.withdrawOvnLbSvcLocked(rel, moving)
+}
+
+func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) error {
 	namespace, name, err := cache.SplitMetaNamespaceKey(rel.key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", rel.key))
@@ -553,14 +571,10 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 	}
 	klog.Infof("release ovn lb service %s (%s)", rel.key, rel.uid)
 
-	remaining, err := c.remainingOvnLbSvcClaimant(rel.key, rel.addresses)
+	remaining, err := c.remainingOvnLbSvcClaimants(ctx, rel)
 	if err != nil {
 		klog.Error(err)
 		return err
-	}
-	if replaced && intersects(rel.addresses, serviceAddresses(svc)) {
-		// The replacement already reconciled the holder of this shared address.
-		remaining = nil
 	}
 	networks, err := addressNetworks(ctx, c.externalNetworks)
 	if err != nil {
@@ -599,11 +613,22 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 		klog.Error(err)
 		return err
 	}
+	if len(remaining) == 0 && len(rel.addresses) != 0 {
+		if err = c.releaseDeletedServicePeers(ctx, rel); err != nil {
+			return err
+		}
+	}
 
 	// Detachment excludes a Service by name, which would also exclude its replacement.
-	if !replaced && remaining == nil && len(rel.addresses) != 0 {
+	if !replaced && len(remaining) == 0 && len(rel.addresses) != 0 {
 		if err = c.detachVpcLBsFromRouterIfUnused(rel.vpc, rel.key, vpcLBNames); err != nil {
 			klog.Error(err)
+			return err
+		}
+	}
+
+	if len(remaining) != 0 {
+		if err = c.retainServiceAddresses(networks, rel, remaining); err != nil {
 			return err
 		}
 	}
@@ -624,7 +649,47 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 			return err
 		}
 	}
-	return c.releaseServiceAddresses(ctx, networks, rel, remaining, moving)
+	c.releaseServiceAddresses(networks, rel, moving)
+	return nil
+}
+
+// Two sharing Services can both be absent from the API before the first
+// delete reaches this worker. Retire a peer's stale OVN record, just as
+// startup GC would, before returning the address to the pool. Never remove
+// the records of a live Service, including a legacy RouterLBRule frontend.
+func (c *Controller) releaseDeletedServicePeers(ctx context.Context, rel *ovnLbSvcRelease) error {
+	rows, err := c.OVNNbClient.ListLoadBalancers(c.isEngineLoadBalancer)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		for socket, owners := range ovs.LoadBalancerVipOwners(&rows[i]) {
+			ip, _, err := net.SplitHostPort(socket)
+			if err != nil || !containsServiceIP(rel.addresses, ip) {
+				continue
+			}
+			for _, peer := range owners {
+				if peer.Owner == rel.key && peer.UID == string(rel.uid) {
+					continue
+				}
+				namespace, name, err := cache.SplitMetaNamespaceKey(peer.Owner)
+				if err != nil || namespace == "" || name == "" {
+					continue
+				}
+				live, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+				if err != nil && !k8serrors.IsNotFound(err) {
+					return err
+				}
+				if err == nil && string(live.UID) == peer.UID {
+					continue
+				}
+				if _, err = c.OVNNbClient.LoadBalancerReleaseVip(rows[i].Name, socket, peer.Owner, peer.UID); err != nil && !k8serrors.IsNotFound(err) {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Controller) detachVpcLBsFromRouterIfUnused(vpcName, excludeKey string, vpcLBNames set.Set[string]) error {
@@ -652,19 +717,33 @@ func (c *Controller) detachVpcLBsFromRouterIfUnused(vpcName, excludeKey string, 
 	return c.OVNNbClient.LogicalRouterUpdateLoadBalancers(vpcName, ovsdb.MutateOperationDelete, vpcLBNames.UnsortedList()...)
 }
 
-func (c *Controller) remainingOvnLbSvcClaimant(excludeKey string, ips []string) (*corev1.Service, error) {
-	if len(ips) == 0 {
+func (c *Controller) remainingOvnLbSvcClaimants(ctx context.Context, rel *ovnLbSvcRelease) ([]*corev1.Service, error) {
+	if len(rel.addresses) == 0 {
 		return nil, nil
 	}
-	claimed, err := c.claimedOvnLbServices()
+	// A borrower may already be serving before its grant reaches the
+	// informer. A missing ingress or a class change stops new writes, but
+	// the UID-bound assignment remains reserved until OVN withdrawal.
+	services, err := c.config.KubeClient.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
-	// claimedOvnLbServices is sorted by namespace/name, as at startup.
-	for _, cand := range claimed {
-		if cache.MetaObjectToName(cand).String() != excludeKey && intersects(ips, serviceAddresses(cand)) {
-			return cand, nil
+	var remaining []*corev1.Service
+	for i := range services.Items {
+		cand := &services.Items[i]
+		if !isOvnLbSvc(cand, c.config.DefaultLoadBalancerClass) && meta.FindStatusCondition(cand.Status.Conditions, ovnLbSvcAllocatedCondition) == nil {
+			continue
+		}
+		if serviceOwnerOf(cand) == rel.serviceOwner {
+			continue
+		}
+		assigned, _ := serviceAssignment(cand)
+		if intersects(rel.addresses, assigned) {
+			remaining = append(remaining, cand)
 		}
 	}
-	return nil, nil
+	slices.SortFunc(remaining, func(a, b *corev1.Service) int {
+		return strings.Compare(serviceOwnerOf(a).key, serviceOwnerOf(b).key)
+	})
+	return remaining, nil
 }

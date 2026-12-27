@@ -141,6 +141,9 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if svc.UID != cachedService.UID || svc.ResourceVersion != cachedService.ResourceVersion {
 		return fmt.Errorf("service %s changed before its endpoints could be applied", key)
 	}
+	if err := c.retireRemovedServiceListeners(svc); err != nil {
+		return err
+	}
 	endpointSlices = slices.DeleteFunc(endpointSlices, func(slice *discoveryv1.EndpointSlice) bool {
 		owner := metav1.GetControllerOf(slice)
 		return owner != nil && owner.APIVersion == "v1" && owner.Kind == "Service" && (owner.Name != svc.Name || owner.UID != svc.UID)
@@ -192,6 +195,16 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if err != nil {
 		return err
 	}
+	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+		if previous := acceptedServiceListeners(svc).vpc; previous != "" && previous != vpcName {
+			// A move needs the allocator to check the new router first.
+			if err := c.releaseRecordedServiceAddresses(svc, externalIPs); err != nil {
+				return err
+			}
+			externalPorts = nil
+			ignoreHealthCheck = true
+		}
+	}
 
 	vpc, err := c.vpcsLister.Get(vpcName)
 	if err != nil {
@@ -203,7 +216,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if svc.Spec.SessionAffinity == v1.ServiceAffinityClientIP {
 		tcpLb, udpLb, sctpLb = vpc.Status.TCPSessionLoadBalancer, vpc.Status.UDPSessionLoadBalancer, vpc.Status.SctpSessionLoadBalancer
 	}
-	if c.config.EnableOVNLBPreferLocal {
+	if c.config.EnableOVNLBPreferLocal && len(externalPorts) != 0 {
 		if err = c.clearLoadBalancerVIPExternalTrafficLocal(svc, tcpLb, udpLb, sctpLb); err != nil {
 			return err
 		}

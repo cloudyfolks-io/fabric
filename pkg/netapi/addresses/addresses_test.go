@@ -91,6 +91,44 @@ func TestClaimSharesTheAddressOfAReplacedObject(t *testing.T) {
 	require.Equal(t, netv1.ReasonAddressInUse, refusal(t, err))
 }
 
+func TestClaimSharedKeepsBothFamiliesUntilTheLastRelease(t *testing.T) {
+	i := ipam.NewIPAM()
+	require.NoError(t, i.AddOrUpdateSubnet(pool, "203.0.113.0/29,2001:db8::/125", "203.0.113.1,2001:db8::1", nil))
+	a := New(i)
+	first := netapi.Claim{Pool: pool, Key: "Service/default/a/first", Addresses: []string{"203.0.113.3", "2001:db8::3"}}
+	next := netapi.Claim{Pool: pool, Key: "Service/default/b/next", Addresses: first.Addresses}
+	other := netapi.Claim{Pool: pool, Key: "ElasticIP/default/other", Addresses: first.Addresses}
+	_, err := a.Claim(t.Context(), first)
+	require.NoError(t, err)
+	holders := []string{"Service/default/c/other", first.Key}
+	require.Equal(t, netv1.ReasonAddressInUse, refusal(t, a.ClaimShared([]string{"Service/default/a/other-uid"}, next)))
+	require.Error(t, a.ClaimShared(holders, netapi.Claim{Pool: pool, Key: next.Key}))
+	for _, invalid := range [][]string{nil, {first.Key, ""}, {first.Key, next.Key}, {other.Key}, {first.Key + "/next"}} {
+		require.Error(t, a.ClaimShared(invalid, next))
+	}
+	require.Error(t, a.ClaimShared(holders, other))
+	require.NoError(t, a.ClaimShared(holders, next))
+	for _, ip := range first.Addresses {
+		holders, exists := i.IsIPAssignedToOtherPod(ip, pool, other.Key)
+		require.True(t, exists)
+		require.Equal(t, first.Key+","+next.Key, holders)
+	}
+	// A failed status write may retry before or after the donor disappeared.
+	require.NoError(t, a.ClaimShared(holders, next))
+	a.Release(pool, first.Key)
+	require.NoError(t, a.ClaimShared(holders, next))
+	for _, ip := range first.Addresses {
+		holder, exists := i.IsIPAssignedToOtherPod(ip, pool, other.Key)
+		require.True(t, exists)
+		require.Equal(t, next.Key, holder)
+	}
+	_, err = a.Claim(t.Context(), other)
+	require.Equal(t, netv1.ReasonAddressInUse, refusal(t, err))
+	a.Release(pool, next.Key)
+	_, err = a.Claim(t.Context(), other)
+	require.NoError(t, err)
+}
+
 // inStatus is a restorer for one object that holds one address in its status.
 func inStatus(key, address string) netapi.Restorer {
 	return func(context.Context, client.Reader) ([]netapi.Claim, error) {

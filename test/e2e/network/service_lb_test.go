@@ -164,6 +164,7 @@ func serviceLBCheckSharing(f *framework.Framework, lb string, first *corev1.Serv
 	second := framework.MakeService("shared-"+suffix, corev1.ServiceTypeLoadBalancer, map[string]string{
 		util.LoadBalancerPoolAnnotation:     first.Annotations[util.LoadBalancerPoolAnnotation],
 		util.LoadBalancerSharedIPAnnotation: suffix,
+		util.ServiceHealthCheck:             "false",
 	}, first.Spec.Selector, ports, "")
 	second.Spec.LoadBalancerClass = ptr.To(util.LoadBalancerClass)
 	services := f.ServiceClient()
@@ -185,7 +186,7 @@ func serviceLBCheckSharing(f *framework.Framework, lb string, first *corev1.Serv
 	changed.Spec.Selector = labels
 	changed.Spec.Ports[0].Port = 80
 	services.Patch(second, changed)
-	services.WaitUntil(second.Name, func(s *corev1.Service) (bool, error) {
+	refused := services.WaitUntil(second.Name, func(s *corev1.Service) (bool, error) {
 		ready := meta.FindStatusCondition(s.Status.Conditions, "fabric.cloudyfolks.io/LoadBalancerReady")
 		return ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == "PortConflict", nil
 	}, "the shared listener conflicts", time.Second, time.Minute)
@@ -195,9 +196,22 @@ func serviceLBCheckSharing(f *framework.Framework, lb string, first *corev1.Serv
 			return false, err
 		}
 		framework.ExpectEqual(vips[net.JoinHostPort(vip, "80")], original, "the conflicting port must not receive the new backend")
-		framework.ExpectEqual(vips[net.JoinHostPort(vip, "8080")], original, "the last accepted listener should still serve its backend")
-		return vips[net.JoinHostPort(second.Spec.ClusterIP, "80")] == net.JoinHostPort(other.Status.PodIP, "80"), nil
-	}, "the listener still belongs to the first Service")
+		_, stale := vips[net.JoinHostPort(vip, "8080")]
+		return !stale && vips[net.JoinHostPort(second.Spec.ClusterIP, "80")] == net.JoinHostPort(other.Status.PodIP, "80"), nil
+	}, "the original listener is isolated and the removed port no longer forwards to the old backend")
+
+	ginkgo.By("Restoring the second Service on its own listener")
+	restored := refused.DeepCopy()
+	restored.Spec.Ports[0].Port = 8080
+	services.Patch(refused, restored)
+	framework.WaitUntil(time.Second, time.Minute, func(context.Context) (bool, error) {
+		vips, err := serviceLBVIPs(lb)
+		if err != nil {
+			return false, err
+		}
+		framework.ExpectEqual(vips[net.JoinHostPort(vip, "80")], original)
+		return vips[net.JoinHostPort(vip, "8080")] == net.JoinHostPort(other.Status.PodIP, "80"), nil
+	}, "both listeners reach their own backends before deletion")
 }
 
 // The service advertises its L2 address through a port of the cluster router.

@@ -35,8 +35,15 @@ func Replaces(replaced func(holder string) bool, reader client.Reader, restorers
 	return func(a *addresses) { a.replaced, a.reader, a.restorers = replaced, reader, restorers }
 }
 
+// Claims also lets the Service controller transfer a shared reservation
+// without making its addresses available to other IPAM users in between.
+type Claims interface {
+	netapi.Addresses
+	ClaimShared(holders []string, successor netapi.Claim) error
+}
+
 // New returns the Addresses over the IPAM.
-func New(i *ipam.IPAM, options ...Option) netapi.Addresses {
+func New(i *ipam.IPAM, options ...Option) Claims {
 	a := &addresses{ipam: i, replaced: func(string) bool { return false }}
 	for _, option := range options {
 		option(a)
@@ -46,6 +53,42 @@ func New(i *ipam.IPAM, options ...Option) netapi.Addresses {
 
 func (a *addresses) Claim(ctx context.Context, c netapi.Claim) (netapi.Claim, error) {
 	return a.claim(c, func(address string) (bool, error) { return a.recorded(ctx, c, address) })
+}
+
+// ClaimShared reserves the successor's assigned addresses before the caller
+// releases the old holder. Only the exact Service UIDs in the live assignment
+// set can share. A retry may find the successor already holds the addresses.
+func (a *addresses) ClaimShared(holders []string, successor netapi.Claim) error {
+	if len(holders) == 0 || !serviceClaimKey(successor.Key) || successor.Pool == "" || successor.MAC != "" || len(successor.Addresses) == 0 {
+		return errors.New("shared reservation requires Service keys and assigned addresses")
+	}
+	for _, key := range holders {
+		if !serviceClaimKey(key) || key == successor.Key {
+			return fmt.Errorf("invalid shared Service holder %q", key)
+		}
+	}
+	// IPAM indexes holders by canonical address. Check the same strings
+	// that static allocation will use, including both sides of a dual stack.
+	successor.Addresses = slices.Clone(successor.Addresses)
+	var v4, v6 bool
+	for i, ip := range successor.Addresses {
+		addr, err := netip.ParseAddr(ip)
+		addr = addr.Unmap()
+		if err != nil || addr.Zone() != "" || addr.Is4() && v4 || addr.Is6() && v6 {
+			return fmt.Errorf("invalid shared Service assignment %q", ip)
+		}
+		v4, v6 = v4 || addr.Is4(), v6 || addr.Is6()
+		successor.Addresses[i] = addr.String()
+	}
+	transfer := *a
+	transfer.replaced = func(key string) bool { return slices.Contains(holders, key) }
+	_, err := transfer.claim(successor, func(string) (bool, error) { return true, nil })
+	return err
+}
+
+func serviceClaimKey(key string) bool {
+	parts := strings.Split(key, "/")
+	return len(parts) == 4 && parts[0] == "Service" && !slices.Contains(parts, "") && !strings.Contains(key, ",")
 }
 
 // claim is Claim with recorded to say whether the status of the object holds an address.

@@ -70,7 +70,7 @@ func (c *Controller) enqueueDeleteService(obj any) {
 		return
 	}
 
-	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+	if c.ovnLbSvcEnabled() && (isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) || hasOvnLbSvcReservation(svc)) {
 		klog.Infof("enqueue release ovn lb service %s/%s", svc.Namespace, svc.Name)
 		c.delOvnLbSvcQueue.Add(newOvnLbSvcRelease(svc, c.config.ClusterRouter))
 		// claimed services are fully owned by the ovn-lb-svc path; the
@@ -136,6 +136,7 @@ func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 			}
 			if oldSvc.UID != newSvc.UID || portsChanged || oldSvc.Spec.ExternalTrafficPolicy != newSvc.Spec.ExternalTrafficPolicy ||
 				!slices.Equal(serviceAddresses(oldSvc), serviceAddresses(newSvc)) ||
+				serviceAllocationVpc(oldSvc) != serviceAllocationVpc(newSvc) ||
 				acceptedServiceListeners(oldSvc).String() != acceptedServiceListeners(newSvc).String() {
 				c.addOrUpdateEndpointSliceQueue.Add(key)
 			}
@@ -382,8 +383,13 @@ func (c *Controller) activeServiceVIPs(services []*v1.Service) map[serviceVIP]st
 				vips = requestedServiceListeners(svc).vips(util.ServiceClusterIPs(*svc), vpc)
 				accepted := acceptedServiceListeners(svc)
 				ips := serviceAddresses(svc)
-				vips = append(vips, accepted.vips(ips, vpc)...)
-				if len(accepted.ports) == 0 {
+				scope := accepted.vpc
+				if scope == "" {
+					scope = vpc
+				}
+				accepted.ports = accepted.currentPorts(svc)
+				vips = append(vips, accepted.vips(ips, scope)...)
+				if !accepted.recorded && len(accepted.ports) == 0 {
 					// Before migration, preserve this UID's records on the
 					// assigned IP until the allocator can reconcile them.
 					for _, ip := range ips {
