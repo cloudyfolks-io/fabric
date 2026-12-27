@@ -555,6 +555,47 @@ func TestServiceSharedReleaseKeepsSeparatePoolReservations(t *testing.T) {
 	require.Equal(t, map[string][]string{"other": {second}}, f.addresses.Reservations(serviceOwnerOf(c).claimKey()))
 }
 
+func TestServiceBorrowerWithdrawsDespiteOtherPoolReservation(t *testing.T) {
+	const pending = "203.0.113.9"
+	a := sharedListenerService("a", 80, listenerIP)
+	b := sharedListenerService("b", 443, listenerIP)
+	b.Annotations[util.RouterLBRuleVipsAnnotation] = listenerIP
+	setOvnLbSvcAllocation(b, []string{listenerIP}, b.Generation)
+	rel := newOvnLbSvcRelease(b, util.DefaultVpc)
+	cluster := b.DeepCopy()
+	cluster.Spec.Type, cluster.Spec.LoadBalancerClass = corev1.ServiceTypeClusterIP, nil
+	cluster.Status.LoadBalancer.Ingress = nil
+	f := newLbFixture(t, []*corev1.Service{a, cluster},
+		lbExternalNetwork("public", "pool", "192.0.2.0/24", true),
+		lbExternalNetwork("other", "other-pool", "203.0.113.0/24", false))
+	// B's status update failed in the first pool. It is now a borrower in
+	// the second, so the two UIDs hold different addresses in IPAM.
+	f.hold("other-pool", rel.claimKey(), pending)
+	f.hold("pool", serviceOwnerOf(a).claimKey(), listenerIP)
+	row := ovnnb.LoadBalancer{Name: "vpc-old-tcp-load", ExternalIDs: map[string]string{
+		"vendor": util.VendorTag,
+		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":443/default/b": "uid-b||10.0.0.2:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":80/default/a":  "uid-a||10.0.0.1:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + pending + ":80/default/gone":  "old-uid||10.0.0.3:8080",
+	}}
+	ovn := mockovs.NewMockNbClient(gomock.NewController(t))
+	f.c.OVNNbClient = ovn
+	ovn.EXPECT().ListLoadBalancers(gomock.Any()).Return([]ovnnb.LoadBalancer{row}, nil).Times(2)
+	// A is still using the borrowed IP. No live peer is left on pending.
+	ovn.EXPECT().LoadBalancerReleaseVip(row.Name, pending+":80", "default/gone", "old-uid").Return(true, nil).MinTimes(1).MaxTimes(2)
+	ovn.EXPECT().LoadBalancerReleaseVip(row.Name, listenerIP+":443", rel.key, string(rel.uid)).Return(false, errors.New("withdrawal failed"))
+	require.ErrorContains(t, f.c.handleDelOvnLbSvc(rel), "withdrawal failed")
+	require.True(t, hasOvnLbSvcReservation(f.get("b")))
+	require.Equal(t, []string{pending}, f.held("other-pool", "b"))
+	ovn.EXPECT().LoadBalancerReleaseVip(row.Name, listenerIP+":443", rel.key, string(rel.uid)).Return(true, nil)
+	require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+	require.Empty(t, f.addresses.Reservations(rel.claimKey()))
+	require.Empty(t, f.get("b").Annotations[util.RouterLBRuleVipsAnnotation])
+	require.False(t, hasOvnLbSvcStatus(f.get("b")))
+	require.Equal(t, []string{listenerIP}, f.held("pool", "a"))
+	require.Equal(t, []string{listenerIP}, rel.addresses)
+}
+
 func TestServiceSharedFinalReleaseRetiresDeletedPeer(t *testing.T) {
 	owner := sharedListenerService("a", 80, listenerIP)
 	rel := newOvnLbSvcRelease(owner, util.DefaultVpc)

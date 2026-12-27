@@ -370,22 +370,18 @@ func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Se
 	return err
 }
 
-// A departure event can predate a grant, a move or a shared handoff.
-// Prefer the actual reservations of the departing UID. Work on a private
-// copy so a retry always starts from the original watch event.
+// A departure event can predate a grant, a move or a shared handoff. A
+// borrower can also hold an unpublished reservation in another pool.
+// Withdraw both sets of listeners without changing the published grant.
 func (rel ovnLbSvcRelease) withReservations(networks []*netv1.ExternalNetwork, held map[string][]string) *ovnLbSvcRelease {
-	rel.clusterIPs = slices.Clone(rel.clusterIPs)
-	rel.ports = slices.Clone(rel.ports)
-	var current []string
+	rel.addresses = slices.Clone(rel.addresses)
 	for _, network := range networks {
-		if ips := held[network.Status.OVNName]; len(ips) != 0 {
-			current = mergeServiceIPs(current, ips)
+		for _, ip := range held[network.Status.OVNName] {
+			if !containsServiceIP(rel.addresses, ip) {
+				rel.addresses = append(rel.addresses, ip)
+			}
 		}
 	}
-	if len(current) == 0 {
-		current = slices.Clone(rel.addresses)
-	}
-	rel.addresses = current
 	return &rel
 }
 

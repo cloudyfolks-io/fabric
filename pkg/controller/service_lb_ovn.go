@@ -581,6 +581,9 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	if !gone && !replaced && hasOvnLbSvcReservation(svc) {
 		rel = newOvnLbSvcRelease(svc, c.config.ClusterRouter)
 	}
+	// Only the granted addresses can have been mirrored in the annotation.
+	// Reservations recovered below may also include unpublished claims.
+	mirror := strings.Join(rel.addresses, ",")
 	held := c.serviceAddressClaims.Reservations(rel.claimKey())
 	rel = rel.withReservations(networks, held)
 	remaining, err := c.remainingOvnLbSvcClaimants(ctx, rel)
@@ -621,7 +624,7 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 		klog.Error(err)
 		return err
 	}
-	if err = c.releaseStaleServiceRecords(ctx, rel, gone || replaced, len(remaining) == 0); err != nil {
+	if err = c.releaseStaleServiceRecords(ctx, rel, gone || replaced, remaining); err != nil {
 		return err
 	}
 
@@ -642,7 +645,7 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	if !gone && !replaced && hasOvnLbSvcStatus(svc) {
 		// On conflict leave the durable allocation and IPAM claim for a retry.
 		// The patch response supplies the resource version for the status write.
-		if len(rel.addresses) != 0 && svc.Annotations[util.RouterLBRuleVipsAnnotation] == strings.Join(rel.addresses, ",") {
+		if mirror != "" && svc.Annotations[util.RouterLBRuleVipsAnnotation] == mirror {
 			if svc, err = c.patchOvnLbSvcVIP(ctx, svc, nil); err != nil {
 				return err
 			}
@@ -664,13 +667,21 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 // before releasing the IP, even if a peer is staying. Only a departed UID
 // can also lose its ClusterIP. On the last shared release check for peers
 // that disappeared before either deletion was processed.
-func (c *Controller) releaseStaleServiceRecords(ctx context.Context, rel *ovnLbSvcRelease, deleted, last bool) error {
+func (c *Controller) releaseStaleServiceRecords(ctx context.Context, rel *ovnLbSvcRelease, deleted bool, remaining []*corev1.Service) error {
 	if !deleted && len(rel.addresses) == 0 {
 		return nil
 	}
 	rows, err := c.OVNNbClient.ListLoadBalancers(c.isEngineLoadBalancer)
 	if err != nil {
 		return err
+	}
+	// A peer may survive on one address while another is being freed.
+	shared := set.New[string]()
+	for _, svc := range remaining {
+		assigned, _ := serviceAssignment(svc)
+		for _, ip := range assigned {
+			shared.Insert(canonicalIP(ip))
+		}
 	}
 	for i := range rows {
 		for socket, owners := range ovs.LoadBalancerVipOwners(&rows[i]) {
@@ -682,7 +693,7 @@ func (c *Controller) releaseStaleServiceRecords(ctx context.Context, rel *ovnLbS
 						continue
 					}
 				} else {
-					if !last || !withdrawing {
+					if !withdrawing || shared.Has(canonicalIP(ip)) {
 						continue
 					}
 					namespace, name, err := cache.SplitMetaNamespaceKey(peer.Owner)
