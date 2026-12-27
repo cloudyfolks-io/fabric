@@ -455,12 +455,20 @@ frontends are relied on:
 
 `fabric.cloudyfolks.io/service_health_check` turns the checks of a Service off
 only when it is the literal `false`. A missing, empty or other value leaves
-them on for the addresses in `switch_lb_vip` or `router_lb_vip` of the Service
-once it has backends, if at least one of them is IPv4. So on dual stack the
+them on for the native load balancer's allocated ingress addresses and for
+verified Service VIPs once the Service has backends, if at least one of
+these addresses is IPv4. So on dual stack the
 IPv6 addresses are checked too. A frontend with only IPv6 addresses is never
 checked. A public `LoadBalancer` says it for each listener in
 `healthCheck.enabled`, and `netconvert` sets it to `false` where the old
 object had the annotation `false`.
+
+The native allocator records its claim in Service status. A requester cannot
+allocate an address by setting `router_lb_vip` or `switch_lb_vip`. Where
+the native allocator or tenant policy applies, legacy headless Services
+retain only the frontends that OVN records for the same Service UID.
+For a checked ClusterIP, set the annotation to the address Kubernetes
+assigned to that Service.
 
 ## Gateway failover announcements
 

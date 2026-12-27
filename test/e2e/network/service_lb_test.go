@@ -10,6 +10,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
@@ -39,6 +40,38 @@ var _ = framework.SerialDescribe("[group:service-lb]", func() {
 
 		ginkgo.By("Creating a service on external network " + externalNetwork.Name)
 		ports := []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromInt32(80), Protocol: corev1.ProtocolTCP}}
+		ginkgo.By("Checking that a refused address cannot be installed by a VIP annotation")
+		framework.ExpectNotEmpty(externalNetwork.Spec.ExcludeIPs)
+		excluded := externalNetwork.Spec.ExcludeIPs[0]
+		denied := framework.MakeService("refused-"+suffix, corev1.ServiceTypeLoadBalancer, map[string]string{
+			util.LoadBalancerPoolAnnotation: externalNetwork.Name,
+			util.LoadBalancerIPsAnnotation:  excluded,
+			util.RouterLBRuleVipsAnnotation: excluded,
+		}, labels, ports, "")
+		denied.Spec.LoadBalancerClass = ptr.To(util.LoadBalancerClass)
+		ginkgo.DeferCleanup(func() { f.ServiceClient().DeleteSync(denied.Name) })
+		denied = f.ServiceClient().CreateSync(denied, func(s *corev1.Service) (bool, error) {
+			condition := meta.FindStatusCondition(s.Status.Conditions, "fabric.cloudyfolks.io/LoadBalancerReady")
+			return condition != nil && condition.Status == metav1.ConditionFalse && condition.Reason == "AllocationFailed", nil
+		}, "the external address is excluded")
+		framework.ExpectEmpty(denied.Status.LoadBalancer.Ingress)
+		lb := f.VpcClient().Get(util.DefaultVpc).Status.TCPLoadBalancer
+		framework.ExpectNotEmpty(lb)
+		// Seeing the ClusterIP backed by the Pod proves the endpoint writer
+		// has run. Check the same OVN snapshot for the excluded frontend.
+		framework.WaitUntil(time.Second, 2*time.Minute, func(context.Context) (bool, error) {
+			out, _, err := framework.NBExec("ovn-nbctl", "get", "Load_Balancer", lb, "vips")
+			if err != nil {
+				return false, err
+			}
+			vips := string(out)
+			if strings.Contains(vips, fmt.Sprintf("%q", net.JoinHostPort(excluded, "80"))) {
+				return false, fmt.Errorf("excluded address %s was installed on %s", excluded, lb)
+			}
+			return strings.Contains(vips, fmt.Sprintf("%q", net.JoinHostPort(denied.Spec.ClusterIP, "80"))), nil
+		}, "only the allocated ClusterIP is served")
+
+		ginkgo.By("Allocating a public address for a second Service")
 		svc := framework.MakeService("lb-"+suffix, corev1.ServiceTypeLoadBalancer,
 			map[string]string{util.LoadBalancerPoolAnnotation: externalNetwork.Name}, labels, ports, "")
 		svc.Spec.LoadBalancerClass = ptr.To(util.LoadBalancerClass)

@@ -1,0 +1,210 @@
+package controller
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
+)
+
+func TestServiceDelayedReleasePreservesReplacement(t *testing.T) {
+	const oldIP, newIP, router = "192.0.2.10", "192.0.2.20", "tenant"
+	for _, tc := range []struct {
+		name                               string
+		move, beforeStatus, stale, restart bool
+	}{
+		{name: "delete after replacement reconciled"},
+		{name: "move after replacement reconciled", move: true},
+		{name: "replacement has a claim without status", beforeStatus: true},
+		{name: "informer still sees the old UID", stale: true},
+		{name: "after restart", restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := servedService("web", 80, map[string]string{
+				util.VpcAnnotation: router, util.RouterLBRuleVipsAnnotation: oldIP,
+			}, oldIP)
+			previous.UID, previous.ResourceVersion = "previous", "1"
+			previous.Spec.ClusterIP = "10.96.0.10"
+			rel := newOvnLbSvcRelease(previous, util.DefaultVpc)
+			replacement := servedService("web", 80, map[string]string{
+				util.VpcAnnotation: router, util.LoadBalancerIPsAnnotation: newIP,
+			})
+			replacement.ResourceVersion, replacement.Spec.ClusterIP = "2", "10.96.0.20"
+			n := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+			f := newLbFixture(t, []*corev1.Service{replacement}, n)
+			vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: router}}
+			require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Add(vpc))
+			f.hold("pool", rel.claimKey(), oldIP)
+			f.hold("pool", rel.moveKey(), "192.0.2.11")
+			if tc.beforeStatus {
+				f.c.config.KubeClient.(*fake.Clientset).PrependReactor("update", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("status interrupted")
+				})
+				require.ErrorContains(t, f.sync("web"), "status interrupted")
+				require.Empty(t, ingressIPs(f.get("web")))
+			} else {
+				require.NoError(t, f.sync("web"))
+				require.Equal(t, []string{newIP}, ingressIPs(f.get("web")))
+			}
+			before := f.get("web")
+			if tc.restart {
+				restored, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, n, before))
+				require.NoError(t, err)
+				require.Len(t, restored, 1)
+				f = newLbFixture(t, []*corev1.Service{before}, n)
+				_, err = f.addresses.Claim(t.Context(), restored[0])
+				require.NoError(t, err)
+			}
+			f.hold("pool", serviceOwnerOf(before).moveKey(), "192.0.2.21")
+			require.Equal(t, []string{newIP}, f.held("pool", "web"))
+			if tc.stale {
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+				require.NoError(t, indexer.Add(previous))
+				f.c.servicesLister = corelisters.NewServiceLister(indexer)
+			}
+			// A repeated event can withdraw only the old UID, including its
+			// ClusterIP. No router detach or write to the replacement is allowed.
+			row := vpc.DeepCopy()
+			row.Status.TCPLoadBalancer = "tcp"
+			require.NoError(t, f.fc.fakeInformers.vpcInformer.Informer().GetStore().Update(row))
+			for _, ip := range []string{oldIP, previous.Spec.ClusterIP} {
+				f.fc.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", ip+":80", "default/web", "previous").Return(true, nil).Times(2)
+			}
+			client := f.c.config.KubeClient.(*fake.Clientset)
+			client.ClearActions()
+			for range 2 {
+				if tc.move {
+					require.NoError(t, f.c.withdrawOvnLbSvc(rel, true))
+				} else {
+					require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+				}
+			}
+			for _, action := range client.Actions() {
+				require.NotContains(t, []string{"patch", "update"}, action.GetVerb())
+			}
+			require.Equal(t, before, f.get("web"))
+			require.Equal(t, []string{newIP}, f.held("pool", "web"))
+			require.Equal(t, []string{"192.0.2.21"}, f.held("pool", "web/next"))
+			for _, key := range []string{rel.claimKey(), rel.moveKey()} {
+				_, ok := f.addresses.Held("pool", key)
+				require.False(t, ok, key)
+			}
+		})
+	}
+}
+
+func TestServiceMoveRejectsAnOlderVersionOfTheSameUID(t *testing.T) {
+	svc := servedService("web", 80, map[string]string{util.RouterLBRuleVipsAnnotation: "192.0.2.10"}, "192.0.2.10")
+	svc.ResourceVersion = "2"
+	f := newLbFixture(t, []*corev1.Service{svc}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", serviceOwnerOf(svc).claimKey(), "192.0.2.10")
+	rel := newOvnLbSvcRelease(svc, util.DefaultVpc)
+	rel.resourceVersion = "1"
+	require.ErrorContains(t, f.c.withdrawOvnLbSvc(rel, true), "changed")
+	require.NoError(t, f.c.handleDelOvnLbSvc(rel)) // the Service has regained its class
+	require.Equal(t, []string{"192.0.2.10"}, f.held("pool", "web"))
+	require.Equal(t, svc.Status, f.get("web").Status)
+	require.Equal(t, svc.Annotations, f.get("web").Annotations)
+}
+
+func TestServicePreStatusClaimReleasedOnDeletion(t *testing.T) {
+	svc := servedService("web", 80, nil)
+	f := newLbFixture(t, nil, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	owner := serviceOwnerOf(svc)
+	f.hold("pool", owner.claimKey(), "192.0.2.10")
+	f.hold("pool", owner.moveKey(), "192.0.2.20")
+	require.NoError(t, f.c.handleDelOvnLbSvc(newOvnLbSvcRelease(svc, util.DefaultVpc)))
+	for _, key := range []string{owner.claimKey(), owner.moveKey()} {
+		_, held := f.addresses.Held("pool", key)
+		require.False(t, held, key)
+	}
+}
+
+func TestServiceReplacementCanRetryThePredecessorsAddress(t *testing.T) {
+	const ip = "192.0.2.10"
+	previous := servedService("web", 80, nil, ip)
+	previous.UID, previous.ResourceVersion = "previous", "1"
+	replacement := servedService("web", 80, map[string]string{util.LoadBalancerIPsAnnotation: ip})
+	replacement.ResourceVersion = "2"
+	f := newLbFixture(t, []*corev1.Service{replacement}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+	f.hold("pool", serviceOwnerOf(previous).claimKey(), ip)
+
+	// An informer relist can report a replacement as a single update.
+	f.c.delOvnLbSvcQueue = newTypedRateLimitingQueue[*ovnLbSvcRelease]("DelOvnLbSvc", nil)
+	t.Cleanup(f.c.delOvnLbSvcQueue.ShutDown)
+	f.c.enqueueUpdateService(previous, replacement)
+	require.Equal(t, 1, f.c.delOvnLbSvcQueue.Len())
+	rel, shutdown := f.c.delOvnLbSvcQueue.Get()
+	require.False(t, shutdown)
+	defer f.c.delOvnLbSvcQueue.Done(rel)
+	require.Equal(t, previous.UID, rel.uid)
+	require.Equal(t, 1, f.c.addOrUpdateOvnLbSvcQueue.Len())
+	require.Equal(t, 1, f.c.addOrUpdateEndpointSliceQueue.Len())
+
+	require.ErrorContains(t, f.sync("web"), ip)
+	require.Empty(t, f.held("pool", "web"))
+	require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+	require.NoError(t, f.sync("web"))
+	require.NoError(t, f.c.handleDelOvnLbSvc(rel))
+	require.Equal(t, []string{ip}, f.held("pool", "web"))
+	require.Equal(t, []string{ip}, ingressIPs(f.get("web")))
+	require.Equal(t, ip, f.get("web").Annotations[util.RouterLBRuleVipsAnnotation])
+}
+
+func TestServiceVIPWritesUseTheVersionOfTheLastWrite(t *testing.T) {
+	const ip = "192.0.2.10"
+	n := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	t.Run("allocation", func(t *testing.T) {
+		svc := servedService("web", 80, map[string]string{util.LoadBalancerIPsAnnotation: ip})
+		svc.ResourceVersion = "1"
+		f := newLbFixture(t, []*corev1.Service{svc}, n)
+		client := f.c.config.KubeClient.(*fake.Clientset)
+		client.PrependReactor("update", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			require.Equal(t, "status", action.GetSubresource())
+			updated := action.(k8stesting.UpdateAction).GetObject().(*corev1.Service).DeepCopy()
+			require.Equal(t, svc.UID, updated.UID)
+			require.Equal(t, "1", updated.ResourceVersion)
+			updated.ResourceVersion = "2"
+			return true, updated, nil
+		})
+		client.PrependReactor("patch", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			require.JSONEq(t, `{"metadata":{"uid":"uid-web","resourceVersion":"2","annotations":{"fabric.cloudyfolks.io/router_lb_vip":"192.0.2.10"}}}`, string(action.(k8stesting.PatchAction).GetPatch()))
+			return true, nil, errors.New("concurrent replacement")
+		})
+		require.ErrorContains(t, f.c.handleAddOrUpdateOvnLbSvc("default/web"), "concurrent replacement")
+	})
+	t.Run("withdrawal", func(t *testing.T) {
+		svc := servedService("web", 80, map[string]string{util.RouterLBRuleVipsAnnotation: ip}, ip)
+		svc.ResourceVersion, svc.Spec.LoadBalancerClass = "1", new("other.example/lb")
+		f := newLbFixture(t, []*corev1.Service{svc}, n)
+		f.hold("pool", serviceOwnerOf(svc).claimKey(), ip)
+		client := f.c.config.KubeClient.(*fake.Clientset)
+		client.PrependReactor("patch", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			require.JSONEq(t, `{"metadata":{"uid":"uid-web","resourceVersion":"1","annotations":{"fabric.cloudyfolks.io/router_lb_vip":null}}}`, string(action.(k8stesting.PatchAction).GetPatch()))
+			patched := svc.DeepCopy()
+			patched.ResourceVersion = "2"
+			delete(patched.Annotations, util.RouterLBRuleVipsAnnotation)
+			return true, patched, nil
+		})
+		client.PrependReactor("update", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			require.Equal(t, "status", action.GetSubresource())
+			updated := action.(k8stesting.UpdateAction).GetObject().(*corev1.Service)
+			require.Equal(t, svc.UID, updated.UID)
+			require.Equal(t, "2", updated.ResourceVersion)
+			return true, nil, errors.New("concurrent edit")
+		})
+		require.ErrorContains(t, f.sync("web"), "concurrent edit")
+		require.Equal(t, []string{ip}, f.held("pool", "web"))
+		require.Equal(t, []string{ip}, ingressIPs(f.get("web")))
+	})
+}

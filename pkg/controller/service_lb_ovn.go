@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -42,11 +43,13 @@ const (
 )
 
 type ovnLbSvcRelease struct {
-	key   string
-	uid   types.UID
-	vpc   string
-	vips  []string
-	ports []corev1.ServicePort
+	serviceOwner
+	resourceVersion string
+	vpc             string
+	addresses       []string
+	vips            []string
+	clusterIPs      []string
+	ports           []corev1.ServicePort
 }
 
 func (c *Controller) ovnLbSvcEnabled() bool {
@@ -128,12 +131,17 @@ func newOvnLbSvcRelease(svc *corev1.Service, defaultVpc string) *ovnLbSvcRelease
 	if vpc == "" {
 		vpc = defaultVpc
 	}
+	// A legacy annotation can locate an old UID's OVN record for withdrawal.
+	// Never use it to create or transfer an IPAM claim.
+	vips := mergeServiceIPs(splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation]), ingressIPs(svc))
 	return &ovnLbSvcRelease{
-		key:   cache.MetaObjectToName(svc).String(),
-		uid:   svc.UID,
-		vpc:   vpc,
-		vips:  serviceAddresses(svc),
-		ports: svc.Spec.Ports,
+		serviceOwner:    serviceOwnerOf(svc),
+		resourceVersion: svc.ResourceVersion,
+		vpc:             vpc,
+		addresses:       serviceAddresses(svc),
+		vips:            vips,
+		clusterIPs:      util.ServiceClusterIPs(*svc),
+		ports:           svc.Spec.Ports,
 	}
 }
 
@@ -176,7 +184,20 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	c.svcKeyMutex.LockKey(key)
 	defer func() { _ = c.svcKeyMutex.UnlockKey(key) }()
 
-	svc, err := c.servicesLister.Services(namespace).Get(name)
+	// Endpoint changes also enqueue ordinary Services. Only make a live read
+	// for a Service that can acquire or relinquish a native allocation.
+	cached, err := c.servicesLister.Services(namespace).Get(name)
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !isOvnLbSvc(cached, c.config.DefaultLoadBalancerClass) && !servedByOvnLb(cached) {
+		return nil
+	}
+	ctx := context.Background()
+	svc, err := c.config.KubeClient.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			return nil
@@ -185,16 +206,18 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		return err
 	}
 
+	if svc.DeletionTimestamp != nil {
+		return nil
+	}
 	if !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 		if servedByOvnLb(svc) {
 			klog.Infof("service %s lost its ovn loadbalancer claim, releasing", key)
-			return c.releaseOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter))
+			return c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter), false)
 		}
 		return nil
 	}
 	klog.V(3).Infof("handle add/update ovn lb service %s", key)
 
-	ctx := context.Background()
 	network, err := c.serviceExternalNetwork(ctx, svc)
 	if err != nil {
 		if _, ok := errors.AsType[*netapi.Refusal](err); !ok {
@@ -255,7 +278,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		if err = c.reserveServiceAddresses(ctx, svc, network, requested); err != nil {
 			return c.refuseOvnLbSvcAddress(svc, err)
 		}
-		if err = c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter)); err != nil {
+		if err = c.withdrawOvnLbSvc(newOvnLbSvcRelease(svc, c.config.ClusterRouter), true); err != nil {
 			return err
 		}
 		return fmt.Errorf("service %s leaves %s for external network %s", key, strings.Join(current, ","), network.Name)
@@ -279,21 +302,39 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 		}
 	}
 
-	// the status goes first: its update needs the object that was read, the patch does not
-	if err = c.updateOvnLbSvcStatus(svc, lbIPs, network.Name); err != nil {
+	// Publish the allocation before mirroring it. Use the version returned by
+	// UpdateStatus so a concurrent edit or replacement cannot receive this patch.
+	allocated := !slices.Equal(serviceAddresses(svc), lbIPs)
+	if svc, err = c.updateOvnLbSvcStatus(svc, lbIPs, network.Name); err != nil {
 		return err
 	}
 
 	vips := strings.Join(lbIPs, ",")
-	if svc.Annotations[util.RouterLBRuleVipsAnnotation] != vips {
-		patch := util.KVPatch{util.RouterLBRuleVipsAnnotation: vips}
-		if err = util.PatchAnnotations(c.config.KubeClient.CoreV1().Services(namespace), name, patch); err != nil {
+	changed := svc.Annotations[util.RouterLBRuleVipsAnnotation] != vips
+	if changed {
+		if _, err = c.patchOvnLbSvcVIP(ctx, svc, &vips); err != nil {
 			klog.Errorf("failed to patch service %s: %v", key, err)
 			return err
 		}
+	}
+	if allocated || changed {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
 	return nil
+}
+
+func (c *Controller) patchOvnLbSvcVIP(ctx context.Context, svc *corev1.Service, value *string) (*corev1.Service, error) {
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"uid":             svc.UID,
+			"resourceVersion": svc.ResourceVersion,
+			"annotations":     map[string]*string{util.RouterLBRuleVipsAnnotation: value},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c.config.KubeClient.CoreV1().Services(svc.Namespace).Patch(ctx, svc.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 }
 
 // refuseOvnLbSvcAddress shows on the Service why it cannot have an address.
@@ -395,7 +436,7 @@ func (c *Controller) setOvnLbSvcCondition(svc *corev1.Service, status metav1.Con
 	}
 }
 
-func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network string) error {
+func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network string) (*corev1.Service, error) {
 	newSvc := svc.DeepCopy()
 	ingress := make([]corev1.LoadBalancerIngress, 0, len(lbIPs))
 	for _, ip := range lbIPs {
@@ -410,11 +451,12 @@ func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, n
 		ObservedGeneration: svc.Generation,
 	})
 	if equality.Semantic.DeepEqual(newSvc.Status, svc.Status) {
-		return nil
+		return svc, nil
 	}
-	if _, err := c.config.KubeClient.CoreV1().Services(svc.Namespace).UpdateStatus(context.Background(), newSvc, metav1.UpdateOptions{}); err != nil {
+	updated, err := c.config.KubeClient.CoreV1().Services(svc.Namespace).UpdateStatus(context.Background(), newSvc, metav1.UpdateOptions{})
+	if err != nil {
 		klog.Errorf("failed to update status of service %s/%s: %v", svc.Namespace, svc.Name, err)
-		return err
+		return nil, err
 	}
 	if !equality.Semantic.DeepEqual(newSvc.Status.LoadBalancer, svc.Status.LoadBalancer) {
 		c.recorder.Eventf(svc, corev1.EventTypeNormal, reasonOvnLbSvcAllocated, "assigned ip %s from external network %s", strings.Join(lbIPs, ","), network)
@@ -423,7 +465,7 @@ func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, n
 				"externalTrafficPolicy Local behaves as Cluster with preserved client source ip")
 		}
 	}
-	return nil
+	return updated, nil
 }
 
 func (c *Controller) handleDelOvnLbSvc(rel *ovnLbSvcRelease) error {
@@ -434,48 +476,58 @@ func (c *Controller) handleDelOvnLbSvc(rel *ovnLbSvcRelease) error {
 	c.svcKeyMutex.LockKey(rel.key)
 	defer func() { _ = c.svcKeyMutex.UnlockKey(rel.key) }()
 
-	return c.releaseOvnLbSvc(rel)
+	return c.withdrawOvnLbSvc(rel, false)
 }
 
-func (c *Controller) releaseOvnLbSvc(rel *ovnLbSvcRelease) error {
+// A move keeps the reservation for the next reconcile. A deletion or a class
+// change gives it back. In either case only the original UID owns the records.
+func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 	namespace, name, err := cache.SplitMetaNamespaceKey(rel.key)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", rel.key))
 		return nil
 	}
 
-	if svc, err := c.servicesLister.Services(namespace).Get(name); err == nil {
-		if isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) && svc.UID == rel.uid {
+	ctx := context.Background()
+	services := c.config.KubeClient.CoreV1().Services(namespace)
+	svc, err := services.Get(ctx, name, metav1.GetOptions{})
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return err
+	}
+	gone := k8serrors.IsNotFound(err)
+	replaced := !gone && svc.UID != rel.uid
+	if gone || replaced {
+		moving = false
+	} else {
+		if !moving && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 			return nil
 		}
-	} else if !k8serrors.IsNotFound(err) {
-		klog.Error(err)
-		return err
+		if moving && (svc.ResourceVersion != rel.resourceVersion || !isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass)) {
+			return fmt.Errorf("service %s changed before its address could be moved", rel.key)
+		}
 	}
-	if err := c.releaseServiceReservation(context.Background(), rel.key); err != nil {
-		return err
-	}
-	return c.withdrawOvnLbSvc(rel)
-}
+	klog.Infof("release ovn lb service %s (%s)", rel.key, rel.uid)
 
-// withdrawOvnLbSvc takes the frontends and the addresses away from a Service,
-// also from one that still asks to be served.
-func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease) error {
-	namespace, name, err := cache.SplitMetaNamespaceKey(rel.key)
-	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("invalid resource key: %s", rel.key))
-		return nil
-	}
-	klog.Infof("release ovn lb service %s", rel.key)
-
-	remaining, err := c.remainingOvnLbSvcClaimants(rel.key, rel.vips)
+	remaining, err := c.remainingOvnLbSvcClaimant(rel.key, rel.addresses)
 	if err != nil {
 		klog.Error(err)
 		return err
 	}
+	if replaced && intersects(rel.addresses, serviceAddresses(svc)) {
+		// The replacement already reconciled the holder of this shared address.
+		remaining = nil
+	}
+	networks, err := addressNetworks(ctx, c.externalNetworks)
+	if err != nil {
+		return err
+	}
 
-	vipPorts := make([]string, 0, len(rel.vips)*len(rel.ports))
-	for _, ip := range rel.vips {
+	vips := rel.vips
+	if gone || replaced {
+		vips = mergeServiceIPs(vips, rel.clusterIPs)
+	}
+	vipPorts := make([]string, 0, len(vips)*len(rel.ports))
+	for _, ip := range vips {
 		for _, port := range rel.ports {
 			vipPorts = append(vipPorts, util.JoinHostPort(ip, port.Port))
 		}
@@ -503,42 +555,30 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease) error {
 		return err
 	}
 
-	if err = c.releaseServiceAddresses(context.Background(), rel, remaining); err != nil {
-		klog.Error(err)
-		return err
-	}
-	if len(remaining) == 0 {
+	// Detachment excludes a Service by name, which would also exclude its replacement.
+	if !replaced && remaining == nil {
 		if err = c.detachVpcLBsFromRouterIfUnused(rel.vpc, rel.key, vpcLBNames); err != nil {
 			klog.Error(err)
 			return err
 		}
 	}
 
-	svc, err := c.servicesLister.Services(namespace).Get(name)
-	if k8serrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		klog.Error(err)
-		return err
-	}
-	newSvc := svc.DeepCopy()
-	newSvc.Status.LoadBalancer.Ingress = nil
-	meta.RemoveStatusCondition(&newSvc.Status.Conditions, ovnLbSvcReadyCondition)
-	if !equality.Semantic.DeepEqual(newSvc.Status, svc.Status) {
-		if _, err = c.config.KubeClient.CoreV1().Services(namespace).UpdateStatus(context.Background(), newSvc, metav1.UpdateOptions{}); err != nil {
-			klog.Errorf("failed to update status of service %s: %v", rel.key, err)
+	if !gone && !replaced && (moving || servedByOvnLb(svc)) {
+		// On conflict leave the durable allocation and IPAM claim for a retry.
+		// The patch response supplies the resource version for the status write.
+		if svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" {
+			if svc, err = c.patchOvnLbSvcVIP(ctx, svc, nil); err != nil {
+				return err
+			}
+		}
+		newSvc := svc.DeepCopy()
+		newSvc.Status.LoadBalancer.Ingress = nil
+		meta.RemoveStatusCondition(&newSvc.Status.Conditions, ovnLbSvcReadyCondition)
+		if _, err = services.UpdateStatus(ctx, newSvc, metav1.UpdateOptions{}); err != nil {
 			return err
 		}
 	}
-	if svc.Annotations[util.RouterLBRuleVipsAnnotation] != "" {
-		patch := util.KVPatch{util.RouterLBRuleVipsAnnotation: nil}
-		if err = util.PatchAnnotations(c.config.KubeClient.CoreV1().Services(namespace), name, patch); err != nil {
-			klog.Errorf("failed to patch service %s: %v", rel.key, err)
-			return err
-		}
-	}
-	return nil
+	return c.releaseServiceAddresses(ctx, networks, rel, remaining, moving)
 }
 
 func (c *Controller) detachVpcLBsFromRouterIfUnused(vpcName, excludeKey string, vpcLBNames set.Set[string]) error {
@@ -566,21 +606,19 @@ func (c *Controller) detachVpcLBsFromRouterIfUnused(vpcName, excludeKey string, 
 	return c.OVNNbClient.LogicalRouterUpdateLoadBalancers(vpcName, ovsdb.MutateOperationDelete, vpcLBNames.UnsortedList()...)
 }
 
-func (c *Controller) remainingOvnLbSvcClaimants(excludeKey string, ips []string) ([]string, error) {
+func (c *Controller) remainingOvnLbSvcClaimant(excludeKey string, ips []string) (*corev1.Service, error) {
+	if len(ips) == 0 {
+		return nil, nil
+	}
 	claimed, err := c.claimedOvnLbServices()
 	if err != nil {
 		return nil, err
 	}
-	var remaining []string
+	// claimedOvnLbServices is sorted by namespace/name, as at startup.
 	for _, cand := range claimed {
-		candKey := cache.MetaObjectToName(cand).String()
-		if candKey == excludeKey {
-			continue
-		}
-		candIPs := serviceAddresses(cand)
-		if slices.ContainsFunc(candIPs, func(ip string) bool { return slices.Contains(ips, ip) }) {
-			remaining = append(remaining, candKey)
+		if cache.MetaObjectToName(cand).String() != excludeKey && intersects(ips, serviceAddresses(cand)) {
+			return cand, nil
 		}
 	}
-	return remaining, nil
+	return nil, nil
 }

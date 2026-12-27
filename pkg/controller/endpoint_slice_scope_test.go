@@ -8,11 +8,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -141,6 +143,7 @@ func TestServiceEndpointSharedSubnet(t *testing.T) {
 	shared := &netv1.Subnet{ObjectMeta: metav1.ObjectMeta{Namespace: "owner", Name: "shared"}}
 	shared.Spec.AllowedNamespaces.From = netv1.NamespacesFromAll
 	require.NoError(t, c.publicAPI.reader.Create(t.Context(), shared))
+	port := opts.IPs[1].Name
 	for _, tc := range []struct {
 		annotations map[string]string
 		nonPrimary  bool
@@ -163,6 +166,12 @@ func TestServiceEndpointSharedSubnet(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "tenant-vpc", vpc)
 		require.Equal(t, "customer", subnet)
+		ports, err := c.getIPPortMapping(slices, svc, vpc)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{
+			secondary:      port + ":192.168.1.1",
+			"[fd00:1::10]": port + ":192.168.1.1",
+		}, ports.withSource("192.168.1.1"))
 	}
 	c.config.EnableNonPrimaryCNI = false
 
@@ -182,6 +191,10 @@ func TestServiceEndpointSharedSubnet(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "tenant-vpc", vpc)
 	require.Equal(t, "customer", subnet)
+	slice.Endpoints[0].Addresses = append(slice.Endpoints[0].Addresses, "192.0.2.10")
+	ports, err := c.getIPPortMapping([]*discoveryv1.EndpointSlice{slice}, static, vpc)
+	require.NoError(t, err)
+	require.Equal(t, IPPortMapping{secondary: port}, ports)
 	shared.Spec.AllowedNamespaces.From = netv1.NamespacesFromSame
 	require.NoError(t, c.publicAPI.reader.Update(t.Context(), shared))
 	_, _, err = c.getVpcAndSubnetForEndpoints([]*discoveryv1.EndpointSlice{slice}, static)
@@ -240,16 +253,117 @@ func TestServiceEndpointOverlappingAllocations(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, util.DefaultVpc, vpc)
 	require.Equal(t, util.DefaultSubnet, subnet)
+	ports, err := c.getIPPortMapping(slices, svc, vpc)
+	require.NoError(t, err)
+	require.Equal(t, IPPortMapping{pod.Status.PodIP: opts.IPs[0].Name}, ports)
 	svc.Annotations = map[string]string{util.LogicalRouterAnnotation: "tenant-vpc"}
 	vpc, subnet, err = c.getVpcAndSubnetForEndpoints(slices, svc)
 	require.NoError(t, err)
 	require.Equal(t, "tenant-vpc", vpc)
 	require.Equal(t, "customer", subnet)
+	ports, err = c.getIPPortMapping(slices, svc, vpc)
+	require.NoError(t, err)
+	require.Equal(t, IPPortMapping{pod.Status.PodIP: opts.IPs[1].Name}, ports)
+
+	// A static Service has no target to distinguish the two ports.
+	slices[0].Endpoints[0].TargetRef = nil
+	static := twoInterfaceService(map[string]string{util.LogicalRouterAnnotation: util.DefaultVpc, util.LogicalSwitchAnnotation: util.DefaultSubnet}, nil)
+	ports, err = c.getIPPortMapping(slices, static, util.DefaultVpc)
+	require.NoError(t, err)
+	require.Equal(t, IPPortMapping{pod.Status.PodIP: opts.IPs[0].Name}, ports)
+}
+
+func TestServiceHealthCheckUsesRetainedVMPort(t *testing.T) {
+	const address = "192.168.1.10"
+	pod := twoInterfacePod(address)
+	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: kubevirtv1.SchemeGroupVersion.String(), Kind: util.KindVirtualMachineInstance, Name: "retained"}}
+	pod.Annotations[fmt.Sprintf(util.VMAnnotationTemplate, twoInterfaceProvider)] = "wrong-owner"
+	ip := endpointAllocation(pod, twoInterfaceProvider, "customer", "")
+	ip.Name = ovs.PodNameToPortName("retained", pod.Namespace, twoInterfaceProvider)
+	ip.Spec.PodName, ip.Spec.V4IPAddress = "retained", address
+	svc := twoInterfaceService(map[string]string{
+		util.LogicalRouterAnnotation:    "tenant-vpc",
+		util.LogicalSwitchAnnotation:    "customer",
+		util.RouterLBRuleVipsAnnotation: "192.0.2.15",
+	}, map[string]string{"app": "db"})
+	svc.UID, svc.ResourceVersion = "service-uid", "1"
+	svc.Spec.Type, svc.Spec.LoadBalancerClass = corev1.ServiceTypeLoadBalancer, new(util.LoadBalancerClass)
+	svc.Spec.Ports = []corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80}}
+	svc.Status.Conditions = []metav1.Condition{{Type: ovnLbSvcReadyCondition, Status: metav1.ConditionTrue, Reason: reasonOvnLbSvcAllocated}}
+	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.15"}}
+	opts := twoInterfaceTestOptions(pod)
+	opts.IPs = []*fabricv1.IP{ip}
+	opts.Services = []*corev1.Service{svc}
+	opts.Subnets[1].Labels = ownerLabels("Subnet", pod.Namespace, "second")
+	opts.Subnets[1].Annotations = map[string]string{util.HealthCheckSourceAnnotation: "192.168.1.2"}
+	opts.Vpcs = []*fabricv1.Vpc{{
+		ObjectMeta: metav1.ObjectMeta{Name: "tenant-vpc", Labels: ownerLabels("Network", pod.Namespace, "n")},
+		Status:     fabricv1.VpcStatus{TCPLoadBalancer: "tenant-tcp"},
+	}}
+	fc, err := newFakeControllerWithOptions(t, opts)
+	require.NoError(t, err)
+	c := fc.fakeController
+	c.config.EnableKeepVMIP, c.config.EnableLb, c.config.EnableOvnLbSvc = true, true, true
+	startTenants(t, c, pod.Namespace)
+	require.NoError(t, c.publicAPI.reader.Create(t.Context(), &netv1.Subnet{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: "second"}}))
+	require.NoError(t, c.ipam.AddOrUpdateSubnet("customer", "192.168.1.0/24", "192.168.1.1", nil))
+	slice := sharedParentSlice(svc, map[string]int32{"http": 8080}, pod.Status.PodIP)
+	slice.Endpoints[0].TargetRef = &corev1.ObjectReference{Kind: util.KindPod, Name: pod.Name}
+	useSharedParentSlices(t, c, slice)
+
+	fc.mockOvnClient.EXPECT().GetLogicalSwitchPort(ip.Name, true).Return(&ovnnb.LogicalSwitchPort{Name: ip.Name}, nil)
+	fc.mockOvnClient.EXPECT().LoadBalancerClaimVip("tenant-tcp", "192.0.2.15:80", ovs.LoadBalancerVipClaim{
+		Owner: "default/svc", UID: string(svc.UID), Backends: []string{address + ":8080"}, HealthCheck: true,
+		IPPortMappings:         map[string]string{address: ip.Name + ":192.168.1.2"},
+		HealthCheckExternalIDs: map[string]string{util.SwitchLBRuleSubnet: "customer"},
+	}).Return(nil)
+	require.NoError(t, c.handleUpdateEndpointSlice("default/svc"))
+}
+
+func TestServiceHealthCheckRequiresAllocatedAddresses(t *testing.T) {
+	pod := twoInterfacePod("192.168.1.10")
+	opts := twoInterfaceTestOptions(pod)
+	opts.IPs = []*fabricv1.IP{endpointAllocation(pod, util.OvnProvider, util.DefaultSubnet, pod.Status.PodIP)}
+	fc, err := newFakeControllerWithOptions(t, opts)
+	require.NoError(t, err)
+	c := fc.fakeController
+	startTenants(t, c, pod.Namespace)
+	svc := twoInterfaceService(nil, map[string]string{"app": "db"})
+	slice := twoInterfaceSlice(discoveryv1.AddressTypeIPv4, "192.168.1.10")
+	for _, addresses := range [][]string{{"192.168.1.10"}, {pod.Status.PodIP, "192.168.1.10"}} {
+		slice.Endpoints[0].Addresses = addresses
+		mapping, err := c.getIPPortMapping([]*discoveryv1.EndpointSlice{slice}, svc, util.DefaultVpc)
+		require.NoError(t, err)
+		require.Empty(t, mapping)
+	}
+}
+
+func TestStaticServiceHealthCheckSkipsAmbiguousPort(t *testing.T) {
+	const address = "192.168.1.10"
+	pod := twoInterfacePod(address)
+	other := pod.DeepCopy()
+	other.Name = "another"
+	opts := twoInterfaceTestOptions(pod)
+	opts.Pods = append(opts.Pods, other)
+	opts.IPs = []*fabricv1.IP{
+		endpointAllocation(pod, twoInterfaceProvider, "customer", address),
+		endpointAllocation(other, twoInterfaceProvider, "customer", address),
+	}
+	fc, err := newFakeControllerWithOptions(t, opts)
+	require.NoError(t, err)
+	c := fc.fakeController
+	startTenants(t, c, pod.Namespace)
+	slice := twoInterfaceSlice(discoveryv1.AddressTypeIPv4, address)
+	slice.Endpoints[0].TargetRef = nil
+	ports, err := c.getIPPortMapping([]*discoveryv1.EndpointSlice{slice}, twoInterfaceService(nil, nil), "tenant-vpc")
+	require.NoError(t, err)
+	require.Empty(t, ports)
 }
 
 func TestPlatformServiceEndpointKeepsItsRouter(t *testing.T) {
 	pod := twoInterfacePod("192.168.1.10")
 	pod.Annotations[util.LogicalRouterAnnotation] = "platform-router"
+	pod.Annotations[fmt.Sprintf(util.VMAnnotationTemplate, util.OvnProvider)] = "platform-vm"
 	fc, err := newFakeControllerWithOptions(t, twoInterfaceTestOptions(pod))
 	require.NoError(t, err)
 	c := fc.fakeController
@@ -261,4 +375,7 @@ func TestPlatformServiceEndpointKeepsItsRouter(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "platform-router", vpc)
 	require.Equal(t, util.DefaultSubnet, subnet)
+	mapping, err := c.getIPPortMapping([]*discoveryv1.EndpointSlice{slice}, svc, vpc)
+	require.NoError(t, err)
+	require.Equal(t, IPPortMapping{pod.Status.PodIP: "platform-vm.default"}, mapping)
 }

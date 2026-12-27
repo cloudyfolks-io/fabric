@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +62,8 @@ func servedService(name string, port int32, annotations map[string]string, ingre
 type lbFixture struct {
 	t         *testing.T
 	c         *Controller
+	fc        *fakeController
+	owners    map[string]serviceOwner
 	addresses *netapitest.Addresses
 }
 
@@ -75,6 +78,8 @@ func newLbFixture(t *testing.T, services []*corev1.Service, networks ...runtime.
 	c.config.EnableOvnLbSvc, c.config.EnableLb = true, true
 	c.addOrUpdateEndpointSliceQueue = newTypedRateLimitingQueue[string]("UpdateEndpointSlice", nil)
 	c.addOrUpdateOvnLbSvcQueue = newTypedRateLimitingQueue[string]("AddOrUpdateOvnLbSvc", nil)
+	t.Cleanup(c.addOrUpdateEndpointSliceQueue.ShutDown)
+	t.Cleanup(c.addOrUpdateOvnLbSvcQueue.ShutDown)
 	addresses := &netapitest.Addresses{}
 	c.serviceAddressClaims = addresses
 	c.externalNetworks = externalNetworkClient(t, networks...)
@@ -82,7 +87,11 @@ func newLbFixture(t *testing.T, services []*corev1.Service, networks ...runtime.
 	fc.mockOvnClient.EXPECT().GetLogicalRouterPort(util.DefaultVpc+"-detached", true).Return(nil, nil).AnyTimes()
 	fc.mockOvnClient.EXPECT().SetLogicalSwitchPortNatAddresses(gomock.Any(), "router").Return(nil).AnyTimes()
 	fc.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).Return(nil, nil).AnyTimes()
-	return &lbFixture{t: t, c: c, addresses: addresses}
+	owners := make(map[string]serviceOwner, len(services))
+	for _, svc := range services {
+		owners[svc.Name] = serviceOwnerOf(svc)
+	}
+	return &lbFixture{t: t, c: c, fc: fc, owners: owners, addresses: addresses}
 }
 
 func (f *lbFixture) get(name string) *corev1.Service {
@@ -105,7 +114,15 @@ func (f *lbFixture) sync(name string) error {
 }
 
 func (f *lbFixture) held(pool, service string) []string {
-	claim, _ := f.addresses.Held(pool, "Service/default/"+service)
+	f.t.Helper()
+	name, next := strings.CutSuffix(service, "/next")
+	owner, ok := f.owners[name]
+	require.True(f.t, ok, "unknown fixture service %s", name)
+	key := owner.claimKey()
+	if next {
+		key = owner.moveKey()
+	}
+	claim, _ := f.addresses.Held(pool, key)
 	return claim.Addresses
 }
 
@@ -197,16 +214,17 @@ func TestServiceKeepsItsAddress(t *testing.T) {
 func TestServiceMovesToARequestedAddress(t *testing.T) {
 	f := newLbFixture(t, []*corev1.Service{servedService("web", 80, map[string]string{util.LoadBalancerIPsAnnotation: "192.0.2.20"}, "192.0.2.10")},
 		lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
-	_, err := f.addresses.Claim(t.Context(), netapi.Claim{Pool: "pool", Key: "Service/default/web", Addresses: []string{"192.0.2.10"}})
-	require.NoError(t, err)
+	f.hold("pool", f.owners["web"].claimKey(), "192.0.2.10")
 
 	require.Error(t, f.sync("web"))
 	require.Empty(t, ingressIPs(f.get("web")))
 	require.Empty(t, f.held("pool", "web"))
+	require.Equal(t, []string{"192.0.2.20"}, f.held("pool", "web/next"))
 
 	require.NoError(t, f.sync("web"))
 	require.Equal(t, []string{"192.0.2.20"}, ingressIPs(f.get("web")))
 	require.Equal(t, []string{"192.0.2.20"}, f.held("pool", "web"))
+	require.Empty(t, f.held("pool", "web/next"))
 }
 
 func TestServiceNeedsAPermittedAndReachableNetwork(t *testing.T) {
@@ -302,12 +320,13 @@ func TestServiceThatLosesTheClaimGivesTheAddressBack(t *testing.T) {
 	other := "example.com/other"
 	svc.Spec.LoadBalancerClass = &other
 	f := newLbFixture(t, []*corev1.Service{svc}, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
-	_, err := f.addresses.Claim(t.Context(), netapi.Claim{Pool: "pool", Key: "Service/default/web", Addresses: []string{"192.0.2.10"}})
-	require.NoError(t, err)
+	f.hold("pool", serviceOwnerOf(svc).claimKey(), "192.0.2.10")
+	f.hold("pool", serviceOwnerOf(svc).moveKey(), "192.0.2.20")
 
 	require.NoError(t, f.sync("web"))
 
 	require.Empty(t, f.held("pool", "web"))
+	require.Empty(t, f.held("pool", "web/next"))
 	require.Empty(t, ingressIPs(f.get("web")))
 	require.NotContains(t, f.get("web").Annotations, util.RouterLBRuleVipsAnnotation)
 }
@@ -317,9 +336,10 @@ func TestRestoreServiceClaims(t *testing.T) {
 	foreign.Status.Conditions = nil
 	reader := externalNetworkClient(t,
 		lbExternalNetwork("public", "pool", "192.0.2.0/24", true),
+		servedService("spoofed", 80, map[string]string{util.RouterLBRuleVipsAnnotation: "192.0.2.20"}),
 		servedService("b", 443, nil, "192.0.2.10"),
 		servedService("a", 80, nil, "192.0.2.10"),
-		servedService("web", 80, nil, "192.0.2.11"),
+		servedService("web", 80, map[string]string{util.RouterLBRuleVipsAnnotation: "192.0.2.20"}, "192.0.2.11"),
 		servedService("elsewhere", 80, nil, "203.0.113.1"),
 		foreign,
 	)
@@ -328,8 +348,8 @@ func TestRestoreServiceClaims(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, []netapi.Claim{
-		{Pool: "pool", Key: "Service/default/a", Addresses: []string{"192.0.2.10"}},
-		{Pool: "pool", Key: "Service/default/web", Addresses: []string{"192.0.2.11"}},
+		{Pool: "pool", Key: "Service/default/a/uid-a", Addresses: []string{"192.0.2.10"}},
+		{Pool: "pool", Key: "Service/default/web/uid-web", Addresses: []string{"192.0.2.11"}},
 	}, claims)
 	require.NotEmpty(t, netapi.Restorers())
 }

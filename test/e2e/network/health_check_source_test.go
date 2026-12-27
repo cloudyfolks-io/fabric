@@ -19,16 +19,19 @@ var _ = framework.Describe("[group:network] health check source", func() {
 	ginkgo.It("probes a Service backend from the address recorded on its Subnet", func() {
 		ns := f.Namespace.Name
 		labels := map[string]string{"app": "vip-backend"}
+		service := framework.MakeService("vip-checked", corev1.ServiceTypeClusterIP, map[string]string{
+			util.LogicalSwitchAnnotation: util.DefaultSubnet,
+			util.LogicalRouterAnnotation: util.DefaultVpc,
+			util.VpcAnnotation:           util.DefaultVpc,
+		}, labels, []corev1.ServicePort{{Name: "http", Port: 80}}, corev1.ServiceAffinityNone)
+		// Check the VIP Kubernetes assigned. An annotation on a new headless
+		// Service cannot establish ownership of an arbitrary frontend.
+		service = f.ServiceClient().Create(service)
+		checked := service.DeepCopy()
+		checked.Annotations[util.SwitchLBRuleVipsAnnotation] = service.Spec.ClusterIP
+		f.ServiceClient().Patch(service, checked)
 		pod := f.PodClient().CreateSync(framework.MakePod(ns, "vip-backend", labels, nil,
 			framework.AgnhostImage, nil, []string{"netexec", "--http-port=80"}))
-		service := framework.MakeService("vip-checked", corev1.ServiceTypeClusterIP, map[string]string{
-			util.SwitchLBRuleVipsAnnotation: "10.96.199.10",
-			util.LogicalSwitchAnnotation:    util.DefaultSubnet,
-			util.LogicalRouterAnnotation:    util.DefaultVpc,
-			util.VpcAnnotation:              util.DefaultVpc,
-		}, labels, []corev1.ServicePort{{Name: "http", Port: 80}}, corev1.ServiceAffinityNone)
-		service.Spec.ClusterIP = corev1.ClusterIPNone
-		_ = f.ServiceClient().Create(service)
 
 		var source string
 		gomega.Eventually(func() string {

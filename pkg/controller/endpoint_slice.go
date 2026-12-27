@@ -29,6 +29,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
+// IPPortMapping maps each backend address to its logical switch port.
 type IPPortMapping map[string]string
 
 func getServiceForEndpointSlice(endpointSlice *discoveryv1.EndpointSlice) string {
@@ -153,19 +154,11 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		isPreferLocalBackend = false
 	)
 
-	annotationVips := serviceAnnotationVips(svc)
-	lbVips := getVipIps(svc)
-	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
-		annotationVips = splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation])
-		clusterIPs := util.ServiceClusterIPs(*svc)
-		lbVips = slices.DeleteFunc(lbVips, func(ip string) bool {
-			return !slices.Contains(annotationVips, ip) && !slices.Contains(clusterIPs, ip)
-		})
-	}
+	lbVips, checkedVips, legacyVips := c.serviceFrontendIPs(svc)
 	if len(lbVips) == 0 {
 		return nil
 	}
-	for _, ip := range annotationVips {
+	for _, ip := range checkedVips {
 		if util.CheckProtocol(ip) == fabricv1.ProtocolIPv4 && !serviceHealthChecksDisabled(svc) {
 			ignoreHealthCheck = false
 		}
@@ -229,8 +222,9 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 
 	// returned at the end, so that a probe VIP that is not ready does not hold back forwarding
 	var probeVipErr error
+	var backendPorts IPPortMapping
 	for _, lbVip := range lbVips {
-		skipHealthCheck := ignoreHealthCheck || !slices.Contains(annotationVips, lbVip)
+		skipHealthCheck := ignoreHealthCheck || !slices.Contains(checkedVips, lbVip)
 		for _, port := range svc.Spec.Ports {
 			var lb string
 			switch port.Protocol {
@@ -246,18 +240,37 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 			}
 
 			var (
-				vip, checkIP             string
+				checkIP                  string
 				backends                 []string
 				ipPortMapping, externals map[string]string
 			)
 
+			vip := util.JoinHostPort(lbVip, port.Port)
 			backends = c.getEndpointBackend(endpointSlices, port, lbVip)
 			if len(backends) != 0 {
+				if slices.Contains(legacyVips, lbVip) {
+					row, err := c.OVNNbClient.GetLoadBalancer(lb, true)
+					if err != nil {
+						return err
+					}
+					if !slices.ContainsFunc(ovs.LoadBalancerVipOwners(row)[vip], func(owner ovs.LoadBalancerVipOwner) bool {
+						return owner.Owner == key && owner.UID == string(svc.UID)
+					}) {
+						continue
+					}
+				}
 				healthCheck := !skipHealthCheck
+				// Check and program the same ports, even if the informer changes in between.
+				if (healthCheck || isPreferLocalBackend) && backendPorts == nil {
+					backendPorts, err = c.getIPPortMapping(endpointSlices, svc, vpcName)
+					if err != nil {
+						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
+					}
+				}
 				var stopped map[string]string
 				if healthCheck {
 					// OVN forwards only to mapped backends once a frontend is checked.
-					if healthCheck, stopped, err = c.allBackendsMapped(lb, endpointSlices, svc, backends); err != nil {
+					if healthCheck, stopped, err = c.allBackendsMapped(lb, endpointSlices, backendPorts, backends); err != nil {
 						return err
 					}
 				}
@@ -278,10 +291,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					checkIP = util.MasqueradeCheckIP
 				}
 				if (healthCheck && checkIP != "") || isPreferLocalBackend {
-					ipPortMapping, err = c.getIPPortMapping(endpointSlices, svc, checkIP)
-					if err != nil {
-						return fmt.Errorf("couldn't get ip port mapping for svc %s/%s: %w", svc.Namespace, svc.Name, err)
-					}
+					ipPortMapping = backendPorts.withSource(checkIP)
 				}
 				if healthCheck && len(stopped) != 0 {
 					// the claim removes the mappings that it does not name
@@ -289,7 +299,6 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					maps.Copy(merged, ipPortMapping)
 					ipPortMapping = merged
 				}
-				vip = util.JoinHostPort(lbVip, port.Port)
 				klog.Infof("claim vip endpoint %s with backends %v on LB %s for service %s", vip, backends, lb, key)
 				// The claim records this Service as a user of the frontend on this
 				// row. Other users keep their backends, and the check stays while
@@ -321,7 +330,6 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 					}
 				}
 			} else {
-				vip = util.JoinHostPort(lbVip, port.Port)
 				klog.V(3).Infof("release vip endpoint %s on LB %s for service %s", vip, lb, key)
 				// Without backends this Service only withdraws its own record. A
 				// frontend that other Services use, or that carries no record of
@@ -402,6 +410,7 @@ func (c *Controller) replaceEndpointAddressesWithSecondaryIPs(endpointSlices []*
 
 type servicePodNetwork struct {
 	vpc, subnet string
+	portName    string
 	addresses   []string
 	isDefault   bool
 }
@@ -410,10 +419,13 @@ func (n servicePodNetwork) matches(vpc, subnet string) bool {
 	return (vpc == "" || n.vpc == vpc) && (subnet == "" || n.subnet == subnet)
 }
 
-// servicePodNetworks uses the same allocation for choosing a secondary address and
-// finding the router that serves it. Pod annotations alone cannot prove either.
+func (c *Controller) serviceUsesIPRecords(namespace string) bool {
+	return c.publicAPI.reader != nil && !c.isPlatformNamespace(namespace)
+}
+
+// The backend address, router and logical port must come from the same allocation.
 func (c *Controller) servicePodNetworks(pod *v1.Pod) ([]servicePodNetwork, error) {
-	recorded := c.publicAPI.reader != nil && !c.isPlatformNamespace(pod.Namespace)
+	recorded := c.serviceUsesIPRecords(pod.Namespace)
 	var err error
 	if recorded {
 		// A patched switch can otherwise hide the interface from getPodFabricNets.
@@ -437,6 +449,8 @@ func (c *Controller) servicePodNetworks(pod *v1.Pod) ([]servicePodNetwork, error
 			if ip == nil || !ip.DeletionTimestamp.IsZero() {
 				continue
 			}
+			// ipRecord checked the port owner, including a VM retaining its IP.
+			network.portName = ip.Name
 			network.vpc, network.subnet = subnet.Spec.Vpc, subnet.Name
 			if network.vpc == "" {
 				network.vpc = c.config.ClusterRouter
@@ -446,6 +460,7 @@ func (c *Controller) servicePodNetworks(pod *v1.Pod) ([]servicePodNetwork, error
 				addresses = util.GetStringIP(ip.Spec.V4IPAddress, ip.Spec.V6IPAddress)
 			}
 		} else {
+			network.portName = getEndpointTargetLSPNameFromProvider(pod, n.ProviderName)
 			network.vpc = pod.Annotations[fmt.Sprintf(util.LogicalRouterAnnotationTemplate, n.ProviderName)]
 			network.subnet = pod.Annotations[fmt.Sprintf(util.LogicalSwitchAnnotationTemplate, n.ProviderName)]
 			addresses = pod.Annotations[fmt.Sprintf(util.IPAddressAnnotationTemplate, n.ProviderName)]
@@ -605,11 +620,7 @@ func (c *Controller) enqueueStaticEndpointUpdateInNamespace(namespace string) {
 // A backend of a pod being deleted does not count: it must not take the check from the others. A
 // backend that only has a mapping from earlier, such as a stopped VM in a static list, does count:
 // OVN sends it nothing until its port is back. Those mappings are returned.
-func (c *Controller) allBackendsMapped(lbName string, endpointSlices []*discoveryv1.EndpointSlice, svc *v1.Service, backends []string) (bool, map[string]string, error) {
-	mapping, err := c.getIPPortMapping(endpointSlices, svc, "")
-	if err != nil {
-		return false, nil, err
-	}
+func (c *Controller) allBackendsMapped(lbName string, endpointSlices []*discoveryv1.EndpointSlice, ports IPPortMapping, backends []string) (bool, map[string]string, error) {
 	leaving := c.leavingPodAddresses(endpointSlices)
 	mapped := false
 	stopped := make(map[string]string)
@@ -619,12 +630,8 @@ func (c *Controller) allBackendsMapped(lbName string, endpointSlices []*discover
 		if err != nil {
 			return false, nil, err
 		}
-		key := ip
-		if util.CheckProtocol(ip) == fabricv1.ProtocolIPv6 {
-			key = fmt.Sprintf("[%s]", ip)
-		}
 		var lsp *ovnnb.LogicalSwitchPort
-		if lspName, _, _ := strings.Cut(mapping[key], ":"); lspName != "" {
+		if lspName := ports[ip]; lspName != "" {
 			if lsp, err = c.OVNNbClient.GetLogicalSwitchPort(lspName, true); err != nil {
 				return false, nil, err
 			}
@@ -638,6 +645,7 @@ func (c *Controller) allBackendsMapped(lbName string, endpointSlices []*discover
 					return false, nil, err
 				}
 			}
+			key := ipPortMappingKey(ip)
 			if lb.IPPortMappings[key] == "" {
 				return false, nil, nil
 			}
@@ -656,7 +664,11 @@ func (c *Controller) leavingPodAddresses(endpointSlices []*discoveryv1.EndpointS
 			if endpoint.TargetRef == nil || endpoint.TargetRef.Kind != util.KindPod {
 				continue
 			}
-			pod, err := c.podsLister.Pods(endpoint.TargetRef.Namespace).Get(endpoint.TargetRef.Name)
+			namespace := endpoint.TargetRef.Namespace
+			if namespace == "" {
+				namespace = slice.Namespace
+			}
+			pod, err := c.podsLister.Pods(namespace).Get(endpoint.TargetRef.Name)
 			if errors.IsNotFound(err) || (err == nil && !pod.DeletionTimestamp.IsZero()) {
 				for _, address := range endpoint.Addresses {
 					leaving[address] = true
@@ -696,8 +708,8 @@ func (c *Controller) programmedHealthCheck(lbName, vip string) (bool, string, er
 
 // serviceHealthChecksDisabled is the one place that defines Fabric's default:
 // checks are off only for the literal "false". A missing, empty or any other
-// value leaves them on, and they are then programmed for the IPv4 addresses in
-// the switch_lb_vip or router_lb_vip annotation once the Service has backends.
+// value leaves them on for allocated frontends and verified legacy VIPs once
+// the Service has backends and at least one of its checked addresses is IPv4.
 // Do not change this default without recording the intent of every existing
 // listener: see "Health-check default" in docs/release.md.
 func serviceHealthChecksDisabled(service *v1.Service) bool {
@@ -788,7 +800,7 @@ func (c *Controller) getVpcAndSubnetForEndpoints(endpointSlices []*discoveryv1.E
 		return "", "", err
 	}
 	declaredVPC, declaredSubnet := getCustomServiceVpcAndSubnet(service)
-	scoped := c.publicAPI.reader != nil && !c.isPlatformNamespace(service.Namespace)
+	scoped := c.serviceUsesIPRecords(service.Namespace)
 	if declaredVPC != "" && declaredSubnet != "" && (!scoped || !serviceHasSelector(service)) {
 		return declaredVPC, declaredSubnet, nil
 	}
@@ -1007,30 +1019,24 @@ func endpointReady(endpoint discoveryv1.Endpoint) bool {
 	return endpoint.Conditions.Ready == nil || *endpoint.Conditions.Ready
 }
 
-func (c *Controller) addIPPortMappingEntry(pod *v1.Pod, addresses []string, checkVip string, mapping IPPortMapping) error {
-	if !pod.DeletionTimestamp.IsZero() {
-		return nil
+func ipPortMappingKey(address string) string {
+	if util.CheckProtocol(address) == fabricv1.ProtocolIPv6 {
+		return fmt.Sprintf("[%s]", address)
 	}
-
-	lspName, err := c.getEndpointTargetLSPName(pod, addresses)
-	if err != nil {
-		return fmt.Errorf("couldn't get LSP for the endpoint's target: %w", err)
-	}
-
-	for _, address := range addresses {
-		key := address
-		if util.CheckProtocol(address) == fabricv1.ProtocolIPv6 {
-			key = fmt.Sprintf("[%s]", address)
-		}
-		mapping[key] = fmt.Sprintf(util.HealthCheckNamedVipTemplate, lspName, checkVip)
-	}
-
-	return nil
+	return address
 }
 
-func (c *Controller) getIPPortMapping(endpointSlices []*discoveryv1.EndpointSlice, service *v1.Service, checkVip string) (IPPortMapping, error) {
+func (ports IPPortMapping) withSource(checkVip string) map[string]string {
+	mapping := make(map[string]string, len(ports))
+	for address, portName := range ports {
+		mapping[ipPortMappingKey(address)] = fmt.Sprintf(util.HealthCheckNamedVipTemplate, portName, checkVip)
+	}
+	return mapping
+}
+
+func (c *Controller) getIPPortMapping(endpointSlices []*discoveryv1.EndpointSlice, service *v1.Service, vpcName string) (IPPortMapping, error) {
 	if serviceHasSelector(service) {
-		return c.getIPPortMappingWithTargets(endpointSlices, checkVip), nil
+		return c.getIPPortMappingWithTargets(endpointSlices, service, vpcName), nil
 	}
 
 	pods, err := c.podsLister.Pods(service.Namespace).List(labels.Everything())
@@ -1040,21 +1046,21 @@ func (c *Controller) getIPPortMapping(endpointSlices []*discoveryv1.EndpointSlic
 		return nil, err
 	}
 
-	return c.getIPPortMappingWithNoTargets(endpointSlices, pods, checkVip), nil
+	return c.getIPPortMappingWithNoTargets(endpointSlices, pods, vpcName), nil
 }
 
-func (c *Controller) getIPPortMappingWithTargets(endpointSlices []*discoveryv1.EndpointSlice, checkVip string) IPPortMapping {
+func (c *Controller) getIPPortMappingWithTargets(endpointSlices []*discoveryv1.EndpointSlice, service *v1.Service, vpcName string) IPPortMapping {
 	mapping := make(IPPortMapping)
 
 	for _, slice := range endpointSlices {
 		for _, endpoint := range slice.Endpoints {
-			if endpoint.TargetRef == nil {
+			if endpoint.TargetRef == nil || endpoint.TargetRef.Name == "" || len(endpoint.Addresses) == 0 {
 				continue
 			}
 
 			namespace, name := endpoint.TargetRef.Namespace, endpoint.TargetRef.Name
-			if name == "" || namespace == "" {
-				continue
+			if namespace == "" {
+				namespace = service.Namespace
 			}
 
 			pod, err := c.podsLister.Pods(namespace).Get(name)
@@ -1064,39 +1070,17 @@ func (c *Controller) getIPPortMappingWithTargets(endpointSlices []*discoveryv1.E
 				continue
 			}
 
-			if err := c.addIPPortMappingEntry(pod, endpoint.Addresses, checkVip, mapping); err != nil {
+			if !pod.DeletionTimestamp.IsZero() {
+				continue
+			}
+			portName, err := c.getEndpointTargetLSPName(pod, endpoint.Addresses, service, vpcName)
+			if err != nil {
 				err := fmt.Errorf("couldn't compute ip port mapping for pod %s/%s: %w", namespace, name, err)
 				klog.Error(err)
 				continue
 			}
-		}
-	}
-
-	return mapping
-}
-
-func (c *Controller) getIPPortMappingWithNoTargets(endpointSlices []*discoveryv1.EndpointSlice, pods []*v1.Pod, checkVip string) IPPortMapping {
-	mapping := make(IPPortMapping)
-
-	for _, slice := range endpointSlices {
-		for _, endpoint := range slice.Endpoints {
-			for _, pod := range pods {
-				provider, err := c.getEndpointProvider(pod, endpoint.Addresses)
-				if err != nil {
-					err := fmt.Errorf("couldn't get provider for pod %s/%s: %w", pod.Namespace, pod.Name, err)
-					klog.Error(err)
-					continue
-				}
-
-				if provider == "" {
-					continue
-				}
-
-				if err := c.addIPPortMappingEntry(pod, endpoint.Addresses, checkVip, mapping); err != nil {
-					err := fmt.Errorf("couldn't compute ip port mapping for pod %s/%s: %w", pod.Namespace, pod.Name, err)
-					klog.Error(err)
-					continue
-				}
+			for _, address := range endpoint.Addresses {
+				mapping[address] = portName
 			}
 		}
 	}
@@ -1104,18 +1088,46 @@ func (c *Controller) getIPPortMappingWithNoTargets(endpointSlices []*discoveryv1
 	return mapping
 }
 
-func (c *Controller) getPodProviders(pod *v1.Pod) ([]string, error) {
-	podNetworks, err := c.getPodFabricNets(pod)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get pod networks: %w", err)
+func (c *Controller) getIPPortMappingWithNoTargets(endpointSlices []*discoveryv1.EndpointSlice, pods []*v1.Pod, vpcName string) IPPortMapping {
+	// A static endpoint can list addresses of several Pods or no Pod at all.
+	ports := make(IPPortMapping)
+	for _, slice := range endpointSlices {
+		for _, endpoint := range slice.Endpoints {
+			for _, address := range endpoint.Addresses {
+				ports[address] = ""
+			}
+		}
+	}
+	for _, pod := range pods {
+		if !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		networks, err := c.servicePodNetworks(pod)
+		if err != nil {
+			klog.Errorf("couldn't compute ip port mapping for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+			continue
+		}
+		for _, network := range networks {
+			if c.serviceUsesIPRecords(pod.Namespace) && network.vpc != vpcName {
+				continue
+			}
+			for _, address := range network.addresses {
+				port, ok := ports[address]
+				if !ok {
+					continue
+				}
+				if port != "" && port != network.portName {
+					// No target identifies which of these ports to probe.
+					delete(ports, address)
+					continue
+				}
+				ports[address] = network.portName
+			}
+		}
 	}
 
-	var providers []string
-	for _, podNetwork := range podNetworks {
-		providers = append(providers, podNetwork.ProviderName)
-	}
-
-	return providers, nil
+	maps.DeleteFunc(ports, func(_, port string) bool { return port == "" })
+	return ports
 }
 
 func getMatchingProviderForAddress(pod *v1.Pod, providers []string, address string) string {
@@ -1138,22 +1150,6 @@ func getMatchingProviderForAddress(pod *v1.Pod, providers []string, address stri
 	return ""
 }
 
-func (c *Controller) getEndpointProvider(pod *v1.Pod, addresses []string) (string, error) {
-	providers, err := c.getPodProviders(pod)
-	if err != nil {
-		return "", err
-	}
-
-	var provider string
-	for _, address := range addresses {
-		if provider = getMatchingProviderForAddress(pod, providers, address); provider != "" {
-			return provider, nil
-		}
-	}
-
-	return "", nil
-}
-
 func getEndpointTargetLSPNameFromProvider(pod *v1.Pod, provider string) string {
 	if provider == "" {
 		provider = util.OvnProvider
@@ -1168,19 +1164,47 @@ func getEndpointTargetLSPNameFromProvider(pod *v1.Pod, provider string) string {
 	return ovs.PodNameToPortName(target, pod.Namespace, provider)
 }
 
-func (c *Controller) getEndpointTargetLSPName(pod *v1.Pod, addresses []string) (string, error) {
-	provider, err := c.getEndpointProvider(pod, addresses)
-	if err != nil {
-		return "", err
+func (c *Controller) getEndpointTargetLSPName(pod *v1.Pod, addresses []string, service *v1.Service, vpcName string) (string, error) {
+	if c.serviceUsesIPRecords(pod.Namespace) {
+		network, err := c.getEndpointNetwork(pod, addresses, service)
+		if err != nil {
+			return "", err
+		}
+		if network.vpc != vpcName {
+			return "", fmt.Errorf("endpoint moved from router %s to %s", vpcName, network.vpc)
+		}
+		return network.portName, nil
 	}
 
-	return getEndpointTargetLSPNameFromProvider(pod, provider), nil
+	// Platform Pods can have annotations without an IP record.
+	nets, err := c.getPodFabricNets(pod)
+	if err != nil {
+		return "", fmt.Errorf("failed to get pod networks: %w", err)
+	}
+	providers := make([]string, 0, len(nets))
+	for _, n := range nets {
+		providers = append(providers, n.ProviderName)
+	}
+	for _, address := range addresses {
+		if provider := getMatchingProviderForAddress(pod, providers, address); provider != "" {
+			return getEndpointTargetLSPNameFromProvider(pod, provider), nil
+		}
+	}
+	return getEndpointTargetLSPNameFromProvider(pod, util.OvnProvider), nil
 }
 
 func (c *Controller) getEndpointVpcAndSubnet(pod *v1.Pod, addresses []string, selector *v1.Service) (string, string, error) {
+	network, err := c.getEndpointNetwork(pod, addresses, selector)
+	if err != nil || network == nil {
+		return "", "", err
+	}
+	return network.vpc, network.subnet, nil
+}
+
+func (c *Controller) getEndpointNetwork(pod *v1.Pod, addresses []string, selector *v1.Service) (*servicePodNetwork, error) {
 	networks, err := c.servicePodNetworks(pod)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 
 	var match *servicePodNetwork
@@ -1198,7 +1222,7 @@ func (c *Controller) getEndpointVpcAndSubnet(pod *v1.Pod, addresses []string, se
 			continue
 		}
 		if selector == nil {
-			return network.vpc, network.subnet, nil
+			return network, nil
 		}
 		if matches != len(addresses) {
 			continue
@@ -1207,17 +1231,14 @@ func (c *Controller) getEndpointVpcAndSubnet(pod *v1.Pod, addresses []string, se
 		// interface, or the default one for an ordinary selector Service.
 		vpc, subnet := getCustomServiceVpcAndSubnet(selector)
 		if network.matches(vpc, subnet) && (vpc != "" || subnet != "" || network.isDefault) {
-			return network.vpc, network.subnet, nil
+			return network, nil
 		}
 		if match == nil {
 			match = network
 		}
 	}
-	if match != nil {
-		return match.vpc, match.subnet, nil
+	if match == nil && selector != nil {
+		return nil, refuse(netv1.ReasonNotPermitted, "endpoint addresses are not allocated to Pod %s/%s", pod.Namespace, pod.Name)
 	}
-	if selector != nil {
-		return "", "", refuse(netv1.ReasonNotPermitted, "endpoint addresses are not allocated to Pod %s/%s", pod.Namespace, pod.Name)
-	}
-	return "", "", nil
+	return match, nil
 }

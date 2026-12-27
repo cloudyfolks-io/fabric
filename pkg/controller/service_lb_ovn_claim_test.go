@@ -72,7 +72,7 @@ func TestServiceRejectsExcludedAddressesBeforeClaim(t *testing.T) {
 			util.RouterLBRuleVipsAnnotation: "192.0.2.10",
 		}, "192.0.2.10")
 		f := newLbFixture(t, []*corev1.Service{svc}, n)
-		f.hold("pool", "Service/default/web", "192.0.2.10")
+		f.hold("pool", serviceOwnerOf(svc).claimKey(), "192.0.2.10")
 
 		require.ErrorContains(t, f.sync("web"), "192.0.2.20")
 
@@ -140,13 +140,41 @@ func TestServiceWithoutAClaimKeepsItsAddress(t *testing.T) {
 	})
 }
 
+func TestServiceAnnotationAloneNeverHoldsAnAddress(t *testing.T) {
+	n := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	n.Spec.ExcludeIPs = []string{"192.0.2.20"}
+	for _, shared := range []string{"", "shared"} {
+		t.Run("sharing key "+shared, func(t *testing.T) {
+			spoof := servedService("spoof", 80, map[string]string{
+				util.LoadBalancerIPsAnnotation: "192.0.2.20", util.RouterLBRuleVipsAnnotation: "192.0.2.20,192.0.2.10",
+				util.LoadBalancerSharedIPAnnotation: shared,
+			})
+			other := servedService("other", 443, map[string]string{util.LoadBalancerSharedIPAnnotation: shared})
+			f := newLbFixture(t, []*corev1.Service{spoof, other}, n)
+			f.addresses.Add("pool", "192.0.2.10")
+
+			require.ErrorContains(t, f.sync("spoof"), "192.0.2.20")
+			require.NoError(t, f.sync("other"))
+			require.Empty(t, f.held("pool", "spoof"))
+			require.Equal(t, []string{"192.0.2.10"}, f.held("pool", "other"))
+
+			// A forged mirror cannot acquire the last user's address on deletion either.
+			release := newOvnLbSvcRelease(f.get("other"), util.DefaultVpc)
+			require.NoError(t, f.c.config.KubeClient.CoreV1().Services("default").Delete(t.Context(), "other", metav1.DeleteOptions{}))
+			require.NoError(t, f.c.handleDelOvnLbSvc(release))
+			require.Empty(t, f.held("pool", "other"))
+			require.Empty(t, f.held("pool", "spoof"))
+		})
+	}
+}
+
 func TestServiceThatCannotMoveKeepsItsAddress(t *testing.T) {
 	public := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
 	wants := func(ip string) map[string]string { return map[string]string{util.LoadBalancerIPsAnnotation: ip} }
 
 	t.Run("requested address is taken", func(t *testing.T) {
 		f := newLbFixture(t, []*corev1.Service{servedService("web", 80, wants("192.0.2.20"), "192.0.2.10")}, public)
-		f.hold("pool", "Service/default/web", "192.0.2.10")
+		f.hold("pool", f.owners["web"].claimKey(), "192.0.2.10")
 		f.hold("pool", "ElasticIP/x/y", "192.0.2.20")
 
 		for range 2 {
@@ -208,7 +236,7 @@ func TestServiceOnASharedServicesNetwork(t *testing.T) {
 		claims, err := restoreServiceClaims(t.Context(), externalNetworkClient(t, services, servedService("web", 80, pool("services-plane"), "100.66.0.10")))
 
 		require.NoError(t, err)
-		require.Equal(t, []netapi.Claim{{Pool: "services", Key: "Service/default/web", Addresses: []string{"100.66.0.10"}}}, claims)
+		require.Equal(t, []netapi.Claim{{Pool: "services", Key: "Service/default/web/uid-web", Addresses: []string{"100.66.0.10"}}}, claims)
 	})
 
 	t.Run("not the default of a service", func(t *testing.T) {
