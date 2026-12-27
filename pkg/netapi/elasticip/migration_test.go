@@ -22,7 +22,7 @@ func TestConvertedFloatingIP(t *testing.T) {
 		logical  = "10.0.1.20"
 		manual   = "192.0.2.99"
 	)
-	for _, step := range []string{"adopt", "retarget", "remove target", "delete before sync", "pending then delete"} {
+	for _, step := range []string{"adopt", "retarget", "remove target", "delete before sync", "pending then delete", "Pod before switch adoption", "missing Pod"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
 			w := newWorld(t)
@@ -31,6 +31,12 @@ func TestConvertedFloatingIP(t *testing.T) {
 			eip.Spec.ExternalNetworkRef = &netv1.LocalRef{Name: w.extnet}
 			eip.Spec.Address = external
 			eip.Spec.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadAddress, Address: logical, SubnetRef: &netv1.LocalRef{Name: "s"}}
+			if step == "Pod before switch adoption" || step == "missing Pod" {
+				eip.Spec.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web", SubnetRef: &netv1.LocalRef{Name: "s"}}
+				if step == "Pod before switch adoption" {
+					w.pod("web", logical)
+				}
+			}
 			eip.Finalizers = []string{netv1.Finalizer}
 			w.api.Create(t, eip)
 			eip.Status.Addresses = []string{external}
@@ -52,6 +58,7 @@ func TestConvertedFloatingIP(t *testing.T) {
 				return out
 			}
 			before := rows()
+			var adopt func()
 			switch step {
 			case "retarget":
 				eip.Spec.Target.Address = "10.0.1.21"
@@ -61,11 +68,16 @@ func TestConvertedFloatingIP(t *testing.T) {
 				require.NoError(t, w.api.Client.Update(ctx, eip))
 			case "delete before sync":
 				require.NoError(t, w.api.Client.Delete(ctx, eip))
-			case "pending then delete":
+			case "pending then delete", "Pod before switch adoption":
 				record := &fabricv1.Subnet{}
 				require.NoError(t, w.api.Client.Get(ctx, client.ObjectKey{Name: w.record}, record))
+				labels := record.Labels
 				record.Labels = nil
 				require.NoError(t, w.api.Client.Update(ctx, record))
+				adopt = func() {
+					record.Labels = labels
+					require.NoError(t, w.api.Client.Update(ctx, record))
+				}
 			}
 			cfg := netapi.DefaultConfig()
 			cfg.DryRun = true
@@ -84,13 +96,21 @@ func TestConvertedFloatingIP(t *testing.T) {
 				require.Equal(t, before[external].UUID, row.UUID)
 				require.Equal(t, eip.Spec.Target.Address, row.LogicalIP)
 				require.Equal(t, w.owner(eip).Value(netapi.WriterProgram), row.ExternalIDs[netapi.OwnerKey])
-			case "remove target":
+			case "remove target", "missing Pod":
 				require.Nil(t, eip.Status.LegacyFIP)
 				require.NotContains(t, rows(), external)
-			case "pending then delete":
+			case "pending then delete", "Pod before switch adoption":
 				requireCondition(t, eip, netv1.ConditionReady, netv1.ReasonPending)
 				require.NotNil(t, eip.Status.LegacyFIP)
 				require.Equal(t, before, rows())
+				if step == "Pod before switch adoption" {
+					adopt()
+					w.reconcile(eip)
+					requireReady(t, eip)
+					require.Nil(t, eip.Status.LegacyFIP)
+					require.Equal(t, before[external].UUID, rows()[external].UUID)
+					require.Equal(t, w.owner(eip).Value(netapi.WriterProgram), rows()[external].ExternalIDs[netapi.OwnerKey])
+				}
 			}
 			if step != "delete before sync" {
 				require.NoError(t, w.api.Client.Delete(ctx, eip))

@@ -209,16 +209,17 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 		external = append(external, address)
 	}
 
+	// A converted target names its Subnet, including Pod and VM targets.
+	// Before that Subnet adopts the engine record, permission checks would
+	// reject the target and retire its live translation on the first pass.
+	if old, target := eip.Status.LegacyFIP, eip.Spec.Target; old != nil && eip.Generation == 1 && target != nil && target.SubnetRef != nil {
+		if err := r.waitForAdoption(ctx, eip.Namespace, target.SubnetRef.Name, old.Router); err != nil {
+			return err
+		}
+	}
 	nats, forwards, problem, err := r.plan(ctx, eip, network, users, external)
 	if err != nil {
 		if !isProblem(err) {
-			return err
-		}
-		// During conversion the Subnet and router controllers may not yet
-		// have adopted their records. Leave the original translation in
-		// place until its dependencies are ready or the target changes.
-		var wait waiting
-		if eip.Status.LegacyFIP != nil && eip.Generation == 1 && errors.As(err, &wait) {
 			return err
 		}
 		problem, nats, forwards = err, nil, forwarding{}
@@ -248,6 +249,25 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 		}
 	}
 	return problem
+}
+
+// waitForAdoption only holds a translation while its original switch is
+// unclaimed. A missing target or a conflicting owner goes through the normal
+// resolution path, which withdraws the obsolete translation.
+func (r *reconciler) waitForAdoption(ctx context.Context, namespace, name, router string) error {
+	subnet := &netv1.Subnet{}
+	if err := r.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, subnet); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	record := &fabricv1.Subnet{}
+	key := types.NamespacedName{Name: netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName)}
+	if err := r.client.Get(ctx, key, record); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if record.Spec.Vpc == router && record.Labels[netv1.LabelOwnerKind] == "" {
+		return pending("the Subnet record %s has not been adopted yet", record.Name)
+	}
+	return nil
 }
 
 func (r *reconciler) writeNATs(ctx context.Context, eip *netv1.ElasticIP, wanted []netapi.NAT, dry bool) error {
