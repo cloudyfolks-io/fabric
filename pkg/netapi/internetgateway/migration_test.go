@@ -109,15 +109,16 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 			require.Equal(t, 2, reads)
 			if step != "delete before first sync" {
 				require.NoError(t, api.Client.Get(ctx, key, g))
-				if step == "original pending" {
+				switch step {
+				case "original pending":
 					require.NotNil(t, g.Status.LegacySNAT)
 					require.Equal(t, address, g.Status.Address)
 					require.Equal(t, map[string]string{broad: "", manual: ""}, rows())
-				} else if step == "apply" {
+				case "apply":
 					require.Nil(t, g.Status.LegacySNAT)
 					o := netapi.Owner{Kind: kind, Name: g.Name, Namespace: ns, UID: g.UID}
 					require.Equal(t, map[string]string{narrow: o.Value(netapi.WriterProgram), manual: ""}, rows())
-				} else {
+				default:
 					require.Nil(t, g.Status.LegacySNAT)
 					require.Empty(t, g.Status.Address)
 					require.Equal(t, map[string]string{manual: ""}, rows())
