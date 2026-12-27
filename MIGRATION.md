@@ -74,15 +74,15 @@ one, migrate to the replacement before you move to fabric.
 | Removed | Replacement in fabric |
 |---|---|
 | BGP speaker (`--enable-bgp`, speaker pod) | Per-node FRR agent driven by the `BgpConf` CRD |
-| `VpcNatGateway`, `IptablesEIP`, `IptablesFIPRule`, `IptablesDnatRule`, `IptablesSnatRule`, `QoSPolicy` | `OvnEip`, `OvnFip`, `OvnSnatRule`, `OvnDnatRule` |
-| Pod annotations `eip` / `snat` | `OvnFip` / `OvnSnatRule` CRs |
+| `VpcNatGateway`, `IptablesEIP`, `IptablesFIPRule`, `IptablesDnatRule`, `IptablesSnatRule`, `QoSPolicy` | `ElasticIP`, `InternetGateway` (`network.cloudyfolks.io`) |
+| Pod annotations `eip` / `snat` | `ElasticIP` / `InternetGateway` |
 | `ovn-external-gw-config` ConfigMap | `Vpc.spec.enableExternal` and `extraExternalSubnets` |
 | `--enable-ovn-lb-prefer-local` | None; `externalTrafficPolicy: Local` support is planned |
 | `--enable-external-vpc` (mirror foreign OVN routers as Vpc CRs) | None |
 | STT tunnel encapsulation | Geneve (default) or VXLAN |
 | `--mac-learning-fallback`, `--set-vxlan-tx-off` | Not needed |
 | Kernel fastpath module | The OVN datapath does not need it |
-| `VpcEgressGateway` and its BGP/EVPN announcer (`EvpnConf`) | `OvnSnatRule` on the VPC router; the FRR agent announces the routes |
+| `VpcEgressGateway` and its BGP/EVPN announcer (`EvpnConf`) | `EgressGateway`; the FRR agent announces the routes |
 | `BgpConf.spec.advertiseLoadBalancerVips` | `Vpc.spec.dynamicRouting.redistribute: lb` |
 
 ## New clusters

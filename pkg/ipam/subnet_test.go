@@ -1612,3 +1612,36 @@ func TestGetDualRandomAddressV6FailureRollsBackV4(t *testing.T) {
 	require.Equal(t, poolV4UsingAfterPod1, pool.V4Using.Len(), "pool V4Using leaked across dual-stack failure")
 	require.Equal(t, poolV4AvailAfterPod1, pool.V4Available.Len(), "pool V4Available leaked across dual-stack failure")
 }
+
+func TestReleaseOfASharedAddressForgetsTheNic(t *testing.T) {
+	subnet, err := NewSubnet("public", "203.0.113.0/29,2001:db8::/125", nil)
+	require.NoError(t, err)
+	mac := "00:00:5e:00:53:01"
+	v4, err := NewIP("203.0.113.3")
+	require.NoError(t, err)
+	v6, err := NewIP("2001:db8::3")
+	require.NoError(t, err)
+	for _, holder := range []string{"old", "new"} {
+		for _, ip := range []IP{v4, v6} {
+			_, _, err = subnet.GetStaticAddress(holder, holder, ip, &mac, false, holder == "old")
+			require.NoError(t, err)
+		}
+	}
+
+	subnet.ReleaseAddress("new")
+
+	for _, m := range []map[string]IP{subnet.V4NicToIP, subnet.V6NicToIP} {
+		require.NotContains(t, m, "new")
+		require.Contains(t, m, "old")
+	}
+	require.NotContains(t, subnet.NicToMac, "new")
+	require.Equal(t, "old", subnet.V4IPToPod[v4.String()])
+	require.Equal(t, "old", subnet.V6IPToPod[v6.String()])
+	// The MAC stays reserved for the holder that is left.
+	require.Equal(t, "old", subnet.MacToPod[mac])
+
+	subnet.ReleaseAddress("old")
+	require.Empty(t, subnet.MacToPod)
+	require.True(t, subnet.V4Available.Contains(v4))
+	require.True(t, subnet.V6Available.Contains(v6))
+}

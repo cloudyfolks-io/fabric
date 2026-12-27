@@ -1,4 +1,7 @@
 
+# The end-to-end suites write the records of fabric.cloudyfolks.io themselves.
+export LOCK_RECORDS ?= false
+
 UNTAINT_CONTROL_PLANE ?= true
 TENANT_CONTROL_PLANE_REPLICAS ?= 1
 

@@ -1,0 +1,233 @@
+{
+  "clusters": {
+    "a": {
+      "circuitBreakers": {
+        "thresholds": [
+          {
+            "maxConnections": 100000,
+            "maxPendingRequests": 100000,
+            "maxRequests": 100000
+          }
+        ]
+      },
+      "connectTimeout": "10s",
+      "edsClusterConfig": {
+        "edsConfig": {
+          "ads": {},
+          "resourceApiVersion": "V3"
+        }
+      },
+      "name": "a",
+      "perConnectionBufferLimitBytes": 32768,
+      "type": "EDS"
+    }
+  },
+  "endpoints": {
+    "a": {
+      "clusterName": "a"
+    }
+  },
+  "listeners": {
+    "infra/public/80": {
+      "address": {
+        "socketAddress": {
+          "address": "::",
+          "ipv4Compat": true,
+          "portValue": 10000
+        }
+      },
+      "filterChains": [
+        {
+          "filters": [
+            {
+              "name": "envoy.filters.network.http_connection_manager",
+              "typedConfig": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                "commonHttpProtocolOptions": {
+                  "headersWithUnderscoresAction": "REJECT_REQUEST",
+                  "idleTimeout": "3600s",
+                  "maxHeadersCount": 100
+                },
+                "http2ProtocolOptions": {
+                  "initialConnectionWindowSize": 1048576,
+                  "initialStreamWindowSize": 65536,
+                  "maxConcurrentStreams": 100
+                },
+                "httpFilters": [
+                  {
+                    "name": "envoy.filters.http.cors",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors"
+                    }
+                  },
+                  {
+                    "name": "envoy.filters.http.rbac",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"
+                    }
+                  },
+                  {
+                    "name": "envoy.filters.http.local_ratelimit",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit",
+                      "statPrefix": "route_policy"
+                    }
+                  },
+                  {
+                    "name": "envoy.filters.http.router",
+                    "typedConfig": {
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+                    }
+                  }
+                ],
+                "maxRequestHeadersKb": 60,
+                "normalizePath": false,
+                "pathWithEscapedSlashesAction": "KEEP_UNCHANGED",
+                "rds": {
+                  "configSource": {
+                    "ads": {},
+                    "resourceApiVersion": "V3"
+                  },
+                  "routeConfigName": "infra/public/80"
+                },
+                "requestHeadersTimeout": "60s",
+                "statPrefix": "infra/public/80",
+                "streamIdleTimeout": "7200s",
+                "upgradeConfigs": [
+                  {
+                    "upgradeType": "websocket"
+                  },
+                  {
+                    "upgradeType": "spdy/3.1"
+                  }
+                ],
+                "useRemoteAddress": true
+              }
+            }
+          ]
+        }
+      ],
+      "name": "infra/public/80",
+      "perConnectionBufferLimitBytes": 32768
+    }
+  },
+  "routes": {
+    "infra/public/80": {
+      "ignorePortInHostMatching": true,
+      "name": "infra/public/80",
+      "validateClusters": false,
+      "virtualHosts": [
+        {
+          "domains": [
+            "*"
+          ],
+          "name": "*",
+          "routes": [
+            {
+              "match": {
+                "prefix": "/"
+              },
+              "name": "guarded",
+              "route": {
+                "cluster": "a",
+                "clusterNotFoundResponseCode": "INTERNAL_SERVER_ERROR",
+                "timeout": "0s"
+              },
+              "typedPerFilterConfig": {
+                "envoy.filters.http.local_ratelimit": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit",
+                  "alwaysConsumeDefaultTokenBucket": false,
+                  "descriptors": [
+                    {
+                      "entries": [
+                        {
+                          "key": "remote_address"
+                        }
+                      ],
+                      "tokenBucket": {
+                        "fillInterval": "1s",
+                        "maxTokens": 200,
+                        "tokensPerFill": 100
+                      }
+                    }
+                  ],
+                  "filterEnabled": {
+                    "defaultValue": {
+                      "numerator": 100
+                    }
+                  },
+                  "filterEnforced": {
+                    "defaultValue": {
+                      "numerator": 100
+                    }
+                  },
+                  "maxDynamicDescriptors": 10000,
+                  "rateLimits": [
+                    {
+                      "actions": [
+                        {
+                          "remoteAddress": {}
+                        }
+                      ]
+                    }
+                  ],
+                  "statPrefix": "route_policy",
+                  "tokenBucket": {
+                    "fillInterval": "1s",
+                    "maxTokens": 200,
+                    "tokensPerFill": 100
+                  }
+                },
+                "envoy.filters.http.rbac": {
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute",
+                  "rbac": {
+                    "rules": {
+                      "policies": {
+                        "route_policy": {
+                          "permissions": [
+                            {
+                              "notRule": {
+                                "orRules": {
+                                  "rules": [
+                                    {
+                                      "urlPath": {
+                                        "path": {
+                                          "safeRegex": {
+                                            "regex": "(?s).*(?:^/admin).*"
+                                          }
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ],
+                          "principals": [
+                            {
+                              "directRemoteIp": {
+                                "addressPrefix": "10.0.0.0",
+                                "prefixLen": 8
+                              }
+                            },
+                            {
+                              "directRemoteIp": {
+                                "addressPrefix": "2001:db8::",
+                                "prefixLen": 64
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "secrets": {}
+}

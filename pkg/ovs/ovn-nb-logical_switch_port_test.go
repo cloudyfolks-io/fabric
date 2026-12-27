@@ -697,6 +697,16 @@ func (suite *OvnClientTestSuite) testSetLogicalSwitchPortSecurity() {
 		}, lsp.ExternalIDs)
 	})
 
+	// A forwarding interface sends from any address, with its own MAC only.
+	t.Run("port_security of the MAC alone", func(t *testing.T) {
+		require.NoError(t, nbClient.SetLogicalSwitchPortSecurity(true, lspName, "00:00:00:AB:B4:65", "", "10.244.100.10"))
+
+		lsp, err := nbClient.GetLogicalSwitchPort(lspName, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"00:00:00:AB:B4:65"}, lsp.PortSecurity)
+		require.Equal(t, "10.244.100.10", lsp.ExternalIDs["vips"])
+	})
+
 	t.Run("clear port_security and external_ids", func(t *testing.T) {
 		err = nbClient.SetLogicalSwitchPortSecurity(false, lspName, "00:00:00:AB:B4:65", "10.244.0.37,fc00::af4:25", "")
 		require.NoError(t, err)

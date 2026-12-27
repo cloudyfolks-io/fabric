@@ -1,0 +1,82 @@
+{{- if include "fabric.renderDataPlane" . }}
+# The annotation makes Fabric adopt a record by its name, so on an object of a tenant
+# it would reach the network of another.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fabric-record-name
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["network.cloudyfolks.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["*/*"]
+  validations:
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        object.?metadata.?annotations[?'network.cloudyfolks.io/record-name'].orValue('') ==
+        (oldObject == null ? '' : oldObject.?metadata.?annotations[?'network.cloudyfolks.io/record-name'].orValue(''))
+      message: only system:masters sets, changes or removes the annotation network.cloudyfolks.io/record-name
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fabric-record-name
+spec:
+  policyName: fabric-record-name
+  validationActions: ["Deny"]
+{{- if .Values.api.lockRecords }}
+# The records are the state of the engine. Only Fabric writes them. Kubernetes still
+# deletes those that lost their owner or their namespace.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: fabric-records
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["fabric.cloudyfolks.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["*/*"]
+      - apiGroups: ["network.cloudyfolks.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["ipallocations", "ipallocations/*"]
+  variables:
+    - name: fabric
+      expression: >-
+        request.userInfo.username in [
+        'system:serviceaccount:{{ .Values.namespace }}:ovn',
+        'system:serviceaccount:{{ .Values.namespace }}:fabric-cni',
+        'system:serviceaccount:{{ .Values.namespace }}:fabric-frr',
+        'system:serviceaccount:{{ .Values.namespace }}:fabric-post-delete-hook']
+    - name: garbageCollector
+      expression: >-
+        request.userInfo.username in [
+        'system:kube-controller-manager',
+        'system:serviceaccount:kube-system:generic-garbage-collector']
+  validations:
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        variables.fabric ||
+        (variables.garbageCollector && request.operation != 'CREATE') ||
+        (request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller' && request.operation == 'DELETE')
+      message: only Fabric writes this object, use the kinds of network.cloudyfolks.io
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: fabric-records
+spec:
+  policyName: fabric-records
+  validationActions: ["Deny"]
+{{- end }}
+{{- end }}

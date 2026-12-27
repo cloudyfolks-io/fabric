@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -15,7 +16,9 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-func (c *OVNNbClient) CreateLogicalRouter(lrName string) error {
+// CreateLogicalRouter leaves a router that exists as it is. A new one has the external
+// ids from its first transaction on.
+func (c *OVNNbClient) CreateLogicalRouter(lrName string, externalIDs ...map[string]string) error {
 	exist, err := c.LogicalRouterExists(lrName)
 	if err != nil {
 		klog.Error(err)
@@ -29,6 +32,9 @@ func (c *OVNNbClient) CreateLogicalRouter(lrName string) error {
 	lr := &ovnnb.LogicalRouter{
 		Name:        lrName,
 		ExternalIDs: map[string]string{"vendor": util.VendorTag},
+	}
+	for _, ids := range externalIDs {
+		maps.Copy(lr.ExternalIDs, ids)
 	}
 
 	op, err := c.Create(lr)

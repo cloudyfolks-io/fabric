@@ -26,29 +26,11 @@ type IPExpansion interface{}
 
 type IPPoolExpansion interface{}
 
-type LoadBalancerExpansion interface{}
-
-type LoadBalancerPoolExpansion interface{}
-
-type OvnDnatRuleExpansion interface{}
-
-type OvnEipExpansion interface{}
-
-type OvnFipExpansion interface{}
-
-type OvnSnatRuleExpansion interface{}
-
 type ProviderNetworkExpansion interface{}
-
-type RouterLBRuleExpansion interface{}
 
 type SecurityGroupExpansion interface{}
 
 type SubnetExpansion interface{}
-
-type SwitchLBRuleExpansion interface{}
-
-type VipExpansion interface{}
 
 type VlanExpansion interface{}
 

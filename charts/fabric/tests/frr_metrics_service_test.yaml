@@ -5,7 +5,9 @@ tests:
   - it: exposes the agent metrics port through a headless service
     set:
       frr.enabled: true
-    documentIndex: 3
+    documentSelector:
+      path: kind
+      value: Service
     asserts:
       - isKind:
           of: Service
@@ -30,7 +32,9 @@ tests:
     set:
       frr.enabled: true
       frr.metrics.port: 10700
-    documentIndex: 4
+    documentSelector:
+      path: kind
+      value: DaemonSet
     asserts:
       - isKind:
           of: DaemonSet

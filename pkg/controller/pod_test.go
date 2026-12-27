@@ -21,13 +21,11 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	fabriclister "github.com/cloudyfolks-io/fabric/pkg/client/listers/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/ipam"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
@@ -1904,16 +1902,13 @@ func TestReconcileAllocateSubnetsSpecificFailureEventsIncludeStage(t *testing.T)
 		pod.Annotations[util.VipAnnotation] = "broadcast-vip"
 		fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Pods: []*corev1.Pod{pod}, Subnets: []*fabricv1.Subnet{subnet}})
 		require.NoError(t, err)
-		vip := &fabricv1.Vip{
-			ObjectMeta: metav1.ObjectMeta{Name: "broadcast-vip", Labels: map[string]string{}},
-			Spec:       fabricv1.VipSpec{Subnet: subnet.Name},
-			Status:     fabricv1.VipStatus{V4ip: "10.0.0.0", Mac: "00:00:00:00:00:01"},
-		}
-		_, err = fc.fakeController.config.FabricClient.FabricV1().Vips().Create(context.Background(), vip, metav1.CreateOptions{})
-		require.NoError(t, err)
-		indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-		require.NoError(t, indexer.Add(vip))
-		fc.fakeController.virtualIpsLister = fabriclister.NewVipLister(indexer)
+		fc.fakeController.config.DynamicClient = vipObjects(t, &testVip{
+			ObjectMeta: metav1.ObjectMeta{Name: "broadcast-vip"},
+			Spec:       testVipSpec{Subnet: subnet.Name},
+			Status:     testVipStatus{V4ip: "10.0.0.255", Mac: "00:00:00:00:00:01"},
+		})
+		// wider than the CIDR of the Subnet, so that IPAM gives out its broadcast address
+		require.NoError(t, fc.fakeController.ipam.AddOrUpdateSubnet(subnet.Name, "10.0.0.0/16", subnet.Spec.Gateway, nil))
 
 		_, err = fc.fakeController.reconcileAllocateSubnets(pod, []*fabricNet{{Type: providerTypeOriginal, ProviderName: util.OvnProvider, Subnet: subnet, IsDefault: true}})
 
@@ -2514,6 +2509,7 @@ func TestRestartedStatefulSetKeepsItsAddressAfterIPAMRestore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	c := fc.fakeController
+	fc.mockOvnClient.EXPECT().ListLogicalRouterPorts(gomock.Nil(), gomock.Any()).Return(nil, nil)
 	require.NoError(t, c.InitIPAM())
 	expectNoPortHoldsAddress(fc)
 

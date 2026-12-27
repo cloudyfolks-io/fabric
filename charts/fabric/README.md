@@ -1,6 +1,6 @@
 # fabric Helm chart
 
-![Version: 1.2.9](https://img.shields.io/badge/Version-1.2.9-informational?style=flat-square)
+![Version: 2.0.0-rc.1](https://img.shields.io/badge/Version-2.0.0--rc.1-informational?style=flat-square)
 
 fabric is a Kubernetes network fabric for multi-tenant clouds. The project started as a fork of Kube-OVN and is now a standalone project.
 CRDs ship in the embedded `fabric-crds` subchart, so `helm upgrade` keeps them up to date. Set `crds.enabled=false` to manage CRDs yourself.
@@ -12,7 +12,7 @@ CRDs ship in the embedded `fabric-crds` subchart, so `helm upgrade` keeps them u
 The Helm chart is available from GitHub Container Registry:
 
 ```bash
-helm install fabric oci://ghcr.io/cloudyfolks-io/charts/fabric --version 1.2.9
+helm install fabric oci://ghcr.io/cloudyfolks-io/charts/fabric --version 2.0.0-rc.1
 ```
 
 ### From Source
@@ -269,6 +269,35 @@ false
 		</tr>
 	</tbody>
 </table>
+<h3>Network API</h3>
+<table>
+	<thead>
+		<th>Key</th>
+		<th>Type</th>
+		<th>Default</th>
+		<th>Description</th>
+	</thead>
+	<tbody>
+		<tr>
+			<td>api</td>
+			<td>object</td>
+			<td><pre lang="">
+"{}"
+</pre>
+</td>
+			<td>The API network.cloudyfolks.io.</td>
+		</tr>
+		<tr>
+			<td>api.lockRecords</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them, as apiNad.enabled does.</td>
+		</tr>
+	</tbody>
+</table>
 <h3>API Network Attachment Definition configuration</h3>
 <table>
 	<thead>
@@ -294,7 +323,7 @@ false
 false
 </pre>
 </td>
-			<td>Enable the creation of the API NAD.</td>
+			<td>Enable the creation of the API NAD. Its Subnet needs api.lockRecords=false.</td>
 		</tr>
 		<tr>
 			<td>apiNad.name</td>
@@ -627,9 +656,13 @@ false
 			<td><pre lang="json">
 {
   "images": {
+    "envoy": {
+      "repository": "docker.io/envoyproxy/envoy",
+      "tag": "distroless-v1.39.6@sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994"
+    },
     "fabric": {
       "repository": "fabric",
-      "tag": "v1.2.9"
+      "tag": "v2.0.0-rc.1"
     }
   },
   "registry": {
@@ -1393,6 +1426,71 @@ false
 </pre>
 </td>
 			<td>fabric-frr agent resource limits & requests. ref: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/</td>
+		</tr>
+	</tbody>
+</table>
+<h3>Gateway configuration</h3>
+<table>
+	<thead>
+		<th>Key</th>
+		<th>Type</th>
+		<th>Default</th>
+		<th>Description</th>
+	</thead>
+	<tbody>
+		<tr>
+			<td>gateway</td>
+			<td>object</td>
+			<td><pre lang="">
+"{}"
+</pre>
+</td>
+			<td>The platform gateway: the Gateway API served by Envoy. Envoy runs as a DaemonSet in the namespace fabric-gateway. No process runs the gateway controller yet, so it serves nothing.</td>
+		</tr>
+		<tr>
+			<td>gateway.enabled</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Run Envoy. No process serves its configuration yet. Kubernetes 1.30 or newer is needed.</td>
+		</tr>
+		<tr>
+			<td>gateway.nodeSelector</td>
+			<td>object</td>
+			<td><pre lang="json">
+{}
+</pre>
+</td>
+			<td>Nodes that run Envoy. Empty means every node.</td>
+		</tr>
+		<tr>
+			<td>gateway.transitCIDR</td>
+			<td>string</td>
+			<td><pre lang="json">
+"100.112.0.0/16"
+</pre>
+</td>
+			<td>Range of the network between Envoy and VPCs. It is `transit-cidr` of the ConfigMap fabric-network-config.</td>
+		</tr>
+		<tr>
+			<td>gateway.vpcBackends.enabled</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Give Envoy a second interface on the transit network, for backends in VPCs. This requires Multus.</td>
+		</tr>
+		<tr>
+			<td>gateway.xdsPort</td>
+			<td>int</td>
+			<td><pre lang="json">
+18000
+</pre>
+</td>
+			<td>Port on which fabric-controller serves Envoy. It is `xds-port` of the ConfigMap fabric-network-config.</td>
 		</tr>
 	</tbody>
 </table>
@@ -2388,7 +2486,7 @@ false
 			<td>ovsOvn.dpdkHybrid.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"v1.2.9"
+"v2.0.0-rc.1"
 </pre>
 </td>
 			<td>DPDK image tag.</td>
@@ -3098,3 +3196,4 @@ true
 	</tr>
 	</tbody>
 </table>
+

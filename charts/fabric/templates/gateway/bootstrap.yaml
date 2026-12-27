@@ -1,0 +1,95 @@
+{{- if and .Values.gateway.enabled (include "fabric.renderDataPlane" .) }}
+{{- /* The controller makes this Service and names the leader in it. Its certificate is for this name. */}}
+{{- $xds := "fabric-gateway-xds.fabric-gateway.svc" }}
+# Envoy takes its whole configuration from the controller. What is here is what it needs to
+# reach the controller, and its admin interface, which only a unix socket serves.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fabric-envoy
+  namespace: fabric-gateway
+data:
+  bootstrap.yaml: |
+    node: {cluster: fabric-envoy}
+    layered_runtime:
+      layers:
+      - name: static
+        static_layer:
+          # The expressions of routes are longer than re2 takes by default.
+          re2.max_program_size.error_level: 100000
+    overload_manager:
+      resource_monitors:
+      - name: envoy.resource_monitors.global_downstream_max_connections
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+          max_active_downstream_connections: 50000
+    admin:
+      address:
+        pipe: {path: /var/run/envoy/admin.sock, mode: 432}
+    dynamic_resources:
+      ads_config:
+        api_type: GRPC
+        transport_api_version: V3
+        set_node_on_first_message_only: true
+        grpc_services: [{envoy_grpc: {cluster_name: xds}}]
+      # Without an answer of the controller Envoy stays not ready: it never serves nothing
+      # in place of a pod that serves.
+      cds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}
+      lds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}
+    static_resources:
+      clusters:
+      - name: admin
+        type: STATIC
+        load_assignment:
+          cluster_name: admin
+          endpoints: [{lb_endpoints: [{endpoint: {address: {pipe: {path: /var/run/envoy/admin.sock}}}}]}]
+      - name: xds
+        type: STRICT_DNS
+        connect_timeout: 5s
+        typed_extension_protocol_options:
+          envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+            "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+            explicit_http_config:
+              http2_protocol_options:
+                connection_keepalive: {interval: 30s, timeout: 5s}
+        load_assignment:
+          cluster_name: xds
+          endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address: {address: {{ $xds }}.{{ .Values.clusterDomain }}, port_value: {{ .Values.gateway.xdsPort }}}
+        transport_socket:
+          name: envoy.transport_sockets.tls
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+            sni: {{ $xds }}
+            common_tls_context:
+              # The client side of Envoy stops at TLS 1.2 without a maximum.
+              tls_params: {tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3}
+              tls_certificate_sds_secret_configs:
+              - name: xds_client
+                sds_config: {resource_api_version: V3, path_config_source: {path: /etc/envoy/bootstrap/xds-client.yaml}}
+              validation_context_sds_secret_config:
+                name: xds_ca
+                sds_config: {resource_api_version: V3, path_config_source: {path: /etc/envoy/bootstrap/xds-ca.yaml}}
+  # The certificates are read from files, so that Envoy takes new ones without a restart.
+  xds-client.yaml: |
+    resources:
+    - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+      name: xds_client
+      tls_certificate:
+        certificate_chain: {filename: /etc/envoy/tls/tls.crt}
+        private_key: {filename: /etc/envoy/tls/tls.key}
+        watched_directory: {path: /etc/envoy/tls}
+  xds-ca.yaml: |
+    resources:
+    - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+      name: xds_ca
+      validation_context:
+        trusted_ca: {filename: /etc/envoy/tls/ca.crt}
+        watched_directory: {path: /etc/envoy/tls}
+        match_typed_subject_alt_names:
+        - san_type: DNS
+          matcher: {exact: {{ $xds }}}
+{{- end }}

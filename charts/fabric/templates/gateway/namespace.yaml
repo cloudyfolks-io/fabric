@@ -1,0 +1,8 @@
+{{- if and .Values.gateway.enabled (include "fabric.renderDataPlane" .) }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fabric-gateway
+  labels:
+    app.kubernetes.io/part-of: fabric
+{{- end }}

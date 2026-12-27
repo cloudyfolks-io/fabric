@@ -10,7 +10,11 @@ global:
   images:
     fabric:
       repository: fabric
-      tag: v1.2.9
+      tag: v2.0.0-rc.1
+    # The data plane of the platform gateway. It is not below registry.address.
+    envoy:
+      repository: docker.io/envoyproxy/envoy
+      tag: "distroless-v1.39.6@sha256:1cac8b3a2f72d5a0918f54d7b49e68aae0b0ba325c2d50c8a9a3fff7a4d1f994"
 
 # -- Image configuration.
 # @section -- Global parameters
@@ -51,6 +55,13 @@ masterNodes: []
 # @section -- Global parameters
 masterNodesLabels:
   fabric/role: master
+
+# -- The API network.cloudyfolks.io.
+# @section -- Network API
+api:
+  # -- Let only Fabric and system:masters write the objects of fabric.cloudyfolks.io and IPAllocations. Set to false when something else writes them, as apiNad.enabled does.
+  # @section -- Network API
+  lockRecords: true
 
 # -- General configuration of the network created by fabric.
 # @section -- Network parameters of the CNI
@@ -413,7 +424,7 @@ networkPolicies:
 # @section -- API Network Attachment Definition configuration
 # @default -- "{}"
 apiNad:
-  # -- Enable the creation of the API NAD.
+  # -- Enable the creation of the API NAD. Its Subnet needs api.lockRecords=false.
   # @section -- API Network Attachment Definition configuration
   enabled: false
   # -- Name of the NAD.
@@ -435,6 +446,33 @@ apiNad:
     # -- CIDR block used by the API subnet.
     # @section -- API Network Attachment Definition configuration
     cidrBlock: 100.100.0.0/16,fd00:100:100::/112
+
+# -- The platform gateway: the Gateway API served by Envoy. Envoy runs as a DaemonSet in the
+# namespace fabric-gateway. No process runs the gateway controller yet, so it serves nothing.
+# @section -- Gateway configuration
+# @default -- "{}"
+gateway:
+  # -- Run Envoy. No process serves its configuration yet. Kubernetes 1.30 or newer is needed.
+  # @section -- Gateway configuration
+  enabled: false
+  # installCRDs overrides whether the chart installs the Gateway API CRDs. Unset: helm install and
+  # upgrade follow enabled and leave the CRDs of another installer alone. A rendered install
+  # (helm template, GitOps tools) cannot see what exists, so unset installs none there. Setting it
+  # to true in a rendered install overwrites CRDs of the same names and marks them as ours, and
+  # cleanup.sh then deletes them.
+  # -- Nodes that run Envoy. Empty means every node.
+  # @section -- Gateway configuration
+  nodeSelector: {}
+  # -- Port on which fabric-controller serves Envoy. It is `xds-port` of the ConfigMap fabric-network-config.
+  # @section -- Gateway configuration
+  xdsPort: 18000
+  # -- Range of the network between Envoy and VPCs. It is `transit-cidr` of the ConfigMap fabric-network-config.
+  # @section -- Gateway configuration
+  transitCIDR: "100.112.0.0/16"
+  vpcBackends:
+    # -- Give Envoy a second interface on the transit network, for backends in VPCs. This requires Multus.
+    # @section -- Gateway configuration
+    enabled: false
 
 # -- Configuration for ovs-ovn, the Open vSwitch/Open Virtual Network daemons.
 # @section -- OVS/OVN daemons configuration
@@ -560,7 +598,7 @@ ovsOvn:
       pullPolicy: ""
     # -- DPDK image tag.
     # @section -- OVS/OVN daemons configuration
-    tag: v1.2.9
+    tag: v2.0.0-rc.1
     # -- Affinity for the ovs-ovn-dpdk DaemonSet.
     # @section -- OVS/OVN daemons configuration
     affinity: {}
@@ -1143,6 +1181,8 @@ performance:
   # @section -- Performance configuration
   ovsVsctlConcurrency: 100
 
+# -- The platform gateway: the Gateway API served by Envoy.
+# @section -- Gateway configuration
 # -- Array of extra Kubernetes manifests to deploy. Each item can use Helm (Go) templating.
 # @section -- Extra objects
 extraObjects: []

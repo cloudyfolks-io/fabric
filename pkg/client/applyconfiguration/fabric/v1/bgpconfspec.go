@@ -33,14 +33,18 @@ type BgpConfSpecApplyConfiguration struct {
 	// InternalIP of its node. The annotation
 	// fabric.cloudyfolks.io/bgp_router_id on a Node sets the id of that
 	// node and wins over this field.
-	RouterID        *string          `json:"routerId,omitempty"`
-	Neighbours      []string         `json:"neighbours,omitempty"`
-	Password        *string          `json:"password,omitempty"`
-	HoldTime        *metav1.Duration `json:"holdTime,omitempty"`
-	KeepaliveTime   *metav1.Duration `json:"keepaliveTime,omitempty"`
-	ConnectTime     *metav1.Duration `json:"connectTime,omitempty"`
-	EbgpMultiHop    *bool            `json:"ebgpMultiHop,omitempty"`
-	GracefulRestart *bool            `json:"gracefulRestart,omitempty"`
+	RouterID   *string  `json:"routerId,omitempty"`
+	Neighbours []string `json:"neighbours,omitempty"`
+	Password   *string  `json:"password,omitempty"`
+	// PasswordSecretRef names the Secret with the session password. The agent
+	// reads it, so the password is not in the configuration. It wins over
+	// password.
+	PasswordSecretRef *BgpSecretKeyRefApplyConfiguration `json:"passwordSecretRef,omitempty"`
+	HoldTime          *metav1.Duration                   `json:"holdTime,omitempty"`
+	KeepaliveTime     *metav1.Duration                   `json:"keepaliveTime,omitempty"`
+	ConnectTime       *metav1.Duration                   `json:"connectTime,omitempty"`
+	EbgpMultiHop      *bool                              `json:"ebgpMultiHop,omitempty"`
+	GracefulRestart   *bool                              `json:"gracefulRestart,omitempty"`
 	// BFD sets the BFD timers of every peer with bfd: true. Without it, or
 	// for a field left out, FRR uses its defaults: detect multiplier 3,
 	// receive and transmit intervals 300 ms.
@@ -96,6 +100,14 @@ func (b *BgpConfSpecApplyConfiguration) WithNeighbours(values ...string) *BgpCon
 // If called multiple times, the Password field is set to the value of the last call.
 func (b *BgpConfSpecApplyConfiguration) WithPassword(value string) *BgpConfSpecApplyConfiguration {
 	b.Password = &value
+	return b
+}
+
+// WithPasswordSecretRef sets the PasswordSecretRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PasswordSecretRef field is set to the value of the last call.
+func (b *BgpConfSpecApplyConfiguration) WithPasswordSecretRef(value *BgpSecretKeyRefApplyConfiguration) *BgpConfSpecApplyConfiguration {
+	b.PasswordSecretRef = value
 	return b
 }
 

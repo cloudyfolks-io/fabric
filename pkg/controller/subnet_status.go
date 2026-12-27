@@ -63,7 +63,8 @@ func (c *Controller) patchSubnetStatus(subnet *fabricv1.Subnet, reason, errStr s
 		if reason == "SetPrivateLogicalSwitchSuccess" ||
 			reason == "ResetLogicalSwitchAclSuccess" ||
 			reason == "ReconcileCentralizedGatewaySuccess" ||
-			reason == "SetNonOvnSubnetSuccess" {
+			reason == "SetNonOvnSubnetSuccess" ||
+			reason == "SetTransitSwitchSuccess" {
 			subnet.Status.Ready(reason, "")
 		}
 	}
@@ -145,22 +146,33 @@ func (c *Controller) calculateUsingIPs(subnet *fabricv1.Subnet, podUsedIPs []*fa
 		}
 	}
 
-	vips, err := c.virtualIpsLister.List(labels.SelectorFromSet(labels.Set{
-		util.SubnetNameLabel: subnet.Name,
-		util.IPReservedLabel: "",
-	}))
-	if err != nil {
-		return internal.BigInt{}, err
+	if subnet.Annotations[util.HealthCheckSourceAnnotation] != "" {
+		usingIPNums++
 	}
-	usingIPNums += len(vips)
 
-	ovnEips, err := c.ovnEipsLister.List(labels.SelectorFromSet(labels.Set{
-		util.SubnetNameLabel: subnet.Name,
-	}))
+	vips, err := c.vipsHolding(subnet.Name)
 	if err != nil {
 		return internal.BigInt{}, err
 	}
-	usingIPNums += len(ovnEips)
+	usingIPNums += vips
+	c.heldLspEips.Range(func(_, value any) bool {
+		if value.(string) == subnet.Name {
+			usingIPNums++
+		}
+		return true
+	})
+
+	vpcs, err := c.vpcsLister.List(labels.Everything())
+	if err != nil {
+		return internal.BigInt{}, err
+	}
+	for _, vpc := range vpcs {
+		for _, port := range vpc.Status.ExternalPorts {
+			if port.Subnet == subnet.Name {
+				usingIPNums++
+			}
+		}
+	}
 
 	return internal.NewBigInt(int64(usingIPNums)), nil
 }

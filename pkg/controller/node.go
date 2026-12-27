@@ -396,7 +396,7 @@ func (c *Controller) handleAddNode(key string) error {
 	}
 
 	for _, subnet := range subnets {
-		if (subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) || subnet.Spec.Vpc != c.config.ClusterRouter || subnet.Name == c.config.NodeSwitch || subnet.Spec.GatewayType != fabricv1.GWDistributedType {
+		if (subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) || subnet.Spec.Vpc != c.config.ClusterRouter || subnet.Name == c.config.NodeSwitch || subnet.Spec.GatewayType != fabricv1.GWDistributedType || subnet.Spec.Transit {
 			continue
 		}
 		if err = c.createPortGroupForDistributedSubnet(node, subnet); err != nil {
@@ -735,7 +735,7 @@ func (c *Controller) syncDistributedSubnetRoutes() {
 		if subnet.Spec.Vpc != c.config.ClusterRouter ||
 			subnet.Name == c.config.NodeSwitch ||
 			subnet.Spec.GatewayType != fabricv1.GWDistributedType ||
-			(subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) {
+			(subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway) || subnet.Spec.Transit {
 			continue
 		}
 		if err := c.reconcileDistributedSubnetRouteInDefaultVpc(subnet); err != nil {

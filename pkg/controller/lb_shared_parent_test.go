@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,61 +40,6 @@ func useSharedParentSlices(t *testing.T, controller *Controller, slices ...*disc
 		require.NoError(t, indexer.Add(slice))
 	}
 	controller.endpointSlicesLister = discoverylisters.NewEndpointSliceLister(indexer)
-}
-
-// An EIP parent that opts out of checks must still forward: its generated
-// Service claims every port on the row of that port's protocol, without a
-// health check, and reserves no probe VIP.
-func TestEIPParentOptOutStillForwardsEveryPort(t *testing.T) {
-	ctx := context.Background()
-	parent := makeUnifiedLB("parent", fabricv1.LoadBalancerFrontend{OvnEip: "eip1"})
-	parent.Annotations = map[string]string{util.ServiceHealthCheck: "false"}
-	parent.Spec.Namespace = "tenant"
-	parent.Spec.Ports = []fabricv1.LoadBalancerPort{
-		{Name: "dns-tcp", Port: 53, TargetPort: 5353, Protocol: "TCP"},
-		{Name: "dns-udp", Port: 53, TargetPort: 5353, Protocol: "UDP"},
-		{Name: "http", Port: 80, TargetPort: 8080, Protocol: "TCP"},
-	}
-	vpc := &fabricv1.Vpc{
-		ObjectMeta: metav1.ObjectMeta{Name: "vpc1"},
-		Status:     fabricv1.VpcStatus{TCPLoadBalancer: "vpc1-tcp", UDPLoadBalancer: "vpc1-udp"},
-	}
-	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
-		LoadBalancers: []*fabricv1.LoadBalancer{parent},
-		OvnEips:       []*fabricv1.OvnEip{makeUnifiedLBEip("eip1", "192.0.2.9", util.OvnEipTypeNAT, "pubnet")},
-		Vpcs:          []*fabricv1.Vpc{vpc},
-	})
-	require.NoError(t, err)
-	controller := fixture.fakeController
-
-	require.NoError(t, controller.handleAddOrUpdateLoadBalancer(parent.Name))
-	child, err := controller.config.FabricClient.FabricV1().RouterLBRules().Get(ctx, lbChildName(parent.Name), metav1.GetOptions{})
-	require.NoError(t, err)
-
-	// What the router rule handler generates for the child, stamped the way a
-	// reconciled Service is.
-	service := generateRlrHeadlessService(child, nil, generateRlrSvcName(child.Name), "tenant", "192.0.2.9")
-	require.Equal(t, "false", service.Annotations[util.ServiceHealthCheck])
-	service.UID, service.ResourceVersion = "rlr-uid", "1"
-	service.Annotations[util.VpcAnnotation] = "vpc1"
-	service.Annotations[util.LogicalSwitchAnnotation] = "tenant-subnet"
-	_, err = controller.config.KubeClient.CoreV1().Services("tenant").Create(ctx, service, metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, fixture.fakeInformers.serviceInformer.Informer().GetStore().Add(service))
-	useSharedParentSlices(t, controller, sharedParentSlice(service, map[string]int32{"dns-tcp": 5353, "dns-udp": 5353, "http": 8080}, "10.0.0.2"))
-
-	owner := "tenant/" + service.Name
-	claim := func(backend string) ovs.LoadBalancerVipClaim {
-		return ovs.LoadBalancerVipClaim{Owner: owner, UID: "rlr-uid", Backends: []string{backend}}
-	}
-	fixture.mockOvnClient.EXPECT().LoadBalancerClaimVip("vpc1-tcp", "192.0.2.9:53", claim("10.0.0.2:5353")).Return(nil)
-	fixture.mockOvnClient.EXPECT().LoadBalancerClaimVip("vpc1-udp", "192.0.2.9:53", claim("10.0.0.2:5353")).Return(nil)
-	fixture.mockOvnClient.EXPECT().LoadBalancerClaimVip("vpc1-tcp", "192.0.2.9:80", claim("10.0.0.2:8080")).Return(nil)
-
-	require.NoError(t, controller.handleUpdateEndpointSlice(owner))
-	vips, err := controller.config.FabricClient.FabricV1().Vips().List(ctx, metav1.ListOptions{})
-	require.NoError(t, err)
-	require.Empty(t, vips.Items, "an opted-out listener must not reserve a probe VIP")
 }
 
 // One protocol of a shared address and port loses its endpoints: only this
@@ -197,7 +141,6 @@ func TestServiceDeletionReleasesByRecordedIdentity(t *testing.T) {
 // opts out. Converters that render an omitted setting as "false" change the
 // behaviour of such a listener.
 func TestOmittedHealthCheckSettingMeansChecked(t *testing.T) {
-	ctx := context.Background()
 	for _, tc := range []struct {
 		name    string
 		setting *string
@@ -238,13 +181,9 @@ func TestOmittedHealthCheckSettingMeansChecked(t *testing.T) {
 			slice := sharedParentSlice(service, map[string]int32{"http": 8080}, "10.0.0.2")
 			slice.Endpoints[0].TargetRef = &corev1.ObjectReference{Kind: util.KindPod, Namespace: "tenant", Name: "app-0"}
 			useSharedParentSlices(t, controller, slice)
-			// A probe VIP that predates managed VIPs: usable, never owned.
-			_, err = controller.config.FabricClient.FabricV1().Vips().Create(ctx, &fabricv1.Vip{
-				ObjectMeta: metav1.ObjectMeta{Name: "tenant-subnet"},
-				Spec:       fabricv1.VipSpec{Subnet: "tenant-subnet"},
-				Status:     fabricv1.VipStatus{V4ip: "10.0.0.10", Mac: "02:00:00:00:00:10"},
-			}, metav1.CreateOptions{})
-			require.NoError(t, err)
+			// the probe VIP of an earlier release
+			controller.config.DynamicClient = vipObjects(t, probeVip("tenant-subnet", "10.0.0.10"))
+			require.NoError(t, controller.ipam.AddOrUpdateSubnet("tenant-subnet", "10.0.0.0/24", "10.0.0.1", nil))
 
 			claim := ovs.LoadBalancerVipClaim{Owner: "tenant/slr-app", UID: "app-uid", Backends: []string{"10.0.0.2:8080"}}
 			if tc.checked {

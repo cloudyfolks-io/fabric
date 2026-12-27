@@ -147,7 +147,7 @@ func (c *OVNNbClient) ListDNSZoneNames() ([]string, error) {
 
 	dnsList := make([]ovnnb.DNS, 0)
 	if err := c.ovsDbClient.WhereCache(func(dns *ovnnb.DNS) bool {
-		return dns.ExternalIDs[dnsZoneExternalIDKey] != ""
+		return dns.ExternalIDs[dnsZoneExternalIDKey] != "" && dns.ExternalIDs[util.NetworkOwnerKey] == ""
 	}).List(ctx, &dnsList); err != nil {
 		return nil, fmt.Errorf("failed to list dns zones: %w", err)
 	}

@@ -453,6 +453,11 @@ func (c *Controller) InitIPAM() error {
 			continue
 		}
 
+		// The records of restricted pods win over what somebody patched into the
+		// annotations: their addresses stay taken, and createOrUpdateIPCR writes nothing else back.
+		if pod, err = c.recordedAttachments(pod); err != nil {
+			return err
+		}
 		if !hasAllocatedAnnotation(pod) {
 			continue
 		}
@@ -463,6 +468,9 @@ func (c *Controller) InitIPAM() error {
 			continue
 		}
 
+		if pod, err = c.recordedPod(pod, podNets); err != nil {
+			return err
+		}
 		podType := getPodType(pod)
 		podName := c.getNameByPod(pod)
 		key := cache.NewObjectName(pod.Namespace, podName).String()
@@ -488,35 +496,25 @@ func (c *Controller) InitIPAM() error {
 		}
 	}
 
+	klog.Infof("Init IPAM from the health check sources of the subnets")
+	for _, subnet := range subnets {
+		c.restoreHealthCheckSource(subnet)
+	}
+
 	klog.Infof("Init IPAM from vip CR")
-	vips, err := c.virtualIpsLister.List(labels.Everything())
+	vips, err := c.existingVips()
 	if err != nil {
-		klog.Errorf("failed to list vips: %v", err)
+		klog.Error(err)
 		return err
 	}
 	for _, vip := range vips {
-		provider, ok := subnetProviderMaps[vip.Spec.Subnet]
-		if !ok {
-			klog.Errorf("failed to find subnet %s for vip %s", vip.Spec.Subnet, vip.Name)
-			continue
-		}
-		portName := ovs.PodNameToPortName(vip.Name, vip.Spec.Namespace, provider)
-		ips, mac := vipIPAMAllocation(vip)
-		if _, _, _, err = c.ipam.GetStaticAddress(vip.Name, portName, ips, &mac, vip.Spec.Subnet, true); err != nil {
-			klog.Errorf("failed to init ipam from vip cr %s: %v", vip.Name, err)
-		}
+		c.holdVip(vip)
 	}
 
-	klog.Infof("Init IPAM from ovn EIP CR")
-	oeips, err := c.ovnEipsLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list ovn eips: %v", err)
+	klog.Infof("Init IPAM from router ports")
+	if err := c.restoreRouterPorts(context.Background()); err != nil {
+		klog.Errorf("failed to init ipam from router ports: %v", err)
 		return err
-	}
-	for _, oeip := range oeips {
-		if _, _, _, err = c.ipam.GetStaticAddress(oeip.Name, oeip.Name, util.GetStringIP(oeip.Status.V4Ip, oeip.Status.V6Ip), &oeip.Status.MacAddress, oeip.Spec.ExternalSubnet, true); err != nil {
-			klog.Errorf("failed to init ipam from ovn eip cr %s: %v", oeip.Name, err)
-		}
 	}
 
 	klog.Infof("Init IPAM from node annotation")
@@ -548,6 +546,10 @@ func (c *Controller) InitIPAM() error {
 	}
 
 	klog.Infof("take %.2f seconds to initialize IPAM", time.Since(start).Seconds())
+	if err := c.restoreNetworkClaims(context.Background()); err != nil {
+		klog.Errorf("failed to restore the address claims of public objects: %v", err)
+		return err
+	}
 	return nil
 }
 
@@ -958,28 +960,8 @@ func (c *Controller) syncFinalizers() error {
 		klog.Errorf("failed to sync ippool finalizer: %v", err)
 		return err
 	}
-	if err := c.syncOvnDnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn dnat finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnEipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn eip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnFipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn fip finalizer: %v", err)
-		return err
-	}
-	if err := c.syncOvnSnatFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync ovn snat finalizer: %v", err)
-		return err
-	}
 	if err := c.syncSubnetFinalizer(cl); err != nil {
 		klog.Errorf("failed to sync subnet finalizer: %v", err)
-		return err
-	}
-	if err := c.syncVipFinalizer(cl); err != nil {
-		klog.Errorf("failed to sync vip finalizer: %v", err)
 		return err
 	}
 	klog.Info("sync finalizers done")

@@ -1,0 +1,31 @@
+suite: gateway rights of fabric-controller
+templates:
+  - rbac/ovn-CR.yaml
+tests:
+  - it: gives no right of the gateway while it is off
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["list", "watch"]
+
+  - it: reads the Gateway API and the certificates of listeners when it is on
+    set:
+      gateway.enabled: true
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["list", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["gateway.networking.k8s.io"]
+            resources: ["gatewayclasses", "gateways", "listenersets", "httproutes", "referencegrants", "backendtlspolicies"]
+            verbs: ["get", "list", "watch"]

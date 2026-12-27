@@ -217,6 +217,7 @@ func NewOvnSbClient(ovnSbAddr string, ovnSbTimeout, ovsDbConTimeout, ovsDbInacti
 
 	monitors := []client.MonitorOption{
 		client.WithTable(&ovnsb.Chassis{}),
+		client.WithTable(&ovnsb.ServiceMonitor{}),
 	}
 	try := 0
 	var sbClient client.Client

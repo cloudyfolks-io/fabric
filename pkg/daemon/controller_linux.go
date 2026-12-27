@@ -343,32 +343,7 @@ func (c *Controller) reconcileRouters(event *subnetEvent) error {
 		joinIPv4, joinIPv6 = util.SplitStringIP(node.Annotations[util.IPAddressAnnotation])
 	}
 
-	joinCIDR := make([]string, 0, 2)
-	cidrs := make([]string, 0, len(subnets)*2)
-	for _, subnet := range subnets {
-		if subnet.Spec.Vpc != c.config.ClusterRouter ||
-			(subnet.Spec.Vlan != "" && !subnet.Spec.LogicalGateway && (!subnet.Spec.U2OInterconnection || (subnet.Spec.EnableLb != nil && *subnet.Spec.EnableLb))) ||
-			!subnet.Status.IsValidated() {
-			continue
-		}
-
-		for cidrBlock := range strings.SplitSeq(subnet.Spec.CIDRBlock, ",") {
-			if _, ipNet, err := net.ParseCIDR(cidrBlock); err != nil {
-				klog.Errorf("%s is not a valid cidr block", cidrBlock)
-			} else {
-				if nodeIPv4 != "" && util.CIDRContainIP(cidrBlock, nodeIPv4) {
-					continue
-				}
-				if nodeIPv6 != "" && util.CIDRContainIP(cidrBlock, nodeIPv6) {
-					continue
-				}
-				cidrs = append(cidrs, ipNet.String())
-				if subnet.Name == c.config.NodeSwitch {
-					joinCIDR = append(joinCIDR, ipNet.String())
-				}
-			}
-		}
-	}
+	cidrs, joinCIDR := c.getNodeRouteCIDRs(subnets, nodeIPv4, nodeIPv6)
 
 	gateway, ok := node.Annotations[util.GatewayAnnotation]
 	if !ok {
@@ -895,10 +870,10 @@ func (c *Controller) handleUpdatePod(key string) error {
 	}
 
 	ifaceID := ovs.PodNameToPortName(podName, pod.Namespace, util.OvnProvider)
-	ovsIngress := pod.Annotations[util.EgressRateAnnotation]
-	ovsEgress := pod.Annotations[util.IngressRateAnnotation]
-	ovsIngressBurst := pod.Annotations[util.EgressBurstAnnotation]
-	ovsEgressBurst := pod.Annotations[util.IngressBurstAnnotation]
+	ovsIngress := util.PodRate(pod.Annotations, util.OvnProvider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
+	ovsEgress := util.PodRate(pod.Annotations, util.OvnProvider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
+	ovsIngressBurst := util.PodBurst(pod.Annotations, util.OvnProvider, util.EgressBurstAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
+	ovsEgressBurst := util.PodBurst(pod.Annotations, util.OvnProvider, util.IngressBurstAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
 	err = setInterfaceBandwidth(podName, pod.Namespace, ifaceID, ovsIngress, ovsEgress, ovsIngressBurst, ovsEgressBurst)
 	if err != nil {
 		klog.Error(err)
@@ -937,10 +912,10 @@ func (c *Controller) handleUpdatePod(key string) error {
 		if pod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] == "true" {
 			ifaceID = ovs.PodNameToPortName(multiNetPodName, pod.Namespace, provider)
 			err = setInterfaceBandwidth(multiNetPodName, pod.Namespace, ifaceID,
-				pod.Annotations[fmt.Sprintf(util.EgressRateAnnotationTemplate, provider)],
-				pod.Annotations[fmt.Sprintf(util.IngressRateAnnotationTemplate, provider)],
-				pod.Annotations[fmt.Sprintf(util.EgressBurstAnnotationTemplate, provider)],
-				pod.Annotations[fmt.Sprintf(util.IngressBurstAnnotationTemplate, provider)])
+				util.PodRate(pod.Annotations, provider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate),
+				util.PodRate(pod.Annotations, provider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate),
+				util.PodBurst(pod.Annotations, provider, util.EgressBurstAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate),
+				util.PodBurst(pod.Annotations, provider, util.IngressBurstAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate))
 			if err != nil {
 				klog.Error(err)
 				c.recorder.Eventf(pod, v1.EventTypeWarning, "PodQoSUpdateFailed", "Failed to update pod QoS: stage=bandwidth provider=%s interface=%s node=%s: %v", provider, ifaceID, c.config.NodeName, err)

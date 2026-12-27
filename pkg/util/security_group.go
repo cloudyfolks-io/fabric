@@ -3,7 +3,17 @@ package util
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
 )
+
+// SecurityGroupNames splits a legacy interface annotation exactly as the
+// allocator does. Both commas and whitespace separate group names.
+func SecurityGroupNames(annotation string) []string {
+	return strings.FieldsFunc(annotation, func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+}
 
 type securityGroupTierValidationError struct {
 	invalidTier int

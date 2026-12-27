@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 
@@ -46,7 +47,7 @@ func (c *Controller) enqueueAddService(obj any) {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
 
-	if c.ovnLbSvcEnabled() && svc.Spec.Type == v1.ServiceTypeLoadBalancer {
+	if c.ovnLbSvcEnabled() && (svc.Spec.Type == v1.ServiceTypeLoadBalancer || hasOvnLbSvcStatus(svc)) {
 		klog.V(3).Infof("enqueue add ovn lb service %s", key)
 		c.addOrUpdateOvnLbSvcQueue.Add(key)
 	}
@@ -69,7 +70,7 @@ func (c *Controller) enqueueDeleteService(obj any) {
 		return
 	}
 
-	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+	if c.ovnLbSvcEnabled() && (isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) || hasOvnLbSvcReservation(svc)) {
 		klog.Infof("enqueue release ovn lb service %s/%s", svc.Namespace, svc.Name)
 		c.delOvnLbSvcQueue.Add(newOvnLbSvcRelease(svc, c.config.ClusterRouter))
 		// claimed services are fully owned by the ovn-lb-svc path; the
@@ -85,7 +86,10 @@ func (c *Controller) enqueueDeleteService(obj any) {
 
 	klog.Infof("enqueue delete service %s/%s", svc.Namespace, svc.Name)
 
-	ips := getVipIps(svc)
+	c.enqueueServiceVIPCleanup(svc, getVipIps(svc))
+}
+
+func (c *Controller) enqueueServiceVIPCleanup(svc *v1.Service, ips []string) {
 	if len(ips) == 0 {
 		return
 	}
@@ -95,7 +99,7 @@ func (c *Controller) enqueueDeleteService(obj any) {
 		}
 		for _, port := range svc.Spec.Ports {
 			vpcSvc := &vpcService{
-				Protocol: port.Protocol,
+				Protocol: protocolOrDefault(port.Protocol),
 				Vpc:      vpc,
 				Svc:      svc,
 			}
@@ -111,19 +115,31 @@ func (c *Controller) enqueueDeleteService(obj any) {
 func (c *Controller) enqueueUpdateService(oldObj, newObj any) {
 	oldSvc := oldObj.(*v1.Service)
 	newSvc := newObj.(*v1.Service)
-	if oldSvc.ResourceVersion == newSvc.ResourceVersion {
+	if oldSvc.UID == newSvc.UID && oldSvc.ResourceVersion == newSvc.ResourceVersion {
 		return
 	}
 
 	if c.ovnLbSvcEnabled() {
 		oldClaimed := isOvnLbSvc(oldSvc, c.config.DefaultLoadBalancerClass)
 		newClaimed := isOvnLbSvc(newSvc, c.config.DefaultLoadBalancerClass)
-		if oldClaimed && !newClaimed {
+		if oldClaimed && (!newClaimed || oldSvc.UID != newSvc.UID) {
 			klog.Infof("enqueue release ovn lb service %s/%s", oldSvc.Namespace, oldSvc.Name)
 			c.delOvnLbSvcQueue.Add(newOvnLbSvcRelease(oldSvc, c.config.ClusterRouter))
 		}
 		if newClaimed {
-			c.addOrUpdateOvnLbSvcQueue.Add(cache.MetaObjectToName(newSvc).String())
+			key := cache.MetaObjectToName(newSvc).String()
+			c.addOrUpdateOvnLbSvcQueue.Add(key)
+			portsChanged := !reflect.DeepEqual(oldSvc.Spec.Ports, newSvc.Spec.Ports) || oldSvc.Spec.SessionAffinity != newSvc.Spec.SessionAffinity
+			if portsChanged && oldClaimed && oldSvc.UID == newSvc.UID {
+				// ClusterIP follows the spec even when an external edit is refused.
+				c.enqueueServiceVIPCleanup(oldSvc, util.ServiceClusterIPs(*oldSvc))
+			}
+			if oldSvc.UID != newSvc.UID || portsChanged || oldSvc.Spec.ExternalTrafficPolicy != newSvc.Spec.ExternalTrafficPolicy ||
+				!slices.Equal(serviceAddresses(oldSvc), serviceAddresses(newSvc)) ||
+				serviceAllocationVpc(oldSvc) != serviceAllocationVpc(newSvc) ||
+				acceptedServiceListeners(oldSvc).String() != acceptedServiceListeners(newSvc).String() {
+				c.addOrUpdateEndpointSliceQueue.Add(key)
+			}
 			// claimed services are fully owned by the ovn-lb-svc path; the
 			// legacy path would mirror cluster IPs and status ingress into
 			// the same LB rows and fight the pool allocation. Services
@@ -203,7 +219,7 @@ func (c *Controller) removeUnusedServiceVIPs(vpcName string, vips []serviceVIP, 
 		return err
 	}
 	if err == nil && current.UID == owner.UID && current.DeletionTimestamp == nil {
-		active = activeServiceVIPs([]*v1.Service{current})
+		active = c.activeServiceVIPs([]*v1.Service{current})
 	}
 	key := cache.MetaObjectToName(owner).String()
 	recorded := recordedServiceLoadBalancers(vpc)
@@ -314,17 +330,6 @@ func (c *Controller) handleUpdateService(item *updateSvcObject) error {
 	if needUpdate {
 		c.addOrUpdateEndpointSliceQueue.Add(key)
 	}
-	if vip := svc.Annotations[util.SwitchLBRuleVipsAnnotation]; vip != "" {
-		rules, err := c.switchLBRuleLister.List(labels.Everything())
-		if err != nil {
-			return err
-		}
-		for _, rule := range rules {
-			if rule.Spec.Vip == vip {
-				c.addOrUpdateEndpointSliceQueue.Add(fmt.Sprintf("%s/slr-%s", rule.Spec.Namespace, rule.Name))
-			}
-		}
-	}
 	return nil
 }
 
@@ -353,24 +358,49 @@ func serviceVIPs(svc *v1.Service, vpc string) []serviceVIP {
 	if svc == nil {
 		return nil
 	}
-	ips := getVipIps(svc)
-	vips := make([]serviceVIP, 0, len(svc.Spec.Ports)*len(ips))
-	for _, port := range svc.Spec.Ports {
+	return requestedServiceListeners(svc).vips(getVipIps(svc), vpc)
+}
+
+func (l serviceListeners) vips(ips []string, vpc string) []serviceVIP {
+	vips := make([]serviceVIP, 0, len(l.ports)*len(ips))
+	for _, port := range l.ports {
 		for _, ip := range ips {
 			vips = append(vips, serviceVIP{
-				vpc: vpc, protocol: port.Protocol, socket: util.JoinHostPort(ip, port.Port),
-				session: svc.Spec.SessionAffinity == v1.ServiceAffinityClientIP,
+				vpc: vpc, protocol: protocolOrDefault(port.Protocol), socket: util.JoinHostPort(ip, port.Port),
+				session: l.session,
 			})
 		}
 	}
 	return vips
 }
 
-func activeServiceVIPs(services []*v1.Service) map[serviceVIP]struct{} {
+func (c *Controller) activeServiceVIPs(services []*v1.Service) map[serviceVIP]struct{} {
 	active := make(map[serviceVIP]struct{})
 	for _, svc := range services {
+		// A stale annotation on a former borrower cannot keep an OVN
+		// record alive when the endpoint writer no longer serves it.
+		frontends, _, _ := c.serviceFrontendIPs(svc)
 		for _, vpc := range serviceVIPScopes(svc) {
-			for _, vip := range serviceVIPs(svc, vpc) {
+			vips := requestedServiceListeners(svc).vips(frontends, vpc)
+			if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+				vips = requestedServiceListeners(svc).vips(util.ServiceClusterIPs(*svc), vpc)
+				accepted := acceptedServiceListeners(svc)
+				ips := serviceAddresses(svc)
+				scope := accepted.vpc
+				if scope == "" {
+					scope = vpc
+				}
+				accepted.ports = accepted.currentPorts(svc)
+				vips = append(vips, accepted.vips(ips, scope)...)
+				if !accepted.recorded && len(accepted.ports) == 0 {
+					// Before migration, preserve this UID's records on the
+					// assigned IP until the allocator can reconcile them.
+					for _, ip := range ips {
+						active[serviceVIP{vpc: vpc, socket: canonicalIP(ip)}] = struct{}{}
+					}
+				}
+			}
+			for _, vip := range vips {
 				active[vip] = struct{}{}
 			}
 		}
@@ -381,6 +411,14 @@ func activeServiceVIPs(services []*v1.Service) map[serviceVIP]struct{} {
 func serviceVIPActive(active map[serviceVIP]struct{}, vip serviceVIP) bool {
 	if _, found := active[vip]; found {
 		return true
+	}
+	if ip, _, err := net.SplitHostPort(vip.socket); err == nil {
+		if _, found := active[serviceVIP{vpc: vip.vpc, socket: canonicalIP(ip)}]; found {
+			return true
+		}
+		if _, found := active[serviceVIP{socket: canonicalIP(ip)}]; found {
+			return true
+		}
 	}
 	vip.vpc = ""
 	_, found := active[vip]
@@ -417,18 +455,35 @@ func serviceIngressIPs(svc *v1.Service) []string {
 	if svc.Annotations[util.AttachmentProvider] != "" {
 		return nil
 	}
-	var ips []string
-	for _, ingress := range svc.Status.LoadBalancer.Ingress {
-		if ingress.IP != "" {
-			ips = append(ips, ingress.IP)
-		}
+	return ingressIPs(svc)
+}
+
+// Traffic policy updates can mutate an existing frontend without claiming it.
+// For native Services they must use the same allocation as the endpoint writer.
+func (c *Controller) serviceExternalTrafficIPs(svc *v1.Service) []string {
+	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+		return serviceAddresses(svc)
+	}
+	return c.nonNativeServiceIPs(svc, ingressIPs(svc))
+}
+
+// A class change can reach the endpoint worker before the old allocation
+// has been withdrawn. Never adopt those entries through the legacy path.
+func (c *Controller) nonNativeServiceIPs(svc *v1.Service, ips []string) []string {
+	if c.ovnLbSvcEnabled() && hasOvnLbSvcStatus(svc) {
+		assigned, _ := serviceAssignment(svc)
+		return slices.DeleteFunc(ips, func(ip string) bool { return containsServiceIP(assigned, ip) })
 	}
 	return ips
 }
 
 func getVipIps(svc *v1.Service) []string {
+	return mergeServiceIPs(serviceAnnotationVips(svc), util.ServiceClusterIPs(*svc), serviceIngressIPs(svc))
+}
+
+func mergeServiceIPs(groups ...[]string) []string {
 	var ips []string
-	for _, group := range [][]string{serviceAnnotationVips(svc), util.ServiceClusterIPs(*svc), serviceIngressIPs(svc)} {
+	for _, group := range groups {
 		for _, ip := range group {
 			if !slices.Contains(ips, ip) {
 				ips = append(ips, ip)
@@ -436,6 +491,34 @@ func getVipIps(svc *v1.Service) []string {
 		}
 	}
 	return ips
+}
+
+// serviceFrontendIPs restricts writes to allocated IPs. The broader list from
+// getVipIps is also used to locate old records for UID-scoped cleanup.
+func (c *Controller) serviceFrontendIPs(svc *v1.Service) (ips, checked, legacy []string) {
+	cluster := util.ServiceClusterIPs(*svc)
+	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
+		// Status is published before its annotation mirror. A requester can
+		// set, change or remove that mirror at any time.
+		checked = serviceAddresses(svc)
+		return mergeServiceIPs(checked, cluster), checked, nil
+	}
+
+	ingress := c.nonNativeServiceIPs(svc, serviceIngressIPs(svc))
+	for _, ip := range c.nonNativeServiceIPs(svc, serviceAnnotationVips(svc)) {
+		if !slices.Contains(cluster, ip) && !slices.Contains(ingress, ip) {
+			// Old rules used headless Services. Where tenants or the native
+			// allocator manage addresses, require the exact OVN ownership record.
+			if svc.Spec.ClusterIP != v1.ClusterIPNone {
+				continue
+			}
+			if c.ovnLbSvcEnabled() || (c.publicAPI.reader != nil && !c.isPlatformNamespace(svc.Namespace)) {
+				legacy = append(legacy, ip)
+			}
+		}
+		checked = append(checked, ip)
+	}
+	return mergeServiceIPs(checked, cluster, ingress), checked, legacy
 }
 
 func (c *Controller) checkServiceLBIPBelongToSubnet(svc *v1.Service) error {

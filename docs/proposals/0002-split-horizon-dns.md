@@ -48,7 +48,7 @@ with different answers and each workload only ever sees its own view.
 
 ## Interactions
 
-- A record can name any address: a RouterLBRule VIP, a workload address, or
+- A record can name any address: a load balancer address, a workload address, or
   an external endpoint. Nothing about the zone depends on other features.
 - Deleting a zone removes the `DNS` row; the weak references from logical
   switches clean up with it. A garbage collector removes rows whose zone no

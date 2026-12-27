@@ -264,10 +264,14 @@ func (csh cniServerHandler) handleAdd(req *restful.Request, resp *restful.Respon
 		cidr = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.CidrAnnotationTemplate, appendIfName)
 		gw = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.GatewayAnnotationTemplate, appendIfName)
 		subnet = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.LogicalSwitchAnnotationTemplate, appendIfName)
-		ingress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IngressRateAnnotationTemplate, appendIfName)
-		egress = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.EgressRateAnnotationTemplate, appendIfName)
-		ingressBurst = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.IngressBurstAnnotationTemplate, appendIfName)
-		egressBurst = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.EgressBurstAnnotationTemplate, appendIfName)
+		rateProvider := podRequest.Provider
+		if appendIfName {
+			rateProvider += "." + podRequest.IfName
+		}
+		ingress = util.PodRate(pod.Annotations, rateProvider, util.IngressRateAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
+		egress = util.PodRate(pod.Annotations, rateProvider, util.EgressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
+		ingressBurst = util.PodBurst(pod.Annotations, rateProvider, util.IngressBurstAnnotationTemplate, util.EffectiveIngressRateAnnotationTemplate)
+		egressBurst = util.PodBurst(pod.Annotations, rateProvider, util.EgressBurstAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate)
 		latency = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.NetemQosLatencyAnnotationTemplate, appendIfName)
 		limit = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.NetemQosLimitAnnotationTemplate, appendIfName)
 		loss = util.GetAnnotationWithIfNameOverride(pod.Annotations, podRequest.Provider, podRequest.IfName, util.NetemQosLossAnnotationTemplate, appendIfName)

@@ -73,13 +73,18 @@ type BgpConfSpec struct {
 	// fabric.cloudyfolks.io/bgp_router_id on a Node sets the id of that
 	// node and wins over this field.
 	// +optional
-	RouterID      string          `json:"routerId,omitempty"`
-	Neighbours    []string        `json:"neighbours"`
-	Password      string          `json:"password,omitempty"` //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
-	HoldTime      metav1.Duration `json:"holdTime,omitempty"`
-	KeepaliveTime metav1.Duration `json:"keepaliveTime,omitempty"`
-	ConnectTime   metav1.Duration `json:"connectTime,omitempty"`
-	EbgpMultiHop  bool            `json:"ebgpMultiHop,omitempty"`
+	RouterID   string   `json:"routerId,omitempty"`
+	Neighbours []string `json:"neighbours"`
+	Password   string   `json:"password,omitempty"` //nolint:gosec // BGP password is runtime configuration, not a hardcoded secret.
+	// PasswordSecretRef names the Secret with the session password. The agent
+	// reads it, so the password is not in the configuration. It wins over
+	// password.
+	// +optional
+	PasswordSecretRef *BgpSecretKeyRef `json:"passwordSecretRef,omitempty"`
+	HoldTime          metav1.Duration  `json:"holdTime,omitempty"`
+	KeepaliveTime     metav1.Duration  `json:"keepaliveTime,omitempty"`
+	ConnectTime       metav1.Duration  `json:"connectTime,omitempty"`
+	EbgpMultiHop      bool             `json:"ebgpMultiHop,omitempty"`
 
 	GracefulRestart bool `json:"gracefulRestart,omitempty"`
 
@@ -97,6 +102,19 @@ type BgpConfSpec struct {
 	// +kubebuilder:validation:items:Minimum=1
 	// +kubebuilder:validation:items:Maximum=65535
 	RedistributeTables []uint32 `json:"redistributeTables,omitempty"`
+}
+
+// BgpSecretKeyRef names one key of a Secret.
+type BgpSecretKeyRef struct {
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace"`
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Key is "password" when empty.
+	// +optional
+	Key string `json:"key,omitempty"`
 }
 
 // BgpBFD holds the BFD timers that the agent renders into one FRR BFD

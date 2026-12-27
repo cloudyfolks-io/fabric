@@ -28,8 +28,6 @@ rules:
       - ""
       - "fabric.cloudyfolks.io"
     resources:
-      - ovn-eips
-      - ovn-eips/status
       - nodes
       - nodes/status
       - pods

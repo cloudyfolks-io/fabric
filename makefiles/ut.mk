@@ -1,6 +1,15 @@
+# The API server of the CRD tests.
+ENVTEST_K8S_VERSION ?= 1.36.2
+
 .PHONY: ut
 ut:
-	go test -coverprofile=profile.cov $$(go list ./pkg/... | grep -vw '^github.com/cloudyfolks-io/fabric/pkg/client')
+	cd api && go test ./...
+	for i in 1 2 3; do \
+		assets=$$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.24 use -p path $(ENVTEST_K8S_VERSION)) && break; \
+		sleep 10; \
+	done; \
+	test -n "$$assets" && \
+	KUBEBUILDER_ASSETS="$$assets" go test -coverprofile=profile.cov $$(go list ./pkg/... | grep -vw '^github.com/cloudyfolks-io/fabric/pkg/client')
 	go test github.com/ovn-kubernetes/libovsdb/client
 	go test ./test/e2e/framework
 

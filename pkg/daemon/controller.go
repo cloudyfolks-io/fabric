@@ -57,9 +57,6 @@ type Controller struct {
 	subnetsSynced cache.InformerSynced
 	subnetQueue   workqueue.TypedRateLimitingInterface[*subnetEvent]
 
-	ovnEipsLister fabriclister.OvnEipLister
-	ovnEipsSynced cache.InformerSynced
-
 	podsLister     listerv1.PodLister
 	podsSynced     cache.InformerSynced
 	updatePodQueue workqueue.TypedRateLimitingInterface[string]
@@ -125,7 +122,6 @@ func NewController(config *Configuration,
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	vlanInformer := fabricInformerFactory.Fabric().V1().Vlans()
 	subnetInformer := fabricInformerFactory.Fabric().V1().Subnets()
-	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
 	podInformer := podInformerFactory.Core().V1().Pods()
 	nodeInformer := nodeInformerFactory.Core().V1().Nodes()
 	servicesInformer := nodeInformerFactory.Core().V1().Services()
@@ -145,9 +141,6 @@ func NewController(config *Configuration,
 		subnetsLister: subnetInformer.Lister(),
 		subnetsSynced: subnetInformer.Informer().HasSynced,
 		subnetQueue:   newTypedRateLimitingQueue[*subnetEvent]("Subnet", nil),
-
-		ovnEipsLister: ovnEipInformer.Lister(),
-		ovnEipsSynced: ovnEipInformer.Informer().HasSynced,
 
 		podsLister:     podInformer.Lister(),
 		podsSynced:     podInformer.Informer().HasSynced,
@@ -781,6 +774,7 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 
 	if oldPod.Annotations[util.IngressRateAnnotation] != newPod.Annotations[util.IngressRateAnnotation] ||
 		oldPod.Annotations[util.EgressRateAnnotation] != newPod.Annotations[util.EgressRateAnnotation] ||
+		effectiveRatesChanged(oldPod, newPod, util.OvnProvider) ||
 		oldPod.Annotations[util.IngressBurstAnnotation] != newPod.Annotations[util.IngressBurstAnnotation] ||
 		oldPod.Annotations[util.EgressBurstAnnotation] != newPod.Annotations[util.EgressBurstAnnotation] ||
 		oldPod.Annotations[util.NetemQosLatencyAnnotation] != newPod.Annotations[util.NetemQosLatencyAnnotation] ||
@@ -802,6 +796,7 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 		if newPod.Annotations[fmt.Sprintf(util.AllocatedAnnotationTemplate, provider)] == "true" {
 			if oldPod.Annotations[fmt.Sprintf(util.IngressRateAnnotationTemplate, provider)] != newPod.Annotations[fmt.Sprintf(util.IngressRateAnnotationTemplate, provider)] ||
 				oldPod.Annotations[fmt.Sprintf(util.EgressRateAnnotationTemplate, provider)] != newPod.Annotations[fmt.Sprintf(util.EgressRateAnnotationTemplate, provider)] ||
+				effectiveRatesChanged(oldPod, newPod, provider) ||
 				oldPod.Annotations[fmt.Sprintf(util.IngressBurstAnnotationTemplate, provider)] != newPod.Annotations[fmt.Sprintf(util.IngressBurstAnnotationTemplate, provider)] ||
 				oldPod.Annotations[fmt.Sprintf(util.EgressBurstAnnotationTemplate, provider)] != newPod.Annotations[fmt.Sprintf(util.EgressBurstAnnotationTemplate, provider)] ||
 				oldPod.Annotations[fmt.Sprintf(util.NetemQosLatencyAnnotationTemplate, provider)] != newPod.Annotations[fmt.Sprintf(util.NetemQosLatencyAnnotationTemplate, provider)] ||
@@ -813,6 +808,14 @@ func (c *Controller) enqueueUpdatePod(oldObj, newObj any) {
 			}
 		}
 	}
+}
+
+// effectiveRatesChanged says whether the controller wrote other limits for an interface.
+func effectiveRatesChanged(oldPod, newPod *v1.Pod, provider string) bool {
+	return slices.ContainsFunc([]string{util.EffectiveIngressRateAnnotationTemplate, util.EffectiveEgressRateAnnotationTemplate}, func(template string) bool {
+		key := fmt.Sprintf(template, provider)
+		return oldPod.Annotations[key] != newPod.Annotations[key]
+	})
 }
 
 func (c *Controller) runUpdatePodWorker() {
@@ -1018,7 +1021,6 @@ func (c *Controller) Run(stopCh <-chan struct{}) {
 
 	klog.Info("Started workers")
 	go wait.Until(c.loopOvn0Check, 5*time.Second, stopCh)
-	go wait.Until(c.loopOvnExt0Check, 5*time.Second, stopCh)
 	go wait.Until(c.loopTunnelCheck, 5*time.Second, stopCh)
 	go wait.Until(c.loopProviderUplinkCheck, providerUplinkCheckInterval, stopCh)
 	go wait.Until(c.loopGatewayHoldCheck, gatewayHoldCheckInterval, stopCh)

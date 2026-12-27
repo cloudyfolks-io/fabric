@@ -8,39 +8,34 @@ metadata:
   name: system:ovn
 rules:
   - apiGroups:
+      - "network.cloudyfolks.io"
+      - "gateway.network.cloudyfolks.io"
+    resources:
+      - "*"
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
       - "fabric.cloudyfolks.io"
     resources:
       - vpcs
       - vpcs/status
-      - loadbalancer-pools
-      - loadbalancer-pools/status
       - subnets
       - subnets/status
       - ippools
       - ippools/status
       - ips
-      - vips
-      - vips/status
       - vlans
       - vlans/status
       - provider-networks
       - provider-networks/status
       - security-groups
       - security-groups/status
-      - ovn-eips
-      - ovn-fips
-      - ovn-snat-rules
-      - ovn-eips/status
-      - ovn-fips/status
-      - ovn-snat-rules/status
-      - ovn-dnat-rules
-      - ovn-dnat-rules/status
-      - switch-lb-rules
-      - switch-lb-rules/status
-      - router-lb-rules
-      - router-lb-rules/status
-      - loadbalancers
-      - loadbalancers/status
       - dns-zones
       - dns-zones/status
       - bgp-confs
@@ -53,6 +48,23 @@ rules:
       - patch
       - watch
       - delete
+  # the router ports of an earlier release, until netconvert has removed them
+  - apiGroups:
+      - "fabric.cloudyfolks.io"
+    resources:
+      - ovn-eips
+    verbs:
+      - get
+      - list
+      - delete
+  # the addresses of Vips, until netconvert has removed them
+  - apiGroups:
+      - "fabric.cloudyfolks.io"
+    resources:
+      - vips
+    verbs:
+      - get
+      - list
   - apiGroups:
       - ""
     resources:
@@ -87,6 +99,10 @@ rules:
       - get
       - list
       - watch
+      - create
+      - update
+      - patch
+      - delete
   - apiGroups:
       - ""
       - networking.k8s.io
@@ -300,6 +316,28 @@ rules:
       - customresourcedefinitions
     verbs:
       - get
+{{- if (.Values.gateway).enabled }}
+  # The rights of the gateway controller. No process runs it yet.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses", "gateways", "listenersets", "httproutes", "referencegrants", "backendtlspolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses/status", "gateways/status", "listenersets/status", "httproutes/status", "backendtlspolicies/status"]
+    verbs: ["update"]
+  # Listeners take their certificates from Secrets of any namespace. The webhook and
+  # ic-controller share the ServiceAccount and get this too; its pods/exec and Deployment rights
+  # already reach any Secret whose name is known.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["fabric-gateway-ca", "fabric-envoy-xds"]
+    verbs: ["update"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["create", "update"]
+{{- end }}
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

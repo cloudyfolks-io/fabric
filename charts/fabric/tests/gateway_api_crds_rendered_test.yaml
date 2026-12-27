@@ -1,0 +1,18 @@
+# helm template and GitOps tools have no cluster, so the guard cannot work there.
+suite: Gateway API CRDs in a rendered install
+templates:
+  - gateway-api-crds.yaml
+tests:
+  - it: installs none unless told to
+    set:
+      gateway.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: installs all when told to
+    set:
+      gateway.installCRDs: true
+    asserts:
+      - hasDocuments:
+          count: 10

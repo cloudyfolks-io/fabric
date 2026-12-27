@@ -2,6 +2,7 @@ package ovs
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -48,6 +49,16 @@ func (c *OVNNbClient) CreateGatewayLogicalSwitch(lsName, lrName, provider, ip, m
 }
 
 func (c *OVNNbClient) CreateLogicalPatchPort(lsName, lrName, lspName, lrpName, ip, mac string, chassises ...string) error {
+	return c.createPatchPort(lsName, lrName, lspName, lrpName, ip, mac, nil, chassises...)
+}
+
+// CreateMarkedPatchPort is CreateLogicalPatchPort with external ids that the router port
+// has from its first transaction on.
+func (c *OVNNbClient) CreateMarkedPatchPort(lsName, lrName, lspName, lrpName, ip, mac string, externalIDs map[string]string) error {
+	return c.createPatchPort(lsName, lrName, lspName, lrpName, ip, mac, externalIDs)
+}
+
+func (c *OVNNbClient) createPatchPort(lsName, lrName, lspName, lrpName, ip, mac string, externalIDs map[string]string, chassises ...string) error {
 	if len(ip) != 0 {
 		if err := util.CheckCidrs(ip); err != nil {
 			err := fmt.Errorf("invalid ip %s: %w", ip, err)
@@ -59,7 +70,7 @@ func (c *OVNNbClient) CreateLogicalPatchPort(lsName, lrName, lspName, lrpName, i
 		mac = util.GenerateMac()
 	}
 
-	ops, err := c.CreateRouterPortOp(lsName, lrName, lspName, lrpName, ip, mac)
+	ops, err := c.routerPortOp(lsName, lrName, lspName, lrpName, ip, mac, externalIDs)
 	if err != nil {
 		err := fmt.Errorf("generate operations for creating patch port: %w", err)
 		klog.Error(err)
@@ -131,6 +142,10 @@ func (c *OVNNbClient) DeleteSecurityGroup(sgName string) error {
 }
 
 func (c *OVNNbClient) CreateRouterPortOp(lsName, lrName, lspName, lrpName, ip, mac string) ([]ovsdb.Operation, error) {
+	return c.routerPortOp(lsName, lrName, lspName, lrpName, ip, mac, nil)
+}
+
+func (c *OVNNbClient) routerPortOp(lsName, lrName, lspName, lrpName, ip, mac string, externalIDs map[string]string) ([]ovsdb.Operation, error) {
 	lspExist, err := c.LogicalSwitchPortExists(lspName)
 	if err != nil {
 		klog.Error(err)
@@ -166,6 +181,7 @@ func (c *OVNNbClient) CreateRouterPortOp(lsName, lrName, lspName, lrpName, ip, m
 			"vendor": util.VendorTag,
 		},
 	}
+	maps.Copy(lrp.ExternalIDs, externalIDs)
 
 	lrpCreateOp, err := c.CreateLogicalRouterPortOp(lrp, lrName)
 	if err != nil {

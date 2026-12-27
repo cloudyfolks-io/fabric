@@ -190,6 +190,57 @@ func TestLoadBalancerGCScopesVIPsByVPCAndPreservesPendingMoves(t *testing.T) {
 	require.NoError(t, fixture.fakeController.gcLoadBalancer())
 }
 
+func TestServiceStartupGCIgnoresLostIngressMirror(t *testing.T) {
+	const old, foreign, cluster = "192.0.2.10", "192.0.2.20", "10.96.0.42"
+	svc := servedService("web", 80, map[string]string{
+		util.VpcAnnotation: util.DefaultVpc, util.RouterLBRuleVipsAnnotation: old,
+	}, old)
+	svc.Spec.ClusterIP = cluster
+	setOvnLbSvcAllocation(svc, []string{old}, svc.Generation)
+	svc.Status.LoadBalancer.Ingress[0].IP = foreign
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Services: []*v1.Service{svc},
+		Vpcs:     []*fabricv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: util.DefaultVpc}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "tcp"}}},
+	})
+	require.NoError(t, err)
+	c := fixture.fakeController
+	c.config.EnableLb, c.config.EnableOvnLbSvc = true, true
+	lb := &ovnnb.LoadBalancer{Name: "tcp", Vips: map[string]string{}, ExternalIDs: map[string]string{"vendor": util.VendorTag}}
+	for _, ip := range []string{old, cluster} {
+		lb.Vips[ip+":80"] = "10.0.0.2:8080"
+		lb.ExternalIDs[ovs.LoadBalancerVipOwnerKeyPrefix+ip+":80/default/web"] = string(svc.UID) + "||10.0.0.2:8080"
+	}
+	fixture.mockOvnClient.EXPECT().GetLoadBalancer("tcp", true).Return(lb, nil)
+	fixture.mockOvnClient.EXPECT().GetLoadBalancer(gomock.Any(), true).Return(nil, nil).AnyTimes()
+	fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", old+":80", "default/web", string(svc.UID)).Return(true, nil)
+	fixture.mockOvnClient.EXPECT().DeleteLoadBalancers(gomock.Any()).Return(nil)
+	require.NoError(t, c.gcLoadBalancer())
+}
+
+func TestServiceReleaseFindsLegacyListenersAfterAnEdit(t *testing.T) {
+	const old, other = "192.0.2.10", "192.0.2.20"
+	svc := servedService("web", 80, nil, old)
+	svc.Generation = 2
+	svc.Status.Conditions[0].ObservedGeneration = 1
+	svc.Status.Conditions[0].Message = "assigned " + old + " from pool public"
+	rel := newOvnLbSvcRelease(svc, util.DefaultVpc)
+	require.True(t, rel.unknownPorts)
+	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{})
+	require.NoError(t, err)
+	lb := ovnnb.LoadBalancer{Name: "tcp", ExternalIDs: map[string]string{
+		ovs.LoadBalancerVipOwnerKeyPrefix + old + ":443/default/web":    string(svc.UID) + "||10.0.0.1:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + old + ":80/default/sibling": "sibling||10.0.0.2:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + old + ":8443/default/web":   "replacement||10.0.0.3:8080",
+		ovs.LoadBalancerVipOwnerKeyPrefix + other + ":443/default/web":  string(svc.UID) + "||10.0.0.1:8080",
+	}}
+	fixture.mockOvnClient.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(matches func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+		require.True(t, matches(&lb))
+		return []ovnnb.LoadBalancer{lb}, nil
+	})
+	fixture.mockOvnClient.EXPECT().LoadBalancerReleaseVip("tcp", old+":443", "default/web", string(svc.UID)).Return(true, nil)
+	require.NoError(t, fixture.fakeController.releaseServiceFrontends(nil, []string{old + ":80"}, rel))
+}
+
 func TestLoadBalancerGCDetachesDuplicateHealthChecksBeforeARollback(t *testing.T) {
 	fixture, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
 		Vpcs: []*fabricv1.Vpc{{ObjectMeta: metav1.ObjectMeta{Name: "target"}, Status: fabricv1.VpcStatus{TCPLoadBalancer: "target-tcp"}}},

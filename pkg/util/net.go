@@ -818,6 +818,24 @@ func InvalidNetworkMask(network *net.IPNet) error {
 	return nil
 }
 
+// PodRate is the rate limit of one direction of an interface: what the controller says applies,
+// else what the pod asks for.
+func PodRate(annotations map[string]string, provider, requestTemplate, effectiveTemplate string) string {
+	if rate := annotations[fmt.Sprintf(effectiveTemplate, provider)]; rate != "" {
+		return rate
+	}
+	return annotations[fmt.Sprintf(requestTemplate, provider)]
+}
+
+// PodBurst is the burst of one direction of an interface. A burst lifts a rate that
+// applies, and whoever may patch the pod writes it, so it then does not count.
+func PodBurst(annotations map[string]string, provider, burstTemplate, effectiveTemplate string) string {
+	if annotations[fmt.Sprintf(effectiveTemplate, provider)] != "" {
+		return ""
+	}
+	return annotations[fmt.Sprintf(burstTemplate, provider)]
+}
+
 func GetAnnotationWithIfNameOverride(annotations map[string]string, provider, ifName, annotationTemplate string, appendIfName bool) string {
 	if appendIfName {
 		provider = fmt.Sprintf("%s.%s", provider, ifName)

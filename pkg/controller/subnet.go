@@ -23,9 +23,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
@@ -118,7 +120,7 @@ func (c *Controller) releaseDeletingSubnetAddresses(subnet *fabricv1.Subnet) err
 		return err
 	}
 	if users.EqualInt64(1) {
-		if err = c.releaseUnmarkedProbeVIP(subnet.Name); err != nil {
+		if err = c.releaseHealthCheckSource(subnet.Name); err != nil {
 			return err
 		}
 	}
@@ -152,10 +154,29 @@ func (c *Controller) subnetUsersBesidesGatewayPorts(subnet *fabricv1.Subnet) (in
 	return c.calculateUsingIPs(subnet, ips, filterNonGatewayExcludeIPs(subnet))
 }
 
+func defaultBindingNamespace(subnet *fabricv1.Subnet) string {
+	ns := subnet.Labels[netv1.LabelOwnerNamespace]
+	if netapi.DefaultBinding(subnet, ns) {
+		return ns
+	}
+	return ""
+}
+
 func (c *Controller) enqueueUpdateSubnet(oldObj, newObj any) {
 	oldSubnet := oldObj.(*fabricv1.Subnet)
 	newSubnet := newObj.(*fabricv1.Subnet)
 	key := cache.MetaObjectToName(newSubnet).String()
+
+	// Adoption can change the first switch without changing the Subnet spec.
+	oldNS, newNS := defaultBindingNamespace(oldSubnet), defaultBindingNamespace(newSubnet)
+	if oldNS != newNS {
+		if oldNS != "" {
+			c.addNamespaceQueue.Add(oldNS)
+		}
+		if newNS != "" {
+			c.addNamespaceQueue.Add(newNS)
+		}
+	}
 
 	if readyToRemoveFinalizer(newSubnet) {
 		klog.Infof("enqueue update subnet %s triggered by ready to remove finalizer", key)
@@ -231,6 +252,12 @@ func (c *Controller) formatSubnet(subnet *fabricv1.Subnet) (*fabricv1.Subnet, er
 
 	if newSubnet.Spec.EnableLb != nil && newSubnet.Name == c.config.NodeSwitch {
 		newSubnet.Spec.EnableLb = nil
+	}
+
+	if newSubnet.Spec.Transit {
+		newSubnet.Spec.EnableLb = new(false)
+		// No router answers on a transit switch, so a pod would wait for its gateway forever.
+		newSubnet.Spec.DisableGatewayCheck = true
 	}
 
 	if newSubnet.Spec.U2OInterconnectionIP != "" && !newSubnet.Spec.U2OInterconnection {
@@ -439,7 +466,7 @@ func (c *Controller) validateVpcBySubnet(subnet *fabricv1.Subnet) (*fabricv1.Vpc
 
 	if !vpc.Status.Default {
 		for _, ns := range subnet.Spec.Namespaces {
-			if !slices.Contains(vpc.Spec.Namespaces, ns) {
+			if !slices.Contains(vpc.Spec.Namespaces, ns) && !netapi.DefaultBinding(subnet, ns) {
 				err = fmt.Errorf("namespace '%s' is out of range to custom vpc '%s'", ns, vpc.Name)
 				klog.Error(err)
 				return vpc, err
@@ -766,8 +793,8 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		return err
 	}
 
-	needRouter := subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway ||
-		(subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection)
+	needRouter := !subnet.Spec.Transit && (subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway ||
+		(subnet.Status.U2OInterconnectionIP != "" && subnet.Spec.U2OInterconnection))
 
 	randomAllocateGW := !subnet.Spec.LogicalGateway && vpc.Spec.EnableExternal && subnet.Name == c.config.ExternalGatewaySwitch
 
@@ -867,6 +894,42 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		return err
 	}
 
+	// The ACLs of a transit switch belong to who uses it.
+	if subnet.Spec.Transit {
+		if err := c.OVNNbClient.LogicalSwitchUpdateOtherConfig(subnet.Name, ovsdb.MutateOperationInsert, map[string]string{util.TransitSwitchKey: "true"}); err != nil {
+			klog.Error(err)
+			return err
+		}
+		if err := c.patchSubnetStatus(subnet, "SetTransitSwitchSuccess", ""); err != nil {
+			klog.Error(err)
+			return err
+		}
+	} else if err := c.reconcileSubnetACLs(subnet); err != nil {
+		return err
+	}
+
+	c.updateVpcStatusQueue.Add(subnet.Spec.Vpc)
+
+	ippools, err := c.ippoolLister.List(labels.Everything())
+	if err != nil {
+		klog.Errorf("failed to list ippools: %v", err)
+		return err
+	}
+
+	for _, p := range ippools {
+		if p.Spec.Subnet == subnet.Name {
+			c.addOrUpdateIPPoolQueue.Add(p.Name)
+		}
+	}
+
+	c.enqueueDNSZonesForVpc(subnet.Spec.Vpc)
+
+	return nil
+}
+
+// reconcileSubnetACLs writes the ACLs that private and acls of the subnet ask for.
+func (c *Controller) reconcileSubnetACLs(subnet *fabricv1.Subnet) error {
+	var err error
 	if subnet.Spec.Private {
 		if privErr := c.OVNNbClient.SetLogicalSwitchPrivate(subnet.Name, subnet.Spec.CIDRBlock, c.config.NodeSwitchCIDR, subnet.Spec.AllowSubnets); privErr != nil {
 			klog.Error(privErr)
@@ -906,22 +969,6 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		return aclErr
 	}
 
-	c.updateVpcStatusQueue.Add(subnet.Spec.Vpc)
-
-	ippools, err := c.ippoolLister.List(labels.Everything())
-	if err != nil {
-		klog.Errorf("failed to list ippools: %v", err)
-		return err
-	}
-
-	for _, p := range ippools {
-		if p.Spec.Subnet == subnet.Name {
-			c.addOrUpdateIPPoolQueue.Add(p.Name)
-		}
-	}
-
-	c.enqueueDNSZonesForVpc(subnet.Spec.Vpc)
-
 	return nil
 }
 
@@ -947,7 +994,8 @@ func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
 	}
 
 	if !exist {
-		return nil
+		// The namespace can still name this switch after an earlier deletion.
+		return c.enqueueNamespacesForDeletedSwitch(key)
 	}
 
 	if err = c.OVNNbClient.DeleteAcls(key, logicalSwitchKey, "", nil); err != nil {
@@ -965,6 +1013,13 @@ func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
 		return err
 	}
 
+	if err = c.enqueueNamespacesForDeletedSwitch(key); err != nil {
+		return err
+	}
+	return c.delLocalnet(key)
+}
+
+func (c *Controller) enqueueNamespacesForDeletedSwitch(key string) error {
 	nss, err := c.namespacesLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list namespaces, %v", err)
@@ -972,17 +1027,12 @@ func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
 	}
 
 	for _, ns := range nss {
-		annotations := ns.GetAnnotations()
-		if annotations == nil {
-			continue
-		}
-
-		if slices.Contains(strings.Split(annotations[util.LogicalSwitchAnnotation], ","), key) {
+		if slices.Contains(strings.Split(ns.Annotations[util.LogicalSwitchAnnotation], ","), key) {
 			c.enqueueAddNamespace(ns)
 		}
 	}
 
-	return c.delLocalnet(key)
+	return nil
 }
 
 func (c *Controller) handleDeleteSubnet(subnet *fabricv1.Subnet) error {
@@ -1102,6 +1152,26 @@ func (c *Controller) reconcileSubnet(subnet *fabricv1.Subnet) error {
 		return err
 	}
 
+	// A transit switch is on no router, so there is nothing to route.
+	if !subnet.Spec.Transit {
+		if err := c.reconcileSubnetRoutes(subnet); err != nil {
+			return err
+		}
+	}
+
+	if err := c.reconcileVlan(subnet); err != nil {
+		klog.Errorf("reconcile vlan for subnet %s failed, %v", subnet.Name, err)
+		return err
+	}
+
+	if err := c.reconcileVips(subnet); err != nil {
+		klog.Errorf("reconcile vips for subnet %s failed, %v", subnet.Name, err)
+		return err
+	}
+	return nil
+}
+
+func (c *Controller) reconcileSubnetRoutes(subnet *fabricv1.Subnet) error {
 	if err := c.reconcileRouteTableForSubnet(subnet); err != nil {
 		klog.Errorf("reconcile route table for subnet %s failed, %v", subnet.Name, err)
 		return err
@@ -1122,16 +1192,6 @@ func (c *Controller) reconcileSubnet(subnet *fabricv1.Subnet) error {
 			klog.Errorf("sync u2o overlay cidrs for subnet %s failed: %v", subnet.Name, err)
 			return err
 		}
-	}
-
-	if err := c.reconcileVlan(subnet); err != nil {
-		klog.Errorf("reconcile vlan for subnet %s failed, %v", subnet.Name, err)
-		return err
-	}
-
-	if err := c.reconcileVips(subnet); err != nil {
-		klog.Errorf("reconcile vips for subnet %s failed, %v", subnet.Name, err)
-		return err
 	}
 	return nil
 }
@@ -1264,6 +1324,7 @@ func (c *Controller) reconcileNamespaces(subnet *fabricv1.Subnet) error {
 		}
 	}
 
+	excludeIPs := strings.Join(subnet.Spec.ExcludeIps, ",")
 	for _, expectNs := range expectNss {
 		checkNs, err := c.namespacesLister.Get(expectNs)
 		if err != nil {
@@ -1273,13 +1334,15 @@ func (c *Controller) reconcileNamespaces(subnet *fabricv1.Subnet) error {
 			klog.Error(err)
 			return err
 		}
-		if checkNs.Annotations != nil && slices.Contains(strings.Split(checkNs.Annotations[util.LogicalSwitchAnnotation], ","), subnet.Name) {
-			if !slices.Contains(strings.Split(checkNs.Annotations[util.CidrAnnotation], ";"), subnet.Spec.CIDRBlock) {
-				c.addNamespaceQueue.Add(checkNs.Name)
-			}
-			continue
+		switches := strings.Split(checkNs.Annotations[util.LogicalSwitchAnnotation], ",")
+		i := slices.Index(switches, subnet.Name)
+		cidrs := strings.Split(checkNs.Annotations[util.CidrAnnotation], ";")
+		excludes := strings.Split(checkNs.Annotations[util.ExcludeIpsAnnotation], ";")
+		if i < 0 || (i > 0 && netapi.DefaultBinding(subnet, expectNs)) ||
+			len(cidrs) != len(switches) || len(excludes) != len(switches) ||
+			cidrs[i] != subnet.Spec.CIDRBlock || excludes[i] != excludeIPs {
+			c.addNamespaceQueue.Add(expectNs)
 		}
-		c.addNamespaceQueue.Add(expectNs)
 	}
 
 	if namespaces, err = c.namespacesLister.List(labels.Everything()); err != nil {
@@ -1319,147 +1382,6 @@ func (c *Controller) getNamespacesBySelector(nsSelectors []metav1.LabelSelector)
 		}
 	}
 	return expectNss, nil
-}
-
-func (c *Controller) reconcileCustomVpcBfdStaticRoute(vpcName, subnetName string) error {
-	ovnEips, err := c.ovnEipsLister.List(labels.SelectorFromSet(labels.Set{util.OvnEipTypeLabel: util.OvnEipTypeLSP}))
-	if err != nil {
-		klog.Errorf("failed to list node external ovn eip, %v", err)
-		return err
-	}
-	if len(ovnEips) < 2 {
-		err := fmt.Errorf("ecmp route with bfd for HA, which need two %s type eips at least, has %d", util.OvnEipTypeLSP, len(ovnEips))
-		klog.Error(err)
-		return err
-	}
-
-	subnet, err := c.subnetsLister.Get(subnetName)
-	if err != nil {
-		klog.Errorf("failed to get subnet %s, %v", subnetName, err)
-		return err
-	}
-	cachedVpc, err := c.vpcsLister.Get(vpcName)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Errorf("failed to get vpc %s, %v", vpcName, err)
-		return err
-	}
-
-	var (
-		needUpdate, v4Exist bool
-		lrpEipName          string
-	)
-
-	lrpEipName = fmt.Sprintf("%s-%s", vpcName, c.config.ExternalGatewaySwitch)
-	lrpEip, err := c.ovnEipsLister.Get(lrpEipName)
-	if err != nil {
-		err := fmt.Errorf("failed to get lrp eip %s, %w", lrpEipName, err)
-		klog.Error(err)
-		return err
-	}
-	if !lrpEip.Status.Ready || lrpEip.Status.V4Ip == "" {
-		err := fmt.Errorf("lrp eip %q not ready", lrpEipName)
-		klog.Error(err)
-		return err
-	}
-	vpc := cachedVpc.DeepCopy()
-
-	for _, eip := range ovnEips {
-		if !eip.Status.Ready || eip.Status.V4Ip == "" {
-			err := fmt.Errorf("ovn eip %q not ready", eip.Name)
-			klog.Error(err)
-			return err
-		}
-		bfd, err := c.OVNNbClient.CreateBFD(lrpEipName, eip.Status.V4Ip, c.config.BfdMinRx, c.config.BfdMinTx, c.config.BfdDetectMult, nil)
-		if err != nil {
-			klog.Error(err)
-			return err
-		}
-
-		v4Exist = false
-		for _, route := range vpc.Spec.StaticRoutes {
-			if route.Policy == fabricv1.PolicySrc &&
-				route.NextHopIP == eip.Status.V4Ip &&
-				route.ECMPMode == util.StaticRouteBfdEcmp &&
-				route.CIDR == subnet.Spec.CIDRBlock &&
-				route.RouteTable == subnet.Spec.RouteTable {
-				v4Exist = true
-				break
-			}
-		}
-		if !v4Exist {
-			route := &fabricv1.StaticRoute{
-				Policy:     fabricv1.PolicySrc,
-				CIDR:       subnet.Spec.CIDRBlock,
-				NextHopIP:  eip.Status.V4Ip,
-				ECMPMode:   util.StaticRouteBfdEcmp,
-				BfdID:      bfd.UUID,
-				RouteTable: subnet.Spec.RouteTable,
-			}
-			klog.Infof("add ecmp bfd static route %v", route)
-			vpc.Spec.StaticRoutes = append(vpc.Spec.StaticRoutes, route)
-			needUpdate = true
-		}
-	}
-	if needUpdate {
-		if _, err = c.config.FabricClient.FabricV1().Vpcs().Update(context.Background(), vpc, metav1.UpdateOptions{}); err != nil {
-			klog.Errorf("failed to update vpc spec static route %s, %v", vpc.Name, err)
-			return err
-		}
-		if err = c.patchVpcBfdStatus(vpc.Name); err != nil {
-			klog.Errorf("failed to patch vpc %s, %v", vpc.Name, err)
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *Controller) reconcileCustomVpcDelNormalStaticRoute(vpcName string) error {
-	defaultExternalSubnet, err := c.subnetsLister.Get(c.config.ExternalGatewaySwitch)
-	if err != nil {
-		klog.Errorf("failed to get default external switch subnet %s: %v", c.config.ExternalGatewaySwitch, err)
-		return err
-	}
-	gatewayV4, gatewayV6 := util.SplitStringIP(defaultExternalSubnet.Spec.Gateway)
-	needUpdate := false
-	cachedVpc, err := c.vpcsLister.Get(vpcName)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Errorf("failed to get vpc %s, %v", vpcName, err)
-		return err
-	}
-	vpc := cachedVpc.DeepCopy()
-	routeTotal := len(vpc.Spec.StaticRoutes)
-	routes := make([]*fabricv1.StaticRoute, 0, routeTotal)
-	for _, route := range vpc.Spec.StaticRoutes {
-		if route.Policy == fabricv1.PolicyDst &&
-			(route.NextHopIP == gatewayV4 || route.NextHopIP == gatewayV6) &&
-			(route.CIDR == "0.0.0.0/0" || route.CIDR == "::/0") {
-			klog.Infof("in order to use ecmp bfd route, need remove normal static route %v", route)
-			needUpdate = true
-		} else {
-			routes = append(routes, route)
-		}
-	}
-
-	if needUpdate {
-		vpc.Spec.StaticRoutes = routes
-		if _, err = c.config.FabricClient.FabricV1().Vpcs().Update(context.Background(), vpc, metav1.UpdateOptions{}); err != nil {
-			klog.Errorf("failed to update vpc spec static route %s, %v", vpc.Name, err)
-			return err
-		}
-	}
-
-	if err = c.patchVpcBfdStatus(vpc.Name); err != nil {
-		klog.Errorf("failed to patch vpc %s, %v", vpc.Name, err)
-		return err
-	}
-
-	return nil
 }
 
 func (c *Controller) reconcileDistributedSubnetRouteInDefaultVpc(subnet *fabricv1.Subnet) error {
@@ -1848,30 +1770,12 @@ func (c *Controller) reconcileOvnDefaultVpcRoute(subnet *fabricv1.Subnet) error 
 }
 
 func (c *Controller) reconcileCustomVpcStaticRoute(subnet *fabricv1.Subnet) error {
-	vpc, err := c.vpcsLister.Get(subnet.Spec.Vpc)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		klog.Errorf("failed to get vpc %s, %v", subnet.Spec.Vpc, err)
-		return err
-	}
-
-	if vpc.Spec.EnableExternal && vpc.Spec.EnableBfd && subnet.Spec.EnableEcmp {
-		klog.Infof("add bfd and external static ecmp route for vpc %s, subnet %s", vpc.Name, subnet.Name)
-
-		if err := c.reconcileCustomVpcBfdStaticRoute(vpc.Name, subnet.Name); err != nil {
-			klog.Errorf("failed to reconcile vpc %q bfd static route", vpc.Name)
-			return err
-		}
-	}
-
 	if subnet.Spec.Vlan == "" || subnet.Spec.LogicalGateway || subnet.Spec.U2OInterconnection {
-		if err = c.addCustomVPCStaticRouteForSubnet(subnet); err != nil {
+		if err := c.addCustomVPCStaticRouteForSubnet(subnet); err != nil {
 			klog.Errorf("failed to add static route for underlay to overlay subnet interconnection %s %v", subnet.Name, err)
 			return err
 		}
-		if err = c.addCommonRoutesForSubnet(subnet); err != nil {
+		if err := c.addCommonRoutesForSubnet(subnet); err != nil {
 			klog.Error(err)
 			return err
 		}

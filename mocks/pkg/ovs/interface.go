@@ -372,17 +372,22 @@ func (m *MockLogicalRouter) EXPECT() *MockLogicalRouterMockRecorder {
 }
 
 // CreateLogicalRouter mocks base method.
-func (m *MockLogicalRouter) CreateLogicalRouter(lrName string) error {
+func (m *MockLogicalRouter) CreateLogicalRouter(lrName string, externalIDs ...map[string]string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateLogicalRouter", lrName)
+	varargs := []any{lrName}
+	for _, a := range externalIDs {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "CreateLogicalRouter", varargs...)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateLogicalRouter indicates an expected call of CreateLogicalRouter.
-func (mr *MockLogicalRouterMockRecorder) CreateLogicalRouter(lrName any) *gomock.Call {
+func (mr *MockLogicalRouterMockRecorder) CreateLogicalRouter(lrName any, externalIDs ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouter", reflect.TypeOf((*MockLogicalRouter)(nil).CreateLogicalRouter), lrName)
+	varargs := append([]any{lrName}, externalIDs...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouter", reflect.TypeOf((*MockLogicalRouter)(nil).CreateLogicalRouter), varargs...)
 }
 
 // DeleteDNSZone mocks base method.
@@ -722,6 +727,25 @@ func (m *MockLogicalRouterPort) SetLogicalRouterPortHAChassisGroup(lrpName, haCh
 func (mr *MockLogicalRouterPortMockRecorder) SetLogicalRouterPortHAChassisGroup(lrpName, haChassisGroupName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetLogicalRouterPortHAChassisGroup", reflect.TypeOf((*MockLogicalRouterPort)(nil).SetLogicalRouterPortHAChassisGroup), lrpName, haChassisGroupName)
+}
+
+// UpdateLogicalRouterPort mocks base method.
+func (m *MockLogicalRouterPort) UpdateLogicalRouterPort(lrp *ovnnb.LogicalRouterPort, fields ...any) error {
+	m.ctrl.T.Helper()
+	varargs := []any{lrp}
+	for _, a := range fields {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "UpdateLogicalRouterPort", varargs...)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateLogicalRouterPort indicates an expected call of UpdateLogicalRouterPort.
+func (mr *MockLogicalRouterPortMockRecorder) UpdateLogicalRouterPort(lrp any, fields ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{lrp}, fields...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLogicalRouterPort", reflect.TypeOf((*MockLogicalRouterPort)(nil).UpdateLogicalRouterPort), varargs...)
 }
 
 // UpdateLogicalRouterPortNetworks mocks base method.
@@ -3960,17 +3984,22 @@ func (mr *MockNbClientMockRecorder) CreateLogicalPatchPort(lsName, lrName, lspNa
 }
 
 // CreateLogicalRouter mocks base method.
-func (m *MockNbClient) CreateLogicalRouter(lrName string) error {
+func (m *MockNbClient) CreateLogicalRouter(lrName string, externalIDs ...map[string]string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreateLogicalRouter", lrName)
+	varargs := []any{lrName}
+	for _, a := range externalIDs {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "CreateLogicalRouter", varargs...)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreateLogicalRouter indicates an expected call of CreateLogicalRouter.
-func (mr *MockNbClientMockRecorder) CreateLogicalRouter(lrName any) *gomock.Call {
+func (mr *MockNbClientMockRecorder) CreateLogicalRouter(lrName any, externalIDs ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouter", reflect.TypeOf((*MockNbClient)(nil).CreateLogicalRouter), lrName)
+	varargs := append([]any{lrName}, externalIDs...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalRouter", reflect.TypeOf((*MockNbClient)(nil).CreateLogicalRouter), varargs...)
 }
 
 // CreateLogicalRouterPort mocks base method.
@@ -4013,6 +4042,20 @@ func (m *MockNbClient) CreateLogicalSwitchPort(lsName, lspName, ip, mac, podName
 func (mr *MockNbClientMockRecorder) CreateLogicalSwitchPort(lsName, lspName, ip, mac, podName, namespace, portSecurity, securityGroups, vips, enableDHCP, dhcpOptions, vpc any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateLogicalSwitchPort", reflect.TypeOf((*MockNbClient)(nil).CreateLogicalSwitchPort), lsName, lspName, ip, mac, podName, namespace, portSecurity, securityGroups, vips, enableDHCP, dhcpOptions, vpc)
+}
+
+// CreateMarkedPatchPort mocks base method.
+func (m *MockNbClient) CreateMarkedPatchPort(lsName, lrName, lspName, lrpName, ip, mac string, externalIDs map[string]string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateMarkedPatchPort", lsName, lrName, lspName, lrpName, ip, mac, externalIDs)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CreateMarkedPatchPort indicates an expected call of CreateMarkedPatchPort.
+func (mr *MockNbClientMockRecorder) CreateMarkedPatchPort(lsName, lrName, lspName, lrpName, ip, mac, externalIDs any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateMarkedPatchPort", reflect.TypeOf((*MockNbClient)(nil).CreateMarkedPatchPort), lsName, lrName, lspName, lrpName, ip, mac, externalIDs)
 }
 
 // CreateNodeACL mocks base method.
@@ -6541,6 +6584,25 @@ func (mr *MockNbClientMockRecorder) UpdateLogicalRouterPolicy(policy any, fields
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{policy}, fields...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLogicalRouterPolicy", reflect.TypeOf((*MockNbClient)(nil).UpdateLogicalRouterPolicy), varargs...)
+}
+
+// UpdateLogicalRouterPort mocks base method.
+func (m *MockNbClient) UpdateLogicalRouterPort(lrp *ovnnb.LogicalRouterPort, fields ...any) error {
+	m.ctrl.T.Helper()
+	varargs := []any{lrp}
+	for _, a := range fields {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "UpdateLogicalRouterPort", varargs...)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateLogicalRouterPort indicates an expected call of UpdateLogicalRouterPort.
+func (mr *MockNbClientMockRecorder) UpdateLogicalRouterPort(lrp any, fields ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{lrp}, fields...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLogicalRouterPort", reflect.TypeOf((*MockNbClient)(nil).UpdateLogicalRouterPort), varargs...)
 }
 
 // UpdateLogicalRouterPortNetworks mocks base method.

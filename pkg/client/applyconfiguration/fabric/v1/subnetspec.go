@@ -107,6 +107,10 @@ type SubnetSpecApplyConfiguration struct {
 	NamespaceSelectors []metav1.LabelSelectorApplyConfiguration `json:"namespaceSelectors,omitempty"`
 	// Node network name for underlay.
 	NodeNetwork *string `json:"nodeNetwork,omitempty"`
+	// A transit switch: it gets no router port, no cluster load balancers and no Subnet
+	// ACLs. Whoever uses it attaches the routers. Set it when the subnet is created: turning
+	// it on later leaves the routes and ACLs of before.
+	Transit *bool `json:"transit,omitempty"`
 }
 
 // SubnetSpecApplyConfiguration constructs a declarative configuration of the SubnetSpec type for use with
@@ -468,5 +472,13 @@ func (b *SubnetSpecApplyConfiguration) WithNamespaceSelectors(values ...*metav1.
 // If called multiple times, the NodeNetwork field is set to the value of the last call.
 func (b *SubnetSpecApplyConfiguration) WithNodeNetwork(value string) *SubnetSpecApplyConfiguration {
 	b.NodeNetwork = &value
+	return b
+}
+
+// WithTransit sets the Transit field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Transit field is set to the value of the last call.
+func (b *SubnetSpecApplyConfiguration) WithTransit(value bool) *SubnetSpecApplyConfiguration {
+	b.Transit = &value
 	return b
 }

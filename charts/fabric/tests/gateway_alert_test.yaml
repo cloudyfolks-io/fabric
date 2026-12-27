@@ -1,0 +1,18 @@
+suite: alert of the gateway
+templates:
+  - monitor/prometheus-rules.yaml
+set:
+  prometheusRule.enabled: true
+tests:
+  - it: has no alert of the gateway while it is off
+    asserts:
+      - notExists:
+          path: spec.groups[?(@.name=="fabric.gateway")]
+
+  - it: alerts when Envoy refuses a configuration
+    set:
+      gateway.enabled: true
+    asserts:
+      - equal:
+          path: spec.groups[?(@.name=="fabric.gateway")].rules[0].alert
+          value: FabricGatewayConfigRejected

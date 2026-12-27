@@ -38,7 +38,7 @@ type NBGlobal interface {
 }
 
 type LogicalRouter interface {
-	CreateLogicalRouter(lrName string) error
+	CreateLogicalRouter(lrName string, externalIDs ...map[string]string) error
 	UpdateLogicalRouter(lr *ovnnb.LogicalRouter, fields ...any) error
 	DeleteLogicalRouter(lrName string) error
 	LogicalRouterUpdateLoadBalancers(lrName string, op ovsdb.Mutator, lbNames ...string) error
@@ -55,6 +55,7 @@ type LogicalRouter interface {
 type LogicalRouterPort interface {
 	CreatePeerRouterPort(localRouter, remoteRouter, localRouterPortIP string) error
 	CreateLogicalRouterPort(lrName, lrpName, mac string, networks []string) error
+	UpdateLogicalRouterPort(lrp *ovnnb.LogicalRouterPort, fields ...any) error
 	UpdateLogicalRouterPortRA(lrpName, ipv6RAConfigsStr string, enableIPv6RA bool) error
 	UpdateLogicalRouterPortNetworks(lrpName string, networks []string) error
 	UpdateLogicalRouterPortOptions(lrpName string, options map[string]string) error
@@ -299,6 +300,7 @@ type NbClient interface {
 	PortGroup
 	CreateGatewayLogicalSwitch(lsName, lrName, provider, ip, mac string, vlanID int, chassises ...string) error
 	CreateLogicalPatchPort(lsName, lrName, lspName, lrpName, ip, mac string, chassises ...string) error
+	CreateMarkedPatchPort(lsName, lrName, lspName, lrpName, ip, mac string, externalIDs map[string]string) error
 	RemoveLogicalPatchPort(lspName, lrpName string) error
 	DeleteLogicalGatewaySwitch(lsName, lrName string) error
 	DeleteSecurityGroup(sgName string) error

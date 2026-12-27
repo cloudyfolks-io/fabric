@@ -1,0 +1,53 @@
+{{- if include "fabric.renderDataPlane" . }}
+# The tenant kinds of network.cloudyfolks.io. The admin kinds and the records are in
+# neither role, and no role writes a status: controllers trust it.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-network-view
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+  - apiGroups: ["network.cloudyfolks.io"]
+    resources:
+      - dnszones
+      - elasticips
+      - internetgateways
+      - ipallocations
+      - ippools
+      - loadbalancers
+      - networkpeerings
+      - networks
+      - privateips
+      - securitygroups
+      - subnets
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-network-edit
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+rules:
+  - apiGroups: ["network.cloudyfolks.io"]
+    resources:
+      - dnszones
+      - elasticips
+      - internetgateways
+      - ippools
+      - loadbalancers
+      - networkpeerings
+      - networks
+      - privateips
+      - securitygroups
+      - subnets
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+  # Fabric writes these.
+  - apiGroups: ["network.cloudyfolks.io"]
+    resources:
+      - ipallocations
+    verbs: ["get", "list", "watch"]
+{{- end }}

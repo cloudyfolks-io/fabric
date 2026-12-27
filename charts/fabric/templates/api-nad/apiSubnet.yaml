@@ -1,4 +1,7 @@
 {{- if and (include "fabric.renderDataPlane" .) .Values.apiNad.enabled }}
+{{- if .Values.api.lockRecords }}
+{{- fail "apiNad.enabled makes Helm write a Subnet of fabric.cloudyfolks.io, which api.lockRecords lets only Fabric and system:masters write: set api.lockRecords=false" }}
+{{- end }}
 apiVersion: fabric.cloudyfolks.io/v1
 kind: Subnet
 metadata:

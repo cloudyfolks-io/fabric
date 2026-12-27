@@ -14,6 +14,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -26,6 +28,7 @@ import (
 	fabricinformerfactory "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions"
 	fabricinformer "github.com/cloudyfolks-io/fabric/pkg/client/informers/externalversions/fabric/v1"
 	ovnipam "github.com/cloudyfolks-io/fabric/pkg/ipam"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -34,7 +37,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "failed to set KUBE_FEATURE_WatchListClient: %v\n", err)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	netapitest.Main(m)
 }
 
 type fakeControllerInformers struct {
@@ -69,13 +72,6 @@ type FakeControllerOptions struct {
 	Namespaces         []*corev1.Namespace
 	Services           []*corev1.Service
 	Vpcs               []*fabricv1.Vpc
-	RouterLBRules      []*fabricv1.RouterLBRule
-	LoadBalancers      []*fabricv1.LoadBalancer
-	LoadBalancerPools  []*fabricv1.LoadBalancerPool
-	OvnEips            []*fabricv1.OvnEip
-	OvnDnatRules       []*fabricv1.OvnDnatRule
-	OvnFipRules        []*fabricv1.OvnFip
-	OvnSnatRules       []*fabricv1.OvnSnatRule
 	DNSZones           []*fabricv1.DNSZone
 }
 
@@ -170,65 +166,9 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 			return nil, err
 		}
 	}
-	for _, rlr := range opts.RouterLBRules {
-		_, err := fabricClient.FabricV1().RouterLBRules().Create(
-			context.Background(), rlr, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, lb := range opts.LoadBalancers {
-		_, err := fabricClient.FabricV1().LoadBalancers().Create(
-			context.Background(), lb, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
 	for _, zone := range opts.DNSZones {
 		_, err := fabricClient.FabricV1().DNSZones().Create(
 			context.Background(), zone, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, pool := range opts.LoadBalancerPools {
-		_, err := fabricClient.FabricV1().LoadBalancerPools().Create(
-			context.Background(), pool, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, eip := range opts.OvnEips {
-		_, err := fabricClient.FabricV1().OvnEips().Create(
-			context.Background(), eip, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, dnat := range opts.OvnDnatRules {
-		_, err := fabricClient.FabricV1().OvnDnatRules().Create(
-			context.Background(), dnat, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, fip := range opts.OvnFipRules {
-		_, err := fabricClient.FabricV1().OvnFips().Create(
-			context.Background(), fip, metav1.CreateOptions{},
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for _, snat := range opts.OvnSnatRules {
-		_, err := fabricClient.FabricV1().OvnSnatRules().Create(
-			context.Background(), snat, metav1.CreateOptions{},
 		)
 		if err != nil {
 			return nil, err
@@ -269,16 +209,7 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	vlanInformer := fabricInformerFactory.Fabric().V1().Vlans()
 	providerNetworkInformer := fabricInformerFactory.Fabric().V1().ProviderNetworks()
 	ippoolInformer := fabricInformerFactory.Fabric().V1().IPPools()
-	routerLBRuleInformer := fabricInformerFactory.Fabric().V1().RouterLBRules()
-	loadBalancerInformer := fabricInformerFactory.Fabric().V1().LoadBalancers()
-	switchLBRuleInformer := fabricInformerFactory.Fabric().V1().SwitchLBRules()
-	loadBalancerPoolInformer := fabricInformerFactory.Fabric().V1().LoadBalancerPools()
 	dnsZoneInformer := fabricInformerFactory.Fabric().V1().DNSZones()
-	vipInformer := fabricInformerFactory.Fabric().V1().Vips()
-	ovnEipInformer := fabricInformerFactory.Fabric().V1().OvnEips()
-	ovnDnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnDnatRules()
-	ovnFipInformer := fabricInformerFactory.Fabric().V1().OvnFips()
-	ovnSnatRuleInformer := fabricInformerFactory.Fabric().V1().OvnSnatRules()
 
 	fakeInformers := &fakeControllerInformers{
 		vpcInformer:       vpcInformer,
@@ -296,60 +227,42 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 	mockOvnSbClient := mockovs.NewMockSbClient(mockCtrl)
 
 	ctrl := &Controller{
-		servicesLister:            serviceInformer.Lister(),
-		namespacesLister:          namespaceInformer.Lister(),
-		nodesLister:               nodeInformer.Lister(),
-		podsLister:                podInformer.Lister(),
-		endpointSlicesLister:      endpointSliceInformer.Lister(),
-		vpcsLister:                vpcInformer.Lister(),
-		vpcSynced:                 alwaysReady,
-		subnetsLister:             subnetInformer.Lister(),
-		subnetSynced:              alwaysReady,
-		ippoolLister:              ippoolInformer.Lister(),
-		ippoolSynced:              alwaysReady,
-		ipsLister:                 ipInformer.Lister(),
-		ipSynced:                  alwaysReady,
-		vlansLister:               vlanInformer.Lister(),
-		providerNetworksLister:    providerNetworkInformer.Lister(),
-		routerLBRuleLister:        routerLBRuleInformer.Lister(),
-		routerLBRuleSynced:        alwaysReady,
-		loadBalancerLister:        loadBalancerInformer.Lister(),
-		loadBalancerSynced:        alwaysReady,
-		switchLBRuleLister:        switchLBRuleInformer.Lister(),
-		switchLBRuleSynced:        alwaysReady,
-		loadBalancerPoolLister:    loadBalancerPoolInformer.Lister(),
-		loadBalancerPoolSynced:    alwaysReady,
-		dnsZoneLister:             dnsZoneInformer.Lister(),
-		dnsZoneSynced:             alwaysReady,
-		dnsZoneKeyMutex:           keymutex.NewHashed(0),
-		addOrUpdateDNSZoneQueue:   newTypedRateLimitingQueue[string]("AddOrUpdateDNSZone", nil),
-		delDNSZoneQueue:           newTypedRateLimitingQueue[string]("DeleteDNSZone", nil),
-		virtualIpsLister:          vipInformer.Lister(),
-		ovnEipsLister:             ovnEipInformer.Lister(),
-		ovnEipSynced:              alwaysReady,
-		ovnDnatRulesLister:        ovnDnatRuleInformer.Lister(),
-		ovnDnatRuleSynced:         alwaysReady,
-		ovnFipsLister:             ovnFipInformer.Lister(),
-		ovnFipSynced:              alwaysReady,
-		ovnSnatRulesLister:        ovnSnatRuleInformer.Lister(),
-		ovnSnatRuleSynced:         alwaysReady,
-		netAttachLister:           nadInformer.Lister(),
-		netAttachSynced:           alwaysReady,
-		OVNNbClient:               mockOvnClient,
-		OVNSbClient:               mockOvnSbClient,
-		ipam:                      ovnipam.NewIPAM(),
-		recorder:                  record.NewFakeRecorder(100),
-		nodeKeyMutex:              keymutex.NewHashed(0),
-		vlanKeyMutex:              keymutex.NewHashed(0),
-		podKeyMutex:               keymutex.NewHashed(0),
-		svcKeyMutex:               keymutex.NewHashed(0),
-		subnetKeyMutex:            keymutex.NewHashed(0),
-		nsKeyMutex:                keymutex.NewHashed(0),
-		addOrUpdateSubnetQueue:    newTypedRateLimitingQueue[string]("AddOrUpdateSubnet", nil),
-		addOrUpdateSgQueue:        newTypedRateLimitingQueue[string]("AddOrUpdateSg", nil),
-		syncVirtualPortsQueue:     newTypedRateLimitingQueue[string]("SyncVirtualPort", nil),
-		updateVirtualParentsQueue: newTypedRateLimitingQueue[string]("UpdateVirtualParents", nil),
-		updateSubnetStatusQueue:   newTypedRateLimitingQueue[string]("UpdateSubnetStatus", nil),
+		servicesLister:          serviceInformer.Lister(),
+		namespacesLister:        namespaceInformer.Lister(),
+		nodesLister:             nodeInformer.Lister(),
+		podsLister:              podInformer.Lister(),
+		endpointSlicesLister:    endpointSliceInformer.Lister(),
+		vpcsLister:              vpcInformer.Lister(),
+		vpcSynced:               alwaysReady,
+		subnetsLister:           subnetInformer.Lister(),
+		subnetSynced:            alwaysReady,
+		ippoolLister:            ippoolInformer.Lister(),
+		ippoolSynced:            alwaysReady,
+		ipsLister:               ipInformer.Lister(),
+		ipSynced:                alwaysReady,
+		vlansLister:             vlanInformer.Lister(),
+		providerNetworksLister:  providerNetworkInformer.Lister(),
+		dnsZoneLister:           dnsZoneInformer.Lister(),
+		dnsZoneSynced:           alwaysReady,
+		dnsZoneKeyMutex:         keymutex.NewHashed(0),
+		addOrUpdateDNSZoneQueue: newTypedRateLimitingQueue[string]("AddOrUpdateDNSZone", nil),
+		delDNSZoneQueue:         newTypedRateLimitingQueue[string]("DeleteDNSZone", nil),
+		netAttachLister:         nadInformer.Lister(),
+		netAttachSynced:         alwaysReady,
+		OVNNbClient:             mockOvnClient,
+		OVNSbClient:             mockOvnSbClient,
+		ipam:                    ovnipam.NewIPAM(),
+		recorder:                record.NewFakeRecorder(100),
+		nodeKeyMutex:            keymutex.NewHashed(0),
+		vlanKeyMutex:            keymutex.NewHashed(0),
+		podKeyMutex:             keymutex.NewHashed(0),
+		svcKeyMutex:             keymutex.NewHashed(0),
+		subnetKeyMutex:          keymutex.NewHashed(0),
+		nsKeyMutex:              keymutex.NewHashed(0),
+		addOrUpdateSubnetQueue:  newTypedRateLimitingQueue[string]("AddOrUpdateSubnet", nil),
+		addOrUpdateSgQueue:      newTypedRateLimitingQueue[string]("AddOrUpdateSg", nil),
+		syncVirtualPortsQueue:   newTypedRateLimitingQueue[string]("SyncVirtualPort", nil),
+		updateSubnetStatusQueue: newTypedRateLimitingQueue[string]("UpdateSubnetStatus", nil),
 	}
 
 	ctrl.config = &Configuration{
@@ -360,6 +273,8 @@ func newFakeControllerWithOptions(t *testing.T, opts *FakeControllerOptions) (*f
 		KubeClient:           kubeClient,
 		PodNamespace:         metav1.NamespaceSystem,
 		AttachNetClient:      nadClient,
+		DynamicClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+			map[schema.GroupVersionResource]string{ovnEipResource: "OvnEipList", vipResource: "VipList"}),
 	}
 
 	if err := ctrl.setupIndexers(vpcInformer.Informer(), podInformer.Informer(), endpointSliceInformer.Informer(), ipInformer.Informer()); err != nil {

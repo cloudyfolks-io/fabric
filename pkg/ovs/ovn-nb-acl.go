@@ -1447,9 +1447,13 @@ func (c *OVNNbClient) DeleteAclsOps(parentName, parentType, direction string, ex
 		return nil, fmt.Errorf("list type %s %s acls: %w", parentType, parentName, err)
 	}
 
+	// Rows of the public API go only when the caller names their owner.
+	_, byOwner := externalIDs[util.NetworkOwnerKey]
 	aclUUIDs := make([]string, 0, len(acls))
 	for _, acl := range acls {
-		aclUUIDs = append(aclUUIDs, acl.UUID)
+		if byOwner || acl.ExternalIDs[util.NetworkOwnerKey] == "" {
+			aclUUIDs = append(aclUUIDs, acl.UUID)
+		}
 	}
 
 	var removeACLOp []ovsdb.Operation
@@ -1813,7 +1817,7 @@ func (c *OVNNbClient) MigrateACLTier() error {
 	defer cancel()
 
 	var aclList []ovnnb.ACL
-	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool { return acl.Tier == 0 }).List(ctx, &aclList); err != nil {
+	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool { return acl.Tier == 0 && acl.ExternalIDs[util.NetworkOwnerKey] == "" }).List(ctx, &aclList); err != nil {
 		err = fmt.Errorf("failed to list acls with tier 0: %w", err)
 		klog.Error(err)
 		return err
@@ -1856,6 +1860,7 @@ func (c *OVNNbClient) MigrateSgBaseACLPriority() error {
 	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool {
 		return acl.Priority == legacyPriority && acl.Action == ovnnb.ACLActionAllowRelated &&
 			acl.ExternalIDs["vendor"] == util.VendorTag && strings.HasPrefix(acl.ExternalIDs[aclParentKey], sgPgPrefix) &&
+			acl.ExternalIDs[util.NetworkOwnerKey] == "" &&
 			!strings.Contains(acl.Match, sgVRRPMatch.String())
 	}).List(ctx, &aclList); err != nil {
 		return fmt.Errorf("list security group base acls with priority %d: %w", legacyPriority, err)
@@ -1890,7 +1895,7 @@ func (c *OVNNbClient) CleanNoParentKeyAcls() error {
 			return false
 		}
 
-		if acl.ExternalIDs["vendor"] != util.VendorTag {
+		if acl.ExternalIDs["vendor"] != util.VendorTag || acl.ExternalIDs[util.NetworkOwnerKey] != "" {
 			return false
 		}
 

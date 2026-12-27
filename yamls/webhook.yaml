@@ -155,7 +155,6 @@ webhooks:
         - subnets
         - vpcs
         - vips
-        - loadbalancer-pools
   objectSelector:
     matchExpressions:
       - key: app
