@@ -58,6 +58,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	owner := netapi.Owner{Kind: kind, Namespace: gateway.Namespace, Name: gateway.Name, UID: gateway.UID}
 	if !gateway.DeletionTimestamp.IsZero() {
+		if r.deps.Config().DryRun {
+			// Keep the finalizer and the evidence of any old rows until we can remove them.
+			return ctrl.Result{RequeueAfter: dryRunRequeue}, nil
+		}
 		return ctrl.Result{}, r.finalize(ctx, gateway, owner)
 	}
 	if controllerutil.AddFinalizer(gateway, netv1.Finalizer) {
@@ -111,7 +115,7 @@ func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway
 		return ctrl.Result{RequeueAfter: pendingRequeue}, nil
 	}
 
-	err := r.deps.Program.Apply(ctx, owner, p.nats, nil)
+	err := r.write(ctx, gateway, owner, p.nats)
 	var refusal *netapi.Refusal
 	switch {
 	case errors.As(err, &refusal):
@@ -129,16 +133,39 @@ func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway
 		return ctrl.Result{RequeueAfter: dryRunRequeue}, nil
 	}
 	gateway.Status.Address = p.address
+	gateway.Status.LegacySNAT = nil
 	netapi.Ready(status, generation)
 	return ctrl.Result{}, nil
 }
 
+// write replaces the rules in a single transaction, even if the gateway was
+// changed or deleted before its first reconcile after conversion. The old
+// router, address and sources come from status, never from a tenant's spec.
+func (r *reconciler) write(ctx context.Context, gateway *netv1.InternetGateway, owner netapi.Owner, wanted []netapi.NAT) error {
+	if old := gateway.Status.LegacySNAT; old != nil {
+		legacy := make([]netapi.NAT, 0, len(old.Sources))
+		for _, source := range old.Sources {
+			legacy = append(legacy, netapi.NAT{
+				Router: old.Router, Type: ovnnb.NATTypeSNAT, ExternalIP: gateway.Status.Address, LogicalIP: source,
+			})
+		}
+		return r.deps.Program.MigrateSNAT(ctx, owner, wanted, legacy)
+	}
+	if len(wanted) == 0 {
+		return r.deps.Program.Remove(ctx, owner)
+	}
+	return r.deps.Program.Apply(ctx, owner, wanted, nil)
+}
+
 // withdraw takes the rows and the address of the gateway away.
 func (r *reconciler) withdraw(ctx context.Context, gateway *netv1.InternetGateway, owner netapi.Owner) error {
-	if err := r.deps.Program.Remove(ctx, owner); err != nil {
+	if err := r.write(ctx, gateway, owner, nil); err != nil {
 		return err
 	}
-	gateway.Status.Address = ""
+	if !r.deps.Config().DryRun {
+		gateway.Status.Address = ""
+		gateway.Status.LegacySNAT = nil
+	}
 	return nil
 }
 
@@ -146,7 +173,7 @@ func (r *reconciler) finalize(ctx context.Context, gateway *netv1.InternetGatewa
 	if !controllerutil.ContainsFinalizer(gateway, netv1.Finalizer) {
 		return nil
 	}
-	if err := r.deps.Program.Remove(ctx, owner); err != nil {
+	if err := r.write(ctx, gateway, owner, nil); err != nil {
 		return err
 	}
 	controllerutil.RemoveFinalizer(gateway, netv1.Finalizer)
@@ -322,6 +349,12 @@ func (r *reconciler) forwardsElsewhere(eip *netv1.ElasticIP, router string) (boo
 // spec.subnetRefs that give none.
 func (r *reconciler) ranges(ctx context.Context, gateway *netv1.InternetGateway, network *netv1.Network, winners []netv1.InternetGateway) ([]string, *netapi.Refusal, error) {
 	if len(gateway.Spec.SubnetRefs) == 0 {
+		// The router may still exist after the Network controller refuses a
+		// new range. Never use an unobserved addition, even between reconciles.
+		cidrs := network.Status.AcceptedCIDRs
+		if len(cidrs) == 0 {
+			return nil, &netapi.Refusal{Reason: netv1.ReasonPending, Message: "the Network " + network.Name + " has no accepted ranges yet"}, nil
+		}
 		// OVN picks the longest range, so only a Subnet as large as a range of the Network
 		// needs that range taken out, and only once that gateway has its rows: status.address
 		// says so.
@@ -342,12 +375,12 @@ func (r *reconciler) ranges(ctx context.Context, gateway *netv1.InternetGateway,
 			}
 		}
 		var out []string
-		for _, cidr := range network.Spec.CIDRs {
+		for _, cidr := range cidrs {
 			if isIPv4(cidr) && !slices.Contains(overridden, cidr) {
 				out = append(out, cidr)
 			}
 		}
-		if !slices.ContainsFunc(network.Spec.CIDRs, isIPv4) {
+		if !slices.ContainsFunc(cidrs, isIPv4) {
 			return nil, &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: "the Network " + network.Name + " has no IPv4 range"}, nil
 		}
 		takers, err := r.takers(ctx, network)

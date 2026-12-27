@@ -80,6 +80,7 @@ func (w *world) network(cidrs ...string) *netv1.Network {
 	network := netapitest.Network(w.ns, "net", cidrs...)
 	w.api.Create(w.t, network)
 	network.Status.OVNName = w.router
+	network.Status.AcceptedCIDRs = slices.Clone(cidrs)
 	w.status(network)
 	return network
 }
@@ -169,6 +170,37 @@ func TestWholeNetwork(t *testing.T) {
 	}, 10*time.Second, 20*time.Millisecond)
 	_, ok := w.f.Program.Of(owner(g))
 	require.False(t, ok)
+}
+
+func TestWholeNetworkOnlyTranslatesAcceptedRanges(t *testing.T) {
+	w := newWorld(t)
+	w.attach()
+	n := netapitest.Network(w.ns, "net", "10.1.0.0/16")
+	w.api.Create(t, n)
+	n.Status.OVNName = w.router
+	w.status(n)
+	w.elasticIP("nat", "192.0.2.10")
+	g := w.gateway("main", "nat")
+	w.condition(g, netv1.ConditionReady, netv1.ReasonPending)
+	w.rows(g)
+
+	n.Status.AcceptedCIDRs = slices.Clone(n.Spec.CIDRs)
+	w.status(n)
+	w.ready(g)
+	first := w.snat("192.0.2.10", "10.1.0.0/16")
+	w.rows(g, first)
+	n.Spec.CIDRs = append(n.Spec.CIDRs, "10.200.4.0/24")
+	require.NoError(t, w.api.Client.Update(context.Background(), n))
+	w.keeps(g, first)
+	netapi.Refuse(&n.Status.Status, n.Generation, netv1.ReasonCIDRReserved, "reserved")
+	w.status(n)
+	w.keeps(g, first)
+
+	// After the reservation is lifted the Network controller can admit the range.
+	netapi.Accept(&n.Status.Status, n.Generation)
+	n.Status.AcceptedCIDRs = slices.Clone(n.Spec.CIDRs)
+	w.status(n)
+	w.rows(g, first, w.snat("192.0.2.10", "10.200.4.0/24"))
 }
 
 func TestSubnetsOverrideTheNetwork(t *testing.T) {

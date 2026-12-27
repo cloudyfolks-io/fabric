@@ -20,6 +20,17 @@ type InternetGatewayStatus struct {
 	// The public address in use.
 	// +optional
 	Address string `json:"address,omitempty"`
+	// The old SNAT rules for status.address. Only the converter sets this.
+	// Cleared when OVN has adopted or replaced the rules.
+	// +optional
+	LegacySNAT *LegacySNAT `json:"legacySNAT,omitempty"`
+}
+
+// LegacySNAT identifies the exact sources of a converted gateway on its original router.
+type LegacySNAT struct {
+	Router string `json:"router"`
+	// +listType=set
+	Sources []string `json:"sources"`
 }
 
 // InternetGateway is the way out of a Network with a public address of its own.

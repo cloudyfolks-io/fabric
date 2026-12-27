@@ -541,7 +541,7 @@ func TestNetworkShowsTheExternalPortsOfTheVpc(t *testing.T) {
 
 // Ranges of a gateway that has its rows must not be taken by the shared egress.
 func TestNetworkCountsAGatewayWithAnAddress(t *testing.T) {
-	h := start(t)
+	h := start(t, func(c *netapi.Config) { c.ReservedCIDRs = []string{"10.200.0.0/16"} })
 	network := netapitest.Network(h.ns, "n", "10.0.0.0/16")
 	gateway := netapitest.InternetGateway(h.ns, "g", "n", "e")
 	h.api.Create(t, network, gateway)
@@ -549,6 +549,17 @@ func TestNetworkCountsAGatewayWithAnAddress(t *testing.T) {
 	require.NoError(t, h.api.Client.Status().Update(context.Background(), gateway))
 	h.api.Eventually(t, network, func() bool { return len(network.Status.DedicatedSources) == 1 })
 	require.Equal(t, []string{"10.0.0.0/16"}, network.Status.DedicatedSources)
+	require.Equal(t, network.Spec.CIDRs, network.Status.AcceptedCIDRs)
+
+	// Refusing an append keeps the existing router, without making the
+	// refused range part of its dedicated or shared egress.
+	before := network.DeepCopy()
+	network.Spec.CIDRs = append(network.Spec.CIDRs, "10.200.4.0/24")
+	require.NoError(t, h.api.Client.Patch(context.Background(), network, client.MergeFrom(before)))
+	h.waitReason(t, network, netv1.ConditionAccepted, netv1.ReasonCIDRReserved)
+	require.Equal(t, before.Status.OVNName, network.Status.OVNName)
+	require.Equal(t, before.Spec.CIDRs, network.Status.AcceptedCIDRs)
+	require.Equal(t, before.Spec.CIDRs, network.Status.DedicatedSources)
 }
 
 func TestNetworkRangesOfThePlatform(t *testing.T) {

@@ -49,6 +49,8 @@ func Apply(ctx context.Context, c client.Client, plan *PlanFiles, opts ApplyOpti
 		case !equality.Semantic.DeepDerivative(want.Object["spec"], have.Object["spec"]) ||
 			want.GetAnnotations()[netv1.AnnotationRecordName] != have.GetAnnotations()[netv1.AnnotationRecordName]:
 			clashes = append(clashes, fmt.Errorf("%s exists with another spec", describeKind(want)))
+		case slices.Contains(want.GetFinalizers(), netv1.Finalizer) && !slices.Contains(have.GetFinalizers(), netv1.Finalizer):
+			clashes = append(clashes, fmt.Errorf("%s lacks its conversion finalizer", describeKind(want)))
 		case len(differing(want, have)) != 0:
 			clashes = append(clashes, fmt.Errorf("%s exists with another status.%s", describeKind(want), strings.Join(differing(want, have), ", status.")))
 		default:

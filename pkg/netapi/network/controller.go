@@ -127,11 +127,16 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// A contributor names rows after the router, which a new status does not hold yet.
 	named := network.DeepCopy()
 	named.Status.OVNName = name
+	if breach != nil {
+		// Keep the router working, without giving a refused range to any
+		// contributor or counting it as a source of a dedicated gateway.
+		named.Spec.CIDRs = slices.Clone(network.Status.AcceptedCIDRs)
+	}
 	parts, err := r.contributions(ctx, named)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	external, err := r.external(ctx, network, name, cfg)
+	external, err := r.external(ctx, named, name, cfg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -201,6 +206,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if breach == nil {
+			network.Status.AcceptedCIDRs = slices.Clone(network.Spec.CIDRs)
 		}
 		missing, err := r.observe(ctx, network, applied)
 		if err != nil {

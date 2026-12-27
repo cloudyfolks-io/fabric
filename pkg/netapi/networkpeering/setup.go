@@ -92,7 +92,8 @@ func peeringMatters(before, after client.Object) bool {
 func networkMatters(before, after client.Object) bool {
 	a, aok := before.(*netv1.Network)
 	b, bok := after.(*netv1.Network)
-	if !aok || !bok || a.Generation != b.Generation || a.Status.OVNName != b.Status.OVNName || !maps.Equal(a.Annotations, b.Annotations) {
+	if !aok || !bok || a.Generation != b.Generation || a.Status.OVNName != b.Status.OVNName ||
+		!slices.Equal(a.Status.AcceptedCIDRs, b.Status.AcceptedCIDRs) || !maps.Equal(a.Annotations, b.Annotations) {
 		return true
 	}
 	return meta.IsStatusConditionFalse(a.Status.Conditions, netv1.ConditionAccepted) != meta.IsStatusConditionFalse(b.Status.Conditions, netv1.ConditionAccepted)

@@ -98,7 +98,15 @@ func load(ctx context.Context, peeringReader, c client.Reader, cfg netapi.Config
 		return 1
 	})
 	for i := range networks.Items {
-		s.networks[client.ObjectKeyFromObject(&networks.Items[i])] = &networks.Items[i]
+		n := &networks.Items[i]
+		// A spec update can reach a peer before the router has checked a
+		// new range. Do not install a route that a later refusal would freeze.
+		if accepted := n.Status.AcceptedCIDRs; len(accepted) != 0 && !slices.Equal(accepted, n.Spec.CIDRs) {
+			effective := *n
+			effective.Spec.CIDRs = accepted
+			n = &effective
+		}
+		s.networks[client.ObjectKeyFromObject(n)] = n
 	}
 	// Use the same Network and permissions for its ElasticIPs and its links.
 	if local != nil {

@@ -665,7 +665,9 @@ func TestSNATOfASubnetNamesIt(t *testing.T) {
 		rules = append(rules, engine("OvnSnatRule", name, obj{"ovnEip": "out-ip", "vpc": mainVpc, "vpcSubnet": web}))
 	}
 	p := convert(t, Options{}, rules...)
-	require.Equal(t, []netv1.LocalRef{{Name: web}}, find[*netv1.InternetGateway](t, p, "out-ip").Spec.SubnetRefs)
+	gateway := find[*netv1.InternetGateway](t, p, "out-ip")
+	require.Equal(t, []netv1.LocalRef{{Name: web}}, gateway.Spec.SubnetRefs)
+	require.Equal(t, &netv1.LegacySNAT{Router: mainVpc, Sources: []string{"10.1.0.0/24"}}, gateway.Status.LegacySNAT)
 	require.Equal(t, []string{"10.1.0.0/24", "100.69.0.0/24"}, find[*netv1.Network](t, p, mainVpc).Spec.CIDRs)
 }
 
@@ -726,7 +728,10 @@ func TestNothingIsLeftOutInSilence(t *testing.T) {
 func TestAGatewayDoesNotWidenItsNetwork(t *testing.T) {
 	p := convert(t, Options{})
 	require.Equal(t, []string{"10.1.0.0/24", "100.69.0.0/24"}, find[*netv1.Network](t, p, mainVpc).Spec.CIDRs)
-	require.Empty(t, find[*netv1.InternetGateway](t, p, "out-ip").Spec.SubnetRefs)
+	gateway := find[*netv1.InternetGateway](t, p, "out-ip")
+	require.Empty(t, gateway.Spec.SubnetRefs)
+	require.Contains(t, gateway.Finalizers, netv1.Finalizer)
+	require.Equal(t, &netv1.LegacySNAT{Router: mainVpc, Sources: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}}, gateway.Status.LegacySNAT)
 	require.Contains(t, p.Report.Skipped, Finding{
 		Object: "fabric.cloudyfolks.io/Vpc " + mainVpc,
 		Reason: "SNAT translates 10.0.0.0/8, which is not inside a range of a Subnet; the Network does not get it",

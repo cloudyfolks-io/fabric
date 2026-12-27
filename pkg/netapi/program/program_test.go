@@ -199,6 +199,49 @@ func TestApplyAdoptsTheRowsOfTheEngine(t *testing.T) {
 	require.Equal(t, want.lbs, after.lbs)
 }
 
+func TestMigrateSNATRequiresTheExactUnownedTuple(t *testing.T) {
+	legacy := []netapi.NAT{snat("10.0.0.0/8")}
+	row := ovnnb.NAT{Type: ovnnb.NATTypeSNAT, ExternalIP: legacy[0].ExternalIP, LogicalIP: legacy[0].LogicalIP}
+	require.True(t, legacySNAT(router, row, legacy))
+	require.False(t, legacySNAT("another", row, legacy))
+	require.False(t, legacySNAT(router, row, nil))
+	for _, change := range []func(*ovnnb.NAT){
+		func(r *ovnnb.NAT) { r.Type = ovnnb.NATTypeDNATAndSNAT },
+		func(r *ovnnb.NAT) { r.ExternalIP = "203.0.113.5" },
+		func(r *ovnnb.NAT) { r.LogicalIP = "10.1.0.0/16" },
+		func(r *ovnnb.NAT) { r.ExternalIDs = eip.ExternalIDs(netapi.WriterProgram) },
+		func(r *ovnnb.NAT) { r.ExternalIDs = map[string]string{netapi.OwnerKey: "unknown"} },
+	} {
+		other := row
+		change(&other)
+		require.False(t, legacySNAT(router, other, legacy), "%+v", other)
+	}
+}
+
+func TestMigrateSNATRetriesWithoutReplacingAdoptedRules(t *testing.T) {
+	p, nb, _ := newProgrammer(t)
+	g := netapi.Owner{Kind: "InternetGateway", Namespace: "a", Name: "out", UID: "uid-3"}
+	broad, exact := snat("10.0.0.0/8"), snat("10.1.0.0/24")
+	legacy := []netapi.NAT{broad, exact}
+	for _, old := range legacy {
+		require.NoError(t, nb.AddNat(router, old.Type, old.ExternalIP, old.LogicalIP, "", "", "", nil))
+	}
+	before := read(t, nb)
+	bad := exact
+	bad.Router = "missing"
+	require.Error(t, p.MigrateSNAT(ctx, g, []netapi.NAT{exact, bad}, legacy))
+	require.Equal(t, before, read(t, nb))
+	for range 2 {
+		require.NoError(t, p.MigrateSNAT(ctx, g, []netapi.NAT{exact}, legacy))
+		after := read(t, nb)
+		require.Len(t, after.nats, 1)
+		require.Equal(t, before.nats[1].UUID, after.nats[0].UUID)
+		require.Equal(t, g.Value(netapi.WriterProgram), after.nats[0].ExternalIDs[netapi.OwnerKey])
+	}
+	require.NoError(t, p.Remove(ctx, g))
+	require.Empty(t, read(t, nb).nats)
+}
+
 func TestApplyInDryRunWritesNothing(t *testing.T) {
 	p, nb, f := newProgrammer(t)
 	engineRows(t, nb)

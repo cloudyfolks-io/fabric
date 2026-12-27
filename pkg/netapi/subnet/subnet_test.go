@@ -562,6 +562,35 @@ func TestAdoptKeepsTheDHCPOptions(t *testing.T) {
 	require.Equal(t, options, r.Spec.DHCPv4Options)
 }
 
+func TestAdoptKeepsDHCPOnlyMTU(t *testing.T) {
+	h := start(t)
+	name := h.ns + "-old"
+	r := h.bedrockRecord(t, name)
+	// As on blue-subnet in the conversion dump, only DHCP specifies an MTU.
+	const options = "dns_server={10.240.1.53;10.240.1.54},mtu=1400"
+	r.Spec.Mtu, r.Spec.DHCPv4Options = 0, options
+	require.NoError(t, h.Client.Update(t.Context(), r))
+	h.engine(t, name, 1, 200)
+
+	s := adopting(h, name)
+	s.Spec.DHCP = &netv1.DHCP{Enabled: true, MTU: 1400, DNSServers: []string{"10.240.1.53", "10.240.1.54"}}
+	h.Create(t, s)
+	h.Eventually(t, s, func() bool { return ready(s) })
+	h.Eventually(t, r, func() bool { return r.Labels[netv1.LabelOwnerUID] == string(s.UID) })
+	require.Zero(t, r.Spec.Mtu)
+	require.Equal(t, options, r.Spec.DHCPv4Options)
+
+	// Rewriting the options after adoption must still leave the interface MTU alone.
+	h.update(t, s, func() { s.Spec.DHCP.DNSServers = []string{"10.240.1.55"} })
+	h.Eventually(t, r, func() bool { return r.Spec.DHCPv4Options == "mtu=1400,dns_server=10.240.1.55" })
+	require.Zero(t, r.Spec.Mtu)
+
+	// An explicit change of the public MTU controls both values as usual.
+	h.update(t, s, func() { s.Spec.DHCP.MTU = 1300 })
+	h.Eventually(t, r, func() bool { return r.Spec.DHCPv4Options == "mtu=1300,dns_server=10.240.1.55" })
+	require.EqualValues(t, 1300, r.Spec.Mtu)
+}
+
 func TestRangesOfThePlatform(t *testing.T) {
 	h := start(t)
 	platform := h.Namespace(t)

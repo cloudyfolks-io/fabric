@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
@@ -61,7 +62,13 @@ func gateways(s *netv1.Subnet, prefixes []netip.Prefix) []netip.Addr {
 }
 
 func outside(s *netv1.Subnet, network *netv1.Network) string {
-	outer := parsePrefixes(network.Spec.CIDRs)
+	// A converted router may not have published its first status yet. Once
+	// it has, wait for the router to admit any additional range.
+	cidrs := network.Status.AcceptedCIDRs
+	if len(cidrs) == 0 {
+		cidrs = network.Spec.CIDRs
+	}
+	outer := parsePrefixes(cidrs)
 	for _, cidr := range parsePrefixes(s.Spec.CIDRs) {
 		if !slices.ContainsFunc(outer, func(o netip.Prefix) bool { return o.Bits() <= cidr.Bits() && o.Contains(cidr.Addr()) }) {
 			return cidr.String()
@@ -216,14 +223,27 @@ func dhcpOf(s *netv1.Subnet, cfg netapi.Config, prefixes []netip.Prefix) dhcpSet
 	return out
 }
 
-// keepDHCPOptions returns the options of the record when they say what the wanted ones
-// say. The engine fills in the router and the lease time, so a record that names them runs
-// as one that does not, and keeps its string.
-func keepDHCPOptions(recorded, wanted, gateway string) string {
-	if maps.Equal(dhcpOptions(recorded, gateway), dhcpOptions(wanted, gateway)) {
-		return recorded
+// keepDHCPOptions keeps the original option strings when they say what the Subnet wants.
+func keepDHCPOptions(have, want *fabricv1.SubnetSpec, adopted bool) {
+	recorded := dhcpOptions(have.DHCPv4Options, want.Gateway)
+	wanted := dhcpOptions(want.DHCPv4Options, want.Gateway)
+	if adopted && have.EnableDHCP && want.EnableDHCP {
+		// Conversion takes an explicit DHCP MTU first. While it matches, keep
+		// the independent interface MTU (zero lets the daemon choose it).
+		// Without an override the engine advertises the interface MTU itself.
+		switch {
+		case recorded["mtu"] != "" && recorded["mtu"] == wanted["mtu"]:
+			want.Mtu = have.Mtu
+		case recorded["mtu"] == "" && have.Mtu == want.Mtu:
+			delete(wanted, "mtu")
+		}
 	}
-	return wanted
+	if maps.Equal(recorded, wanted) {
+		want.DHCPv4Options = have.DHCPv4Options
+	}
+	if maps.Equal(dhcpOptions(have.DHCPv6Options, want.Gateway), dhcpOptions(want.DHCPv6Options, want.Gateway)) {
+		want.DHCPv6Options = have.DHCPv6Options
+	}
 }
 
 // dhcpOptions are the options that a Subnet states, by name. A list is in braces or

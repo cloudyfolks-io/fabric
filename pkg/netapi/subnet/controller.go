@@ -124,8 +124,7 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 		return ctrl.Result{}, err
 	}
 	if existing != nil {
-		desired.Spec.DHCPv4Options = keepDHCPOptions(existing.Spec.DHCPv4Options, desired.Spec.DHCPv4Options, desired.Spec.Gateway)
-		desired.Spec.DHCPv6Options = keepDHCPOptions(existing.Spec.DHCPv6Options, desired.Spec.DHCPv6Options, desired.Spec.Gateway)
+		keepDHCPOptions(&existing.Spec, &desired.Spec, subnet.Annotations[netv1.AnnotationRecordName] == name)
 	}
 	if existing != nil && foreignRecord(existing, subnet) {
 		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("the record %s belongs to another object", name)}
@@ -543,7 +542,7 @@ func (r *reconciler) users(ctx context.Context, record *fabricv1.Subnet) (int64,
 }
 
 // claimers names the public objects that hold or show an address of the Subnet.
-func (r *reconciler) claimers(ctx context.Context, subnet *netv1.Subnet) (string, error) {
+func (r *reconciler) claimers(ctx context.Context, cfg netapi.Config, subnet *netv1.Subnet) (string, error) {
 	private := &netv1.PrivateIPList{}
 	if err := r.client.List(ctx, private, client.InNamespace(subnet.Namespace)); err != nil {
 		return "", err
@@ -559,9 +558,16 @@ func (r *reconciler) claimers(ctx context.Context, subnet *netv1.Subnet) (string
 	}
 	var out []string
 	for _, b := range balancers.Items {
-		if f := b.Spec.Frontend.Internal; f != nil && cmp.Or(f.SubnetRef.Namespace, b.Namespace) == subnet.Namespace && f.SubnetRef.Name == subnet.Name {
-			out = append(out, "LoadBalancer "+b.Namespace+"/"+b.Name)
+		f := b.Spec.Frontend.Internal
+		if f == nil || cmp.Or(f.SubnetRef.Namespace, b.Namespace) != subnet.Namespace || f.SubnetRef.Name != subnet.Name {
+			continue
 		}
+		// Only platform namespaces can claim across namespaces. A claim in
+		// status survives a later loss of that permission until release.
+		if b.Namespace != subnet.Namespace && b.Status.Address == "" && !slices.Contains(cfg.PlatformNamespaces, b.Namespace) {
+			continue
+		}
+		out = append(out, "LoadBalancer "+b.Namespace+"/"+b.Name)
 	}
 	for _, p := range private.Items {
 		if p.Spec.SubnetRef.Name == subnet.Name {
@@ -597,7 +603,7 @@ func (r *reconciler) finalize(ctx context.Context, cfg netapi.Config, subnet *ne
 			return ctrl.Result{}, err
 		}
 		// Their claims are released against the pool of the record.
-		claimers, err := r.claimers(ctx, subnet)
+		claimers, err := r.claimers(ctx, cfg, subnet)
 		if err != nil {
 			return ctrl.Result{}, err
 		}

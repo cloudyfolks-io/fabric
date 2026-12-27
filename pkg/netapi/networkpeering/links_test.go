@@ -70,6 +70,8 @@ func TestParts(t *testing.T) {
 	}
 	// A working Network whose last edit is refused.
 	edited := network("x", "b", "10.2.0.0/16", "10.9.0.0/16")
+	unobserved := edited.DeepCopy()
+	unobserved.Status.AcceptedCIDRs = []string{"10.2.0.0/16"}
 	netapi.Refuse(&edited.Status.Status, 1, netv1.ReasonCIDRReserved, "")
 	unprogrammed := edited.DeepCopy()
 	unprogrammed.Status.OVNName = ""
@@ -88,6 +90,12 @@ func TestParts(t *testing.T) {
 		want    netapi.RouterParts
 	}{
 		"one object in a namespace": {a, []client.Object{b, peering("x", "a", "", "b", "100.96.0.4/30", 1)}, linked},
+		"an unobserved addition cannot become a retained route": {a, []client.Object{
+			unobserved, peering("x", "a", "", "b", "100.96.0.4/30", 1), recordA,
+		}, netapi.RouterParts{
+			Peerings:     linked.Peerings,
+			StaticRoutes: []fabricv1.StaticRoute{route("10.2.0.0/16", "100.96.0.6")},
+		}},
 		"the named side": {b, []client.Object{a, peering("x", "a", "", "b", "100.96.0.4/30", 1)}, netapi.RouterParts{
 			Peerings:     []fabricv1.VpcPeering{peer("x.a", "100.96.0.6/30")},
 			StaticRoutes: []fabricv1.StaticRoute{route("10.1.0.0/16", "100.96.0.5")},

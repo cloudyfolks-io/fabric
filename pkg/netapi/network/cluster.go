@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -75,6 +76,7 @@ func (r *reconciler) clusterNetwork(ctx context.Context, network *netv1.Network)
 		return ctrl.Result{}, netapi.Publish(ctx, r.client, network, before)
 	}
 	netapi.Accept(status, generation)
+	network.Status.AcceptedCIDRs = slices.Clone(network.Spec.CIDRs)
 	record := &fabricv1.Vpc{}
 	result := ctrl.Result{}
 	switch err := r.client.Get(ctx, types.NamespacedName{Name: util.DefaultVpc}, record); {

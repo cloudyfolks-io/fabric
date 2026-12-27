@@ -64,6 +64,9 @@ func accepted(t *testing.T, api *netapitest.API) *PlanFiles {
 	// The API server is that of the package: -count runs this again.
 	t.Cleanup(func() {
 		for _, o := range read.Objects {
+			// This fixture runs without a controller to release converted gateways.
+			patch := client.RawPatch("application/merge-patch+json", []byte(`{"metadata":{"finalizers":null}}`))
+			require.NoError(t, client.IgnoreNotFound(api.Client.Patch(context.Background(), o.DeepCopy(), patch)))
 			require.NoError(t, client.IgnoreNotFound(api.Client.Delete(context.Background(), o.DeepCopy())))
 		}
 	})
@@ -94,6 +97,7 @@ func TestApply(t *testing.T) {
 	for _, want := range p.Objects {
 		have, err := get(t, api, want)
 		require.NoError(t, err)
+		require.Subset(t, have.GetFinalizers(), want.GetFinalizers())
 		if status, ok := want.Object["status"]; ok {
 			require.Equal(t, status, have.Object["status"], describeKind(want))
 		}

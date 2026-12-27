@@ -46,6 +46,9 @@ type HealthCount struct {
 type Programmer interface {
 	// Apply makes the rows of the owner exactly these.
 	Apply(ctx context.Context, o Owner, nats []NAT, lbs []LB) error
+	// MigrateSNAT applies a converted gateway and retires only its exact
+	// unowned legacy translations in the same OVN transaction.
+	MigrateSNAT(ctx context.Context, o Owner, wanted, legacy []NAT) error
 	Remove(ctx context.Context, o Owner) error
 	// Health is keyed by "vip/protocol".
 	Health(ctx context.Context, o Owner) (map[string]HealthCount, error)

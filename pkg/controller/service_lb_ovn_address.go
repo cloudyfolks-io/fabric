@@ -38,6 +38,12 @@ func ingressIPs(svc *corev1.Service) []string {
 	return ips
 }
 
+// A different spelling of an IPv6 address is not a request to move.
+func containsServiceIP(ips []string, ip string) bool {
+	addr := canonicalIP(ip)
+	return addr != "" && slices.ContainsFunc(ips, func(held string) bool { return canonicalIP(held) == addr })
+}
+
 // serviceAddresses also counts the addresses that are programmed and not yet in the status.
 func serviceAddresses(svc *corev1.Service) []string {
 	ips := splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation])
@@ -54,7 +60,7 @@ func servedByOvnLb(svc *corev1.Service) bool {
 }
 
 func intersects(a, b []string) bool {
-	return slices.ContainsFunc(a, func(ip string) bool { return slices.Contains(b, ip) })
+	return slices.ContainsFunc(a, func(ip string) bool { return containsServiceIP(b, ip) })
 }
 
 // A Service that moves holds its next address under this key until the old one is given up.
@@ -95,21 +101,28 @@ func serviceAddressUsers(svc *corev1.Service, others []*corev1.Service, ips []st
 	return users, nil
 }
 
-// sharedServiceAddresses returns the addresses in the network of a Service that shares
-// with this one.
-func sharedServiceAddresses(svc *corev1.Service, network *netv1.ExternalNetwork, others []*corev1.Service, requested []string) ([]string, error) {
+// newServiceAddresses resolves and checks the whole destination before a new
+// claim or a move. An unchanged claim comes from status and never passes here.
+func newServiceAddresses(svc *corev1.Service, network *netv1.ExternalNetwork, others []*corev1.Service, requested []string) ([]string, error) {
+	want := requested
 	for _, o := range others {
 		ips := serviceAddresses(o)
 		if !sharesAddress(svc, o) || len(ips) == 0 || !networkContains(network, ips) {
 			continue
 		}
-		if slices.ContainsFunc(requested, func(ip string) bool { return !slices.Contains(ips, ip) }) {
+		if slices.ContainsFunc(requested, func(ip string) bool { return !containsServiceIP(ips, ip) }) {
 			return nil, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("requested ip %s differs from %s of service %s, which shares with this one",
 				strings.Join(requested, ","), strings.Join(ips, ","), cache.MetaObjectToName(o))}
 		}
-		return ips, nil
+		want = ips
+		break
 	}
-	return nil, nil
+	for _, ip := range want {
+		if err := netapi.CheckExternalAddress(network, ip); err != nil {
+			return nil, err
+		}
+	}
+	return want, nil
 }
 
 // holdServedAddresses takes the addresses of the other Services into IPAM before it
@@ -144,12 +157,9 @@ func (c *Controller) claimServiceAddresses(ctx context.Context, svc *corev1.Serv
 
 	want := ingressIPs(svc)
 	if len(want) == 0 {
-		if want, err = sharedServiceAddresses(svc, network, others, requested); err != nil {
+		if want, err = newServiceAddresses(svc, network, others, requested); err != nil {
 			return nil, err
 		}
-	}
-	if len(want) == 0 {
-		want = requested
 	}
 	users, err := serviceAddressUsers(svc, others, want)
 	if err != nil {
@@ -193,20 +203,20 @@ func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Se
 		return err
 	}
 	pool := network.Status.OVNName
-	shared, err := sharedServiceAddresses(svc, network, others, requested)
+	want, err := newServiceAddresses(svc, network, others, requested)
 	if err != nil {
 		return err
 	}
-	users, err := serviceAddressUsers(svc, others, requested)
+	users, err := serviceAddressUsers(svc, others, want)
 	if err != nil {
 		return err
 	}
-	if len(shared) != 0 || len(users) != 0 {
+	if len(users) != 0 {
 		return nil
 	}
 	current := ingressIPs(svc)
-	next := slices.DeleteFunc(slices.Clone(requested), func(ip string) bool { return slices.Contains(current, ip) })
-	if len(requested) == 0 {
+	next := slices.DeleteFunc(slices.Clone(want), func(ip string) bool { return containsServiceIP(current, ip) })
+	if len(want) == 0 {
 		if err = c.holdServedAddresses(ctx, pool, network, others); err != nil {
 			return err
 		}

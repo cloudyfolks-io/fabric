@@ -2331,6 +2331,22 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              legacySNAT:
+                description: |-
+                  The old SNAT rules for status.address. Only the converter sets this.
+                  Cleared when OVN has adopted or replaced the rules.
+                properties:
+                  router:
+                    type: string
+                  sources:
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - router
+                - sources
+                type: object
               observedGeneration:
                 description: The generation of the spec that the status reports.
                 format: int64
@@ -3718,6 +3734,15 @@ spec:
           status:
             description: The observed state.
             properties:
+              acceptedCIDRs:
+                description: |-
+                  The last set of ranges that passed the router's range checks. A refused
+                  addition must not widen the routes or translations of a running Network.
+                items:
+                  type: string
+                maxItems: 8
+                type: array
+                x-kubernetes-list-type: set
               conditions:
                 description: Accepted and Ready.
                 items:

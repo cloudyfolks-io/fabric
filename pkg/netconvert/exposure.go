@@ -280,6 +280,7 @@ func (c *converter) internetGateways() error {
 
 		var subnets []string
 		var sources []netip.Prefix
+		var legacy []string
 		ok := true
 		for _, rule := range byEip[name] {
 			switch {
@@ -287,10 +288,21 @@ func (c *converter) internetGateways() error {
 				c.block(object, "SNAT of one workload or of IPv6 cannot be expressed")
 				ok = false
 			case rule.Spec.VpcSubnet != "":
+				record := c.subnets[rule.Spec.VpcSubnet]
+				if record == nil || record.Spec.Vpc != vpc {
+					c.block(object, "the SNAT Subnet %s is missing from %s", rule.Spec.VpcSubnet, vpc)
+					ok = false
+					continue
+				}
+				for _, prefix := range prefixes(record.Spec.CIDRBlock) {
+					if prefix.Addr().Is4() {
+						legacy = append(legacy, prefix.String())
+					}
+				}
 				subnets = append(subnets, rule.Spec.VpcSubnet)
 			default:
 				source := prefixes(rule.Spec.V4IpCidr)
-				if len(source) != 1 || slices.ContainsFunc(c.subnetsOf(vpc), func(s *fabricv1.Subnet) bool {
+				if len(source) != 1 || !source[0].Addr().Is4() || slices.ContainsFunc(c.subnetsOf(vpc), func(s *fabricv1.Subnet) bool {
 					return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return p != source[0] && contains(p, source[0]) })
 				}) {
 					c.block(object, "SNAT of a part of a subnet cannot be expressed")
@@ -298,6 +310,7 @@ func (c *converter) internetGateways() error {
 					continue
 				}
 				sources = append(sources, source[0])
+				legacy = append(legacy, source[0].String())
 			}
 		}
 		if !ok {
@@ -354,6 +367,13 @@ func (c *converter) internetGateways() error {
 		}
 		out := &netv1.InternetGateway{ObjectMeta: publicMeta(network.Namespace, name, c.eips[name]), Spec: spec}
 		out.Status.Address = elastic.Spec.Address
+		// Network ranges can be narrower than the old rules. Preserve the
+		// exact tuples for takeover, including a deletion before first sync.
+		slices.Sort(legacy)
+		if len(legacy) != 0 {
+			out.Finalizers = []string{netv1.Finalizer}
+			out.Status.LegacySNAT = &netv1.LegacySNAT{Router: vpc, Sources: slices.Compact(legacy)}
+		}
 		c.emit("InternetGateway", out)
 	}
 	return nil

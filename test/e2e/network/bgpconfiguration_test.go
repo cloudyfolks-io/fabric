@@ -1,10 +1,12 @@
 package network
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -22,6 +24,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework"
 	"github.com/cloudyfolks-io/fabric/test/e2e/framework/docker"
+	"github.com/cloudyfolks-io/fabric/test/e2e/framework/kind"
 )
 
 const (
@@ -130,7 +133,8 @@ func bgpGatewayNode(ctx context.Context, f *framework.Framework) (string, string
 // bgpStartPeer runs an FRR that expects a session with the password from nodeIP.
 func bgpStartPeer(name, nodeIP, password string) (string, string) {
 	ginkgo.GinkgoHelper()
-	peer, err := docker.ContainerCreate(name, bgpFRRImage, "kind", []string{"sleep", "infinity"})
+	network := cmp.Or(os.Getenv("KIND_EXPERIMENTAL_DOCKER_NETWORK"), kind.NetworkName)
+	peer, err := docker.ContainerCreate(name, bgpFRRImage, network, []string{"sleep", "infinity"})
 	framework.ExpectNoError(err)
 	ginkgo.DeferCleanup(func() {
 		framework.ExpectNoError(docker.ContainerRemove(peer.ID))
@@ -147,7 +151,7 @@ router bgp %d
 		base64.StdEncoding.EncodeToString([]byte(conf)),
 	))
 	framework.ExpectNoError(err)
-	return peer.ID, peer.NetworkSettings.Networks["kind"].IPAddress.String()
+	return peer.ID, peer.NetworkSettings.Networks[network].IPAddress.String()
 }
 
 // bgpSessionState is the state of the session with neighbor as the peer sees it.

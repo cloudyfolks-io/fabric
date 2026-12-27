@@ -2,8 +2,10 @@ package netapi
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -41,4 +43,45 @@ func ForeignRanges(ctx context.Context, c client.Reader, cfg Config, namespace s
 		}
 	}
 	return out, nil
+}
+
+// CheckExternalAddress checks a new fixed address for a Service or ElasticIP.
+// IPAM itself allows static claims in excluded ranges during restoration.
+func CheckExternalAddress(network *netv1.ExternalNetwork, ip string) error {
+	addr, err := netip.ParseAddr(ip)
+	addr = addr.Unmap()
+	var prefix netip.Prefix
+	for _, cidr := range network.Spec.CIDRs {
+		if p, err := netip.ParsePrefix(cidr); err == nil && p.Contains(addr) {
+			prefix = p
+			break
+		}
+	}
+	if err != nil || !prefix.IsValid() {
+		return &Refusal{Reason: netv1.ReasonInvalid, Message: fmt.Sprintf("the address %s is not inside %s", ip, strings.Join(network.Spec.CIDRs, ", "))}
+	}
+	contains := func(entry string) bool {
+		low, high, isRange := strings.Cut(entry, "..")
+		if !isRange {
+			high = low
+		}
+		first, errFirst := netip.ParseAddr(low)
+		last, errLast := netip.ParseAddr(high)
+		return errFirst == nil && errLast == nil && first.Unmap().BitLen() == addr.BitLen() && last.Unmap().BitLen() == addr.BitLen() &&
+			!addr.Less(first.Unmap()) && !last.Unmap().Less(addr)
+	}
+	reserved := func(why string) error {
+		return &Refusal{Reason: netv1.ReasonAddressReserved, Message: fmt.Sprintf("the address %s is %s", ip, why)}
+	}
+	switch {
+	case slices.ContainsFunc(network.Spec.Gateways, contains):
+		return reserved("a gateway of the ExternalNetwork")
+	case addr == prefix.Masked().Addr():
+		return reserved("the network address")
+	case addr.Is4() && !prefix.Contains(addr.Next()):
+		return reserved("the broadcast address")
+	case slices.ContainsFunc(network.Spec.ExcludeIPs, contains):
+		return reserved("in an excluded range of the ExternalNetwork")
+	}
+	return nil
 }

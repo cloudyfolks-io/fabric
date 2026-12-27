@@ -68,6 +68,12 @@ type NetworkStatus struct {
 	// The name of the OVN router and of its Vpc record.
 	// +optional
 	OVNName string `json:"ovnName,omitempty"`
+	// The last set of ranges that passed the router's range checks. A refused
+	// addition must not widen the routes or translations of a running Network.
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=set
+	// +optional
+	AcceptedCIDRs []string `json:"acceptedCIDRs,omitempty"`
 	// The VRF of the router. A value in the status never changes.
 	// +optional
 	VRFID int32 `json:"vrfID,omitempty"`

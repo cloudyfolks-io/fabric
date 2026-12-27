@@ -249,7 +249,7 @@ func (c *Controller) handleAddOrUpdateOvnLbSvc(key string) error {
 	requested := slices.DeleteFunc([]string{requestedV4, requestedV6}, func(ip string) bool { return ip == "" })
 
 	current := ingressIPs(svc)
-	moved := slices.ContainsFunc(requested, func(ip string) bool { return !slices.Contains(current, ip) })
+	moved := slices.ContainsFunc(requested, func(ip string) bool { return !containsServiceIP(current, ip) })
 	if len(current) != 0 && (moved || !networkContains(network, current)) {
 		// the old address goes only when the next one can be had
 		if err = c.reserveServiceAddresses(ctx, svc, network, requested); err != nil {

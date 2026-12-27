@@ -95,15 +95,15 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		address := map[string]string{}
 		snat := func(router, source string) {
 			ginkgo.GinkgoHelper()
-			_, stderr, err := framework.NBExec("ovn-nbctl", "--gateway-port="+router+"-"+externalSubnet, "lr-nat-add", router, "snat", address[router], cidr[source])
+			_, stderr, err := framework.NBExec("ovn-nbctl", "--gateway-port="+router+"-"+externalSubnet, "lr-nat-add", router, "snat", address[router], source)
 			framework.ExpectNoError(err, "adding SNAT for %s on %s: %s", source, router, stderr)
 		}
 		for _, name := range []string{hub, a, b} {
 			address[name] = ip.String()
 			ip = ip.Prev()
-			snat(name, name)
+			snat(name, cidr[name])
 		}
-		snat(hub, spoke)
+		snat(hub, cidr[spoke])
 
 		// Delete pods before the public objects, then any records that the
 		// converter did not adopt. stopController restores the controller first.
@@ -159,6 +159,12 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 		}
 		routes := nbRows("Logical_Router_Static_Route", "_uuid,ip_prefix,nexthop")
 		nats := nbRows("NAT", "_uuid,type,logical_ip,external_ip")
+		// In addition to the rules that must keep their UUIDs, older
+		// installations may translate a range much wider than the Network.
+		const broad = "10.0.0.0/8"
+		snat(a, broad)
+		oldRule := "snat," + broad + "," + address[a]
+		gomega.Expect(nbRows("NAT", "type,logical_ip,external_ip")).To(gomega.ContainElement(oldRule))
 
 		ginkgo.By("Stopping fabric-controller")
 		start := stopController(f)
@@ -197,6 +203,7 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 			old("OvnSnatRule", eip, map[string]any{"ovnEip": eip, "vpcSubnet": name + "-s"})
 		}
 		old("OvnSnatRule", hub+"-"+spoke, map[string]any{"ovnEip": hub + "-out", "vpc": hub, "v4IpCidr": cidr[spoke]})
+		old("OvnSnatRule", a+"-broad", map[string]any{"ovnEip": a + "-out", "vpc": a, "v4IpCidr": broad})
 		var list corev1.PodList
 		framework.ExpectNoError(c.List(ctx, &list, client.InNamespace(ns)))
 		for i := range list.Items {
@@ -240,10 +247,11 @@ var _ = framework.SerialDescribe("[group:network] transit through a peering", fu
 			}).WithTimeout(3*time.Minute).Should(gomega.BeEmpty(), "%s %s is not ready", obj.GetKind(), obj.GetName())
 		}
 
-		ginkgo.By("Checking that no route or NAT rule was made again")
+		ginkgo.By("Checking that the broad SNAT was retired and the retained rules kept their identities")
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(nbRows("Logical_Router_Static_Route", "_uuid,ip_prefix,nexthop")).To(gomega.Equal(routes))
 			g.Expect(nbRows("NAT", "_uuid,type,logical_ip,external_ip")).To(gomega.ContainElements(nats))
+			g.Expect(nbRows("NAT", "type,logical_ip,external_ip")).NotTo(gomega.ContainElement(oldRule))
 		}, 30*time.Second, 5*time.Second).Should(gomega.Succeed())
 		for i, one := range flows {
 			gomega.Eventually(func() int { return count(i, "passed") }).WithTimeout(time.Minute).Should(gomega.BeNumerically(">", before[i]))

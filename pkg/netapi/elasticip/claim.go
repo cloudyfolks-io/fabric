@@ -3,9 +3,6 @@ package elasticip
 import (
 	"context"
 	"fmt"
-	"net/netip"
-	"slices"
-	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
@@ -99,7 +96,7 @@ func (r *reconciler) claim(ctx context.Context, eip *netv1.ElasticIP, n *netv1.E
 			return refusal(netv1.ReasonNotPermitted, "the ExternalNetwork %s does not allow the namespace %s", n.Name, eip.Namespace)
 		}
 		if eip.Spec.Address != "" {
-			if err := checkAddress(n, eip.Spec.Address); err != nil {
+			if err := netapi.CheckExternalAddress(n, eip.Spec.Address); err != nil {
 				return err
 			}
 			wanted = []string{eip.Spec.Address}
@@ -117,48 +114,4 @@ func (r *reconciler) claim(ctx context.Context, eip *netv1.ElasticIP, n *netv1.E
 	}
 	eip.Status.ExternalNetwork = n.Name
 	return nil
-}
-
-// checkAddress refuses a fixed address that IPAM would give out although it is not free:
-// IPAM takes a static address from an excluded range.
-func checkAddress(n *netv1.ExternalNetwork, address string) error {
-	addr, err := netip.ParseAddr(address)
-	i := slices.IndexFunc(n.Spec.CIDRs, func(cidr string) bool {
-		prefix, err := netip.ParsePrefix(cidr)
-		return err == nil && prefix.Contains(addr)
-	})
-	if err != nil || i < 0 {
-		return refusal(netv1.ReasonInvalid, "the address %s is not inside %s", address, strings.Join(n.Spec.CIDRs, ", "))
-	}
-	prefix := netip.MustParsePrefix(n.Spec.CIDRs[i])
-	reserved := func(why string) error {
-		return refusal(netv1.ReasonAddressReserved, "the address %s is %s", address, why)
-	}
-	switch {
-	case slices.ContainsFunc(n.Spec.Gateways, func(g string) bool { return sameAddress(g, addr) }):
-		return reserved("a gateway of the ExternalNetwork")
-	case addr == prefix.Masked().Addr():
-		return reserved("the network address")
-	case addr.Is4() && !prefix.Contains(addr.Next()):
-		return reserved("the broadcast address")
-	case slices.ContainsFunc(n.Spec.ExcludeIPs, func(r string) bool { return inRange(r, addr) }):
-		return reserved("in an excluded range of the ExternalNetwork")
-	}
-	return nil
-}
-
-func sameAddress(value string, addr netip.Addr) bool {
-	parsed, err := netip.ParseAddr(value)
-	return err == nil && parsed == addr
-}
-
-// inRange reads "a" and "a..b".
-func inRange(value string, addr netip.Addr) bool {
-	first, last, found := strings.Cut(value, "..")
-	if !found {
-		last = first
-	}
-	from, errFrom := netip.ParseAddr(first)
-	to, errTo := netip.ParseAddr(last)
-	return errFrom == nil && errTo == nil && !addr.Less(from) && !to.Less(addr)
 }

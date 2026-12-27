@@ -50,6 +50,13 @@ func (p *Programmer) Apply(_ context.Context, o netapi.Owner, nats []netapi.NAT,
 	return nil
 }
 
+func (p *Programmer) MigrateSNAT(ctx context.Context, o netapi.Owner, wanted, _ []netapi.NAT) error {
+	if len(wanted) == 0 {
+		return p.Remove(ctx, o)
+	}
+	return p.Apply(ctx, o, wanted, nil)
+}
+
 func (p *Programmer) Remove(_ context.Context, o netapi.Owner) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

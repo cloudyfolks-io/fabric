@@ -24,6 +24,83 @@ func (f *lbFixture) hold(pool, key string, addresses ...string) {
 	require.NoError(f.t, err)
 }
 
+func TestServiceFixedAddressReservations(t *testing.T) {
+	n := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	n.Spec.CIDRs = append(n.Spec.CIDRs, "2001:db8::/120")
+	n.Spec.Gateways = []string{"192.0.2.1", "2001:db8::1"}
+	n.Spec.ExcludeIPs = []string{"192.0.2.5", "192.0.2.20..192.0.2.30", "2001:db8::a", "2001:db8::20..2001:db8::30"}
+
+	for _, ip := range []string{
+		"192.0.2.0", "192.0.2.1", "192.0.2.255", "192.0.2.5", "::ffff:192.0.2.5",
+		"192.0.2.20", "192.0.2.25", "192.0.2.30",
+		"2001:db8::", "2001:0db8::1", "2001:0db8:0:0:0:0:0:A",
+		"2001:db8::20", "2001:db8::2f", "2001:db8::30",
+	} {
+		t.Run(ip, func(t *testing.T) {
+			var refusal *netapi.Refusal
+			require.ErrorAs(t, netapi.CheckExternalAddress(n, ip), &refusal)
+			require.Equal(t, netv1.ReasonAddressReserved, refusal.Reason)
+			require.Contains(t, refusal.Message, ip)
+		})
+	}
+	// Both ends of a range are excluded. IPv6 has no broadcast address.
+	for _, ip := range []string{"192.0.2.19", "192.0.2.31", "2001:db8::1f", "2001:db8::31", "2001:db8::ff"} {
+		require.NoError(t, netapi.CheckExternalAddress(n, ip), ip)
+	}
+}
+
+func TestServiceRejectsExcludedAddressesBeforeClaim(t *testing.T) {
+	n := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
+	n.Spec.CIDRs = append(n.Spec.CIDRs, "2001:db8::/64")
+	n.Spec.ExcludeIPs = []string{"192.0.2.20", "2001:db8::20..2001:db8::30"}
+
+	t.Run("one family of a new request is excluded", func(t *testing.T) {
+		svc := servedService("web", 80, map[string]string{util.LoadBalancerIPsAnnotation: "192.0.2.10,2001:db8::2a"})
+		f := newLbFixture(t, []*corev1.Service{svc}, n)
+
+		require.ErrorContains(t, f.sync("web"), "2001:db8::2a")
+
+		require.Equal(t, reasonOvnLbSvcAllocationFailed, f.reason("web"))
+		require.Empty(t, f.held("pool", "web"))
+		require.Empty(t, ingressIPs(f.get("web")))
+		require.NotContains(t, f.get("web").Annotations, util.RouterLBRuleVipsAnnotation)
+	})
+
+	t.Run("a refused move keeps the old claim and frontend", func(t *testing.T) {
+		svc := servedService("web", 80, map[string]string{
+			util.LoadBalancerIPsAnnotation:  "192.0.2.20",
+			util.RouterLBRuleVipsAnnotation: "192.0.2.10",
+		}, "192.0.2.10")
+		f := newLbFixture(t, []*corev1.Service{svc}, n)
+		f.hold("pool", "Service/default/web", "192.0.2.10")
+
+		require.ErrorContains(t, f.sync("web"), "192.0.2.20")
+
+		require.Equal(t, reasonOvnLbSvcAllocationFailed, f.reason("web"))
+		require.Equal(t, []string{"192.0.2.10"}, f.held("pool", "web"))
+		require.Empty(t, f.held("pool", "web/next"))
+		require.Equal(t, []string{"192.0.2.10"}, ingressIPs(f.get("web")))
+		require.Equal(t, "192.0.2.10", f.get("web").Annotations[util.RouterLBRuleVipsAnnotation])
+	})
+
+	t.Run("an existing holder keeps its address but a new service cannot join it", func(t *testing.T) {
+		old := servedService("old", 80, map[string]string{
+			util.LoadBalancerSharedIPAnnotation: "shared",
+			util.LoadBalancerIPsAnnotation:      "2001:0db8::2A",
+		}, "2001:db8::2a")
+		joining := servedService("new", 443, map[string]string{util.LoadBalancerSharedIPAnnotation: "shared"})
+		f := newLbFixture(t, []*corev1.Service{old, joining}, n)
+
+		require.NoError(t, f.sync("old"))
+		require.ErrorContains(t, f.sync("new"), "2001:db8::2a")
+
+		require.Equal(t, reasonOvnLbSvcAllocated, f.reason("old"))
+		require.Equal(t, []string{"2001:db8::2a"}, f.held("pool", "old"))
+		require.Empty(t, f.held("pool", "new"))
+		require.Empty(t, ingressIPs(f.get("new")))
+	})
+}
+
 func TestServiceWithoutAClaimKeepsItsAddress(t *testing.T) {
 	public := lbExternalNetwork("public", "pool", "192.0.2.0/24", true)
 
@@ -107,6 +184,7 @@ func TestServiceOnASharedServicesNetwork(t *testing.T) {
 	services := lbExternalNetwork("services", "services", "100.66.0.0/24", true)
 	services.Spec.Purpose = netv1.PurposeSharedServices
 	services.Spec.ServiceSelector = nil
+	services.Spec.ExcludeIPs = []string{"100.66.0.10"}
 	pool := func(name string) map[string]string {
 		return map[string]string{util.LoadBalancerPoolAnnotation: name}
 	}
