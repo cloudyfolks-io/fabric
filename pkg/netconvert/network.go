@@ -48,6 +48,9 @@ func (c *converter) snatSource(rule *oldSnat) (netip.Prefix, string) {
 	if eip == nil {
 		return netip.Prefix{}, "its OvnEip is not in the dump"
 	}
+	if eip.hasServiceLabel() {
+		return netip.Prefix{}, "its OvnEip belongs to a Service"
+	}
 	if spec.IPName != "" && spec.VpcSubnet != "" {
 		return netip.Prefix{}, "spec.ipName and spec.vpcSubnet cannot both be set"
 	}

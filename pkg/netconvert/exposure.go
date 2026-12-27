@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
@@ -156,11 +157,27 @@ func (c *converter) elasticIPs() error {
 	if err != nil {
 		return err
 	}
+	services, err := decode[corev1.Service](c.dump, "", "Service")
+	if err != nil {
+		return err
+	}
+	donors := map[string]*corev1.Service{}
+	for i := range services {
+		if uid := services[i].UID; uid != "" {
+			donors["lb-"+string(uid)] = &services[i]
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(c.eips)) {
 		eip := c.eips[name]
 		object := ref("OvnEip", name)
 		if eip.Spec.Type == util.OvnEipTypeLSP {
 			c.block(object, "the legacy lsp switch port has no replacement in the network API")
+			continue
+		}
+		// Check both signs of ownership, also on SharedServices networks.
+		// A lost label must not turn a Service address into an ElasticIP.
+		if donor := donors[name]; donor != nil || eip.hasServiceLabel() {
+			c.checkServiceEIP(eip, donor, services)
 			continue
 		}
 		if !c.publicEip(eip) {
@@ -169,10 +186,6 @@ func (c *converter) elasticIPs() error {
 			if eip.Spec.Type == util.OvnEipTypeNAT && (external == nil || external.Spec.Purpose == netv1.PurposeTransit) {
 				c.block(object, "no ExternalNetwork for addresses holds it: its Subnet %s is not converted as one", eip.Spec.ExternalSubnet)
 			}
-			continue
-		}
-		if eip.Labels[util.LoadBalancerServiceLabel] != "" {
-			c.skip(object, "the address of a Service; the Service keeps it")
 			continue
 		}
 		if !eip.validIPv4() {
@@ -234,9 +247,11 @@ func (c *converter) elasticIPs() error {
 		c.emit("ElasticIP", out)
 	}
 	for _, name := range slices.Sorted(maps.Keys(fips)) {
-		if eip := c.eips[name]; eip == nil || !c.publicEip(eip) {
+		// Only an emitted ElasticIP can take over the translation. A
+		// Service can hold an address on the same network without one.
+		if c.elastic[name] == nil {
 			for _, fip := range fips[name] {
-				c.block(ref("OvnFip", fip.Name), "its OvnEip %s is not an address of an external network of the plan", name)
+				c.block(ref("OvnFip", fip.Name), "its OvnEip %s is not converted into an ElasticIP", name)
 			}
 		}
 	}
@@ -466,7 +481,15 @@ func (c *converter) loadBalancers() error {
 		return err
 	}
 	for _, kind := range []string{"SwitchLBRule", "RouterLBRule"} {
-		for _, rule := range c.dump.list(fabricv1.SchemeGroupVersion.Group, kind) {
+		rules, err := decode[oldBalancer](c.dump, fabricv1.SchemeGroupVersion.Group, kind)
+		if err != nil {
+			return err
+		}
+		for _, rule := range rules {
+			if eip := c.eips[rule.Spec.OvnEip]; eip != nil && eip.hasServiceLabel() {
+				c.block(ref(kind, rule.Name), "its OvnEip %s belongs to a Service", eip.Name)
+				continue
+			}
 			if !slices.ContainsFunc(rule.GetOwnerReferences(), func(o metav1.OwnerReference) bool { return o.Kind == "LoadBalancer" }) {
 				c.block(ref(kind, rule.GetName()), "no LoadBalancer owns it; make one or delete it")
 			}

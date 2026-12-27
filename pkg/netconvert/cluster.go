@@ -247,7 +247,7 @@ func (c *converter) identityAddresses(subnet string) []netip.Addr {
 	var out []netip.Addr
 	for _, rule := range rules {
 		eip := c.eips[rule.Spec.OvnEip]
-		if eip == nil || eip.Spec.ExternalSubnet != subnet {
+		if eip == nil || eip.hasServiceLabel() || eip.Spec.ExternalSubnet != subnet {
 			continue
 		}
 		if address, err := netip.ParseAddr(eip.Spec.V4Ip); err == nil && !slices.Contains(out, address) {

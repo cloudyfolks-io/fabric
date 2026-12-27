@@ -32,8 +32,10 @@ type oldEip struct {
 		Type           string `json:"type"`
 	} `json:"spec"`
 	Status struct {
-		V4Ip string `json:"v4Ip"`
-		V6Ip string `json:"v6Ip"`
+		Ready bool   `json:"ready"`
+		Nat   string `json:"nat"`
+		V4Ip  string `json:"v4Ip"`
+		V6Ip  string `json:"v6Ip"`
 	} `json:"status"`
 }
 

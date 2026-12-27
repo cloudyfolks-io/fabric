@@ -18,8 +18,14 @@ const steps = `
    Generate a new plan if either the configuration or the export changed.
    Keep the applied plan with the backups. After takeover the controller clears
    status.legacySNAT on InternetGateways and status.legacyFIP on ElasticIPs.
-2. Stop the old fabric-controller: scale its Deployment to 0. Nothing moves the network
-   from here on. Running workloads keep their connections.
+2. Pause changes to the network and its Services. Stop the old fabric-controller
+   by scaling its Deployment to 0. Running workloads keep their connections.
+   Export again with the old controller stopped and regenerate the plan in
+   an empty directory. Review any differences before applying that plan.
+   Each Service sharing an OvnEip needs its own successful allocation in
+   status. If a Service has lost that evidence, restart the old controller,
+   restore its allocation and repeat this step. The VIP annotation alone
+   cannot preserve the reservation.
 3. Upgrade the CRDs. Keep the CRDs of the old kinds and their objects: check that the
    installer does not remove a CRD that left its chart.
 4. Set ` + "`dry-run: \"true\"`" + ` in the ConfigMap kube-system/fabric-network-config.
