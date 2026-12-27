@@ -51,6 +51,58 @@ func TestServiceLegacyListenerMovesBeforeEndpointUpdate(t *testing.T) {
 	require.Equal(t, target.Name, serviceAllocationVpc(granted))
 }
 
+func TestServiceLegacyRouterAndAddressMove(t *testing.T) {
+	const oldRow, next, cluster = "vpc-old-tcp-load", "192.0.2.11", "10.96.0.42"
+	for _, shared := range []bool{false, true} {
+		name := "last user"
+		svc := sharedListenerService("web", 443, listenerIP)
+		svc.Spec.ClusterIP = cluster
+		svc.Annotations[util.LoadBalancerIPsAnnotation] = next
+		svc.Annotations[util.RouterLBRuleVipsAnnotation] = listenerIP
+		svc.Status.Conditions[0].Message = "assigned " + listenerIP + " from pool public"
+		services := []*corev1.Service{svc}
+		if shared {
+			name = "surviving peer"
+			services = append(services, sharedListenerService("peer", 80, listenerIP))
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLbFixture(t, services, lbExternalNetwork("public", "pool", "192.0.2.0/24", true))
+			rel := newOvnLbSvcRelease(svc, util.DefaultVpc)
+			require.Equal(t, util.DefaultVpc, rel.vpc)
+			require.False(t, rel.unknownPorts)
+			f.hold("pool", rel.claimKey(), listenerIP)
+			f.hold("pool", rel.moveKey(), next)
+			row := ovnnb.LoadBalancer{Name: oldRow, ExternalIDs: map[string]string{
+				"vendor": util.VendorTag,
+				ovs.LoadBalancerVipOwnerKeyPrefix + listenerIP + ":443/default/web": "uid-web||10.0.0.1:8080",
+				ovs.LoadBalancerVipOwnerKeyPrefix + cluster + ":443/default/web":    "uid-web||10.0.0.1:8080",
+				ovs.LoadBalancerVipOwnerKeyPrefix + next + ":443/default/web":       "uid-web||10.0.0.1:8080",
+			}}
+			if shared {
+				row.ExternalIDs[ovs.LoadBalancerVipOwnerKeyPrefix+listenerIP+":80/default/peer"] = "uid-peer||10.0.0.2:8080"
+			}
+			ovn := mockovs.NewMockNbClient(gomock.NewController(t))
+			f.c.OVNNbClient = ovn
+			ovn.EXPECT().ListLoadBalancers(gomock.Any()).DoAndReturn(func(matches func(*ovnnb.LoadBalancer) bool) ([]ovnnb.LoadBalancer, error) {
+				require.True(t, matches(&row))
+				return []ovnnb.LoadBalancer{row}, nil
+			}).Times(2)
+			ovn.EXPECT().LoadBalancerReleaseVip(oldRow, listenerIP+":443", rel.key, string(rel.uid)).Return(false, errors.New("old router unavailable"))
+			require.ErrorContains(t, f.c.withdrawOvnLbSvc(rel, true), "old router unavailable")
+			require.Equal(t, []string{listenerIP}, f.held("pool", "web"))
+			require.Equal(t, []string{listenerIP}, serviceAddresses(f.get("web")))
+			ovn.EXPECT().LoadBalancerReleaseVip(oldRow, listenerIP+":443", rel.key, string(rel.uid)).Return(true, nil)
+			require.NoError(t, f.c.withdrawOvnLbSvc(rel, true))
+			require.Empty(t, f.held("pool", "web"))
+			require.Empty(t, serviceAddresses(f.get("web")))
+			require.Equal(t, []string{next}, f.held("pool", "web/next"))
+			if shared {
+				require.Equal(t, []string{listenerIP}, f.held("pool", "peer"))
+			}
+		})
+	}
+}
+
 func TestServiceDeletionFindsClusterIPAfterRefusedMove(t *testing.T) {
 	const cluster = "10.96.0.42"
 	svc := sharedListenerService("web", 80, listenerIP)

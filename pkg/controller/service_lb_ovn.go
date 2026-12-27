@@ -575,11 +575,14 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	if err != nil {
 		return err
 	}
-	var held map[string][]string
-	if gone || replaced {
-		held = c.serviceAddressClaims.Reservations(rel.claimKey())
-		rel = rel.withReservations(networks, held)
+	// A relist can jump from before a grant straight to a type change.
+	// Use a surviving UID-bound assignment even when the departing Service
+	// was a borrower and therefore has no IPAM reservation of its own.
+	if !gone && !replaced && hasOvnLbSvcReservation(svc) {
+		rel = newOvnLbSvcRelease(svc, c.config.ClusterRouter)
 	}
+	held := c.serviceAddressClaims.Reservations(rel.claimKey())
+	rel = rel.withReservations(networks, held)
 	remaining, err := c.remainingOvnLbSvcClaimants(ctx, rel)
 	if err != nil {
 		klog.Error(err)
@@ -618,7 +621,7 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 		klog.Error(err)
 		return err
 	}
-	if err = c.releaseDeletedServiceRecords(ctx, rel, gone || replaced, len(remaining) == 0); err != nil {
+	if err = c.releaseStaleServiceRecords(ctx, rel, gone || replaced, len(remaining) == 0); err != nil {
 		return err
 	}
 
@@ -656,12 +659,13 @@ func (c *Controller) withdrawOvnLbSvcLocked(rel *ovnLbSvcRelease, moving bool) e
 	return nil
 }
 
-// A tombstone may predate a port change, or a ClusterIP may be on a
-// different router from the external grant after a refused move. Once the
-// UID is gone all of its records can be retired. On the last shared release,
-// check for peers that disappeared before either deletion was processed.
-func (c *Controller) releaseDeletedServiceRecords(ctx context.Context, rel *ovnLbSvcRelease, deleted, last bool) error {
-	if !deleted && (!last || len(rel.addresses) == 0) {
+// A legacy grant does not record its router. An address and router can
+// change together, so retire this UID's old external listeners everywhere
+// before releasing the IP, even if a peer is staying. Only a departed UID
+// can also lose its ClusterIP. On the last shared release check for peers
+// that disappeared before either deletion was processed.
+func (c *Controller) releaseStaleServiceRecords(ctx context.Context, rel *ovnLbSvcRelease, deleted, last bool) error {
+	if !deleted && len(rel.addresses) == 0 {
 		return nil
 	}
 	rows, err := c.OVNNbClient.ListLoadBalancers(c.isEngineLoadBalancer)
@@ -671,14 +675,14 @@ func (c *Controller) releaseDeletedServiceRecords(ctx context.Context, rel *ovnL
 	for i := range rows {
 		for socket, owners := range ovs.LoadBalancerVipOwners(&rows[i]) {
 			ip, _, err := net.SplitHostPort(socket)
-			checkPeers := last && err == nil && containsServiceIP(rel.addresses, ip)
+			withdrawing := err == nil && containsServiceIP(rel.addresses, ip)
 			for _, peer := range owners {
 				if peer.Owner == rel.key && peer.UID == string(rel.uid) {
-					if !deleted {
+					if !deleted && !withdrawing {
 						continue
 					}
 				} else {
-					if !checkPeers {
+					if !last || !withdrawing {
 						continue
 					}
 					namespace, name, err := cache.SplitMetaNamespaceKey(peer.Owner)

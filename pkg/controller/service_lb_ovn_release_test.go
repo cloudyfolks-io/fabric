@@ -440,12 +440,15 @@ func TestServiceSharedReleaseSeesThePreviousHolder(t *testing.T) {
 func TestServiceSharedReleaseRecoversTombstoneReservation(t *testing.T) {
 	const previous = "203.0.113.10"
 	for _, tc := range []struct {
-		name                 string
-		staleIP, replacement bool
+		name                                       string
+		staleIP, replacement, typeChanged, cleared bool
 	}{
 		{name: "before the grant"},
 		{name: "before a move", staleIP: true},
 		{name: "same name with a new UID", replacement: true},
+		{name: "same UID changed to ClusterIP before observing the grant", typeChanged: true},
+		{name: "same UID changed to ClusterIP after a move", typeChanged: true, staleIP: true},
+		{name: "only the IPAM reservation survives the type change", typeChanged: true, cleared: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := sharedListenerService("a", 80, listenerIP)
@@ -472,7 +475,27 @@ func TestServiceSharedReleaseRecoversTombstoneReservation(t *testing.T) {
 			require.Equal(t, []string{listenerIP}, f.held("pool", "b"))
 			require.Empty(t, f.held("pool", "c"))
 			services := f.c.config.KubeClient.CoreV1().Services(b.Namespace)
-			require.NoError(t, services.Delete(t.Context(), b.Name, metav1.DeleteOptions{}))
+			f.c.delOvnLbSvcQueue = newTypedRateLimitingQueue[*ovnLbSvcRelease]("DelOvnLbSvc", nil)
+			t.Cleanup(f.c.delOvnLbSvcQueue.ShutDown)
+			if tc.typeChanged {
+				cluster := b.DeepCopy()
+				cluster.Spec.Type, cluster.Spec.LoadBalancerClass = corev1.ServiceTypeClusterIP, nil
+				cluster.ResourceVersion = "3"
+				cluster.Status.LoadBalancer.Ingress = nil
+				if tc.cleared {
+					cluster.Status.Conditions = nil
+				} else {
+					cluster.Annotations[util.RouterLBRuleVipsAnnotation] = listenerIP
+				}
+				updated, err := services.Update(t.Context(), cluster, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				f.c.updateServiceQueue = newTypedRateLimitingQueue[*updateSvcObject]("UpdateService", nil)
+				t.Cleanup(f.c.updateServiceQueue.ShutDown)
+				f.c.enqueueUpdateService(tombstone, updated)
+			} else {
+				require.NoError(t, services.Delete(t.Context(), b.Name, metav1.DeleteOptions{}))
+				f.c.enqueueDeleteService(cache.DeletedFinalStateUnknown{Key: "default/b", Obj: tombstone})
+			}
 			var replacement *corev1.Service
 			if tc.replacement {
 				next := servedService("b", 443, nil, previous)
@@ -484,9 +507,6 @@ func TestServiceSharedReleaseRecoversTombstoneReservation(t *testing.T) {
 				f.hold("old-pool", serviceOwnerOf(replacement).moveKey(), "203.0.113.11")
 			}
 
-			f.c.delOvnLbSvcQueue = newTypedRateLimitingQueue[*ovnLbSvcRelease]("DelOvnLbSvc", nil)
-			t.Cleanup(f.c.delOvnLbSvcQueue.ShutDown)
-			f.c.enqueueDeleteService(cache.DeletedFinalStateUnknown{Key: "default/b", Obj: tombstone})
 			require.Equal(t, 1, f.c.delOvnLbSvcQueue.Len())
 			rel, shutdown := f.c.delOvnLbSvcQueue.Get()
 			require.False(t, shutdown)
@@ -506,6 +526,10 @@ func TestServiceSharedReleaseRecoversTombstoneReservation(t *testing.T) {
 			}
 			_, err := f.addresses.Claim(t.Context(), netapi.Claim{Pool: "pool", Key: "ElasticIP/default/other", Addresses: []string{listenerIP}})
 			require.ErrorContains(t, err, serviceOwnerOf(c).claimKey())
+			if tc.typeChanged {
+				require.False(t, hasOvnLbSvcStatus(f.get("b")))
+				require.Empty(t, f.get("b").Annotations[util.RouterLBRuleVipsAnnotation])
+			}
 			if replacement != nil {
 				require.Equal(t, replacement, f.get("b"))
 				require.Equal(t, []string{previous}, f.addresses.Reservations(serviceOwnerOf(replacement).claimKey())["old-pool"])

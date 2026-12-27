@@ -370,7 +370,7 @@ func (c *Controller) reserveServiceAddresses(ctx context.Context, svc *corev1.Se
 	return err
 }
 
-// A deletion tombstone can predate a grant, a move or a shared handoff.
+// A departure event can predate a grant, a move or a shared handoff.
 // Prefer the actual reservations of the departing UID. Work on a private
 // copy so a retry always starts from the original watch event.
 func (rel ovnLbSvcRelease) withReservations(networks []*netv1.ExternalNetwork, held map[string][]string) *ovnLbSvcRelease {
