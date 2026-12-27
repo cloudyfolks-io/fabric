@@ -41,11 +41,11 @@ type refusing struct {
 	address atomic.Value
 }
 
-func (r *refusing) Apply(ctx context.Context, o netapi.Owner, nats []netapi.NAT, lbs []netapi.LB) error {
-	if slices.ContainsFunc(nats, func(n netapi.NAT) bool { return n.ExternalIP == r.address.Load() }) {
+func (r *refusing) ApplyNATs(ctx context.Context, o netapi.Owner, plan netapi.NATPlan) error {
+	if slices.ContainsFunc(plan.Wanted, func(n netapi.NAT) bool { return n.ExternalIP == r.address.Load() }) {
 		return &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: "taken"}
 	}
-	return r.Programmer.Apply(ctx, o, nats, lbs)
+	return r.Programmer.ApplyNATs(ctx, o, plan)
 }
 
 func newWorld(t *testing.T) *world {

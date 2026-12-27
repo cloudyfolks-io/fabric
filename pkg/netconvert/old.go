@@ -31,6 +31,10 @@ type oldEip struct {
 		MacAddress     string `json:"macAddress"`
 		Type           string `json:"type"`
 	} `json:"spec"`
+	Status struct {
+		V4Ip string `json:"v4Ip"`
+		V6Ip string `json:"v6Ip"`
+	} `json:"status"`
 }
 
 type oldFip struct {
@@ -45,8 +49,12 @@ type oldFip struct {
 		Type   string `json:"type"`
 	} `json:"spec"`
 	Status struct {
-		Vpc  string `json:"vpc"`
-		V4Ip string `json:"v4Ip"`
+		Ready bool   `json:"ready"`
+		Vpc   string `json:"vpc"`
+		V4Ip  string `json:"v4Ip"`
+		V6Ip  string `json:"v6Ip"`
+		V4Eip string `json:"v4Eip"`
+		V6Eip string `json:"v6Eip"`
 	} `json:"status"`
 }
 
@@ -61,7 +69,12 @@ type oldSnat struct {
 		V6IpCidr  string `json:"v6IpCidr"`
 	} `json:"spec"`
 	Status struct {
-		Vpc string `json:"vpc"`
+		Ready    bool   `json:"ready"`
+		Vpc      string `json:"vpc"`
+		V4Eip    string `json:"v4Eip"`
+		V6Eip    string `json:"v6Eip"`
+		V4IpCidr string `json:"v4IpCidr"`
+		V6IpCidr string `json:"v6IpCidr"`
 	} `json:"status"`
 }
 

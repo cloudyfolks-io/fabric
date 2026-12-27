@@ -190,17 +190,28 @@ func (c *change) mutate(note string, row model.Model, field any, mutator ovsdb.M
 }
 
 func (p *programmer) Apply(ctx context.Context, o netapi.Owner, nats []netapi.NAT, lbs []netapi.LB) error {
-	return p.apply(ctx, o, nats, lbs, nil)
+	return p.apply(ctx, o, netapi.NATPlan{Wanted: nats, DryRun: p.config().DryRun}, lbs)
 }
 
-func (p *programmer) MigrateSNAT(ctx context.Context, o netapi.Owner, wanted, legacy []netapi.NAT) error {
-	if o.Kind != "InternetGateway" {
-		return errors.New("only an InternetGateway can migrate SNAT rules")
+func (p *programmer) ApplyNATs(ctx context.Context, o netapi.Owner, plan netapi.NATPlan) error {
+	var expected string
+	switch o.Kind {
+	case "InternetGateway":
+		expected = ovnnb.NATTypeSNAT
+	case "ElasticIP":
+		expected = ovnnb.NATTypeDNATAndSNAT
+	default:
+		return fmt.Errorf("invalid NAT owner %s", o.Value(netapi.WriterProgram))
 	}
-	return p.apply(ctx, o, wanted, nil, legacy)
+	for _, row := range plan.Legacy {
+		if row.Type != expected || row.Router == "" || row.ExternalIP == "" || row.LogicalIP == "" {
+			return fmt.Errorf("invalid legacy NAT for %s", o.Value(netapi.WriterProgram))
+		}
+	}
+	return p.apply(ctx, o, plan, nil)
 }
 
-func (p *programmer) apply(ctx context.Context, o netapi.Owner, nats []netapi.NAT, lbs []netapi.LB, legacy []netapi.NAT) error {
+func (p *programmer) apply(ctx context.Context, o netapi.Owner, plan netapi.NATPlan, lbs []netapi.LB) error {
 	if p.db == nil {
 		return errors.New("no northbound database")
 	}
@@ -211,7 +222,7 @@ func (p *programmer) apply(ctx context.Context, o netapi.Owner, nats []netapi.NA
 		return err
 	}
 	c := &change{db: p.db}
-	if err := p.planNATs(c, s, o, nats, legacy); err != nil {
+	if err := p.planNATs(c, s, o, plan.Wanted, plan.Legacy); err != nil {
 		return err
 	}
 	if err := planLBs(c, s, o, lbs); err != nil {
@@ -223,7 +234,7 @@ func (p *programmer) apply(ctx context.Context, o netapi.Owner, nats []netapi.NA
 	if len(c.ops) == 0 {
 		return nil
 	}
-	if p.config().DryRun {
+	if plan.DryRun {
 		for _, note := range c.notes {
 			klog.Infof("dry run: %s: would %s", o.Value(netapi.WriterProgram), note)
 		}
@@ -261,7 +272,7 @@ func conflict(format string, args ...any) error {
 // findNAT returns the row of the router that becomes the wanted NAT: the one that has its
 // type and both addresses, or for dnat_and_snat an own row of the external address that
 // nothing wants as it is.
-func findNAT(s *state, router *ovnnb.LogicalRouter, o netapi.Owner, want netapi.NAT, wanted []netapi.NAT, taken map[string]bool) (*ovnnb.NAT, error) {
+func findNAT(s *state, router *ovnnb.LogicalRouter, o netapi.Owner, want netapi.NAT, wanted, legacy []netapi.NAT, taken map[string]bool) (*ovnnb.NAT, error) {
 	var exact, retarget *ovnnb.NAT
 	var other error
 	for _, uuid := range router.Nat {
@@ -269,7 +280,7 @@ func findNAT(s *state, router *ovnnb.LogicalRouter, o netapi.Owner, want netapi.
 		if !ok || taken[uuid] || row.Type != want.Type || canonical(row.ExternalIP) != canonical(want.ExternalIP) {
 			continue
 		}
-		mine := ownedBy(row.ExternalIDs, o)
+		mine := ownedBy(row.ExternalIDs, o) || legacyNAT(router.Name, row, legacy)
 		free := !netapi.Owned(row.ExternalIDs)
 		same := canonical(row.LogicalIP) == canonical(want.LogicalIP)
 		switch {
@@ -319,8 +330,8 @@ func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Ow
 // A legacy rule may be wider than every range of the new Network. The
 // converter captured the original tuple before the old kinds went away.
 // The same address or a covering prefix alone is never enough to adopt it.
-func legacySNAT(router string, row ovnnb.NAT, legacy []netapi.NAT) bool {
-	if len(legacy) == 0 || row.Type != ovnnb.NATTypeSNAT || netapi.Owned(row.ExternalIDs) {
+func legacyNAT(router string, row ovnnb.NAT, legacy []netapi.NAT) bool {
+	if len(legacy) == 0 || netapi.Owned(row.ExternalIDs) {
 		return false
 	}
 	return slices.ContainsFunc(legacy, func(old netapi.NAT) bool {
@@ -345,7 +356,7 @@ func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted, legac
 		if err != nil {
 			return fmt.Errorf("gateway port of router %s to %s: %w", want.Router, want.ExternalNetwork, err)
 		}
-		row, err := findNAT(s, router, o, want, wanted, taken)
+		row, err := findNAT(s, router, o, want, wanted, legacy, taken)
 		if err != nil {
 			return err
 		}
@@ -372,7 +383,7 @@ func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted, legac
 	for i := range s.routers {
 		router := &s.routers[i]
 		for _, uuid := range router.Nat {
-			if row, ok := s.nats[uuid]; ok && !taken[uuid] && (ownedBy(row.ExternalIDs, o) || legacySNAT(router.Name, row, legacy)) {
+			if row, ok := s.nats[uuid]; ok && !taken[uuid] && (ownedBy(row.ExternalIDs, o) || legacyNAT(router.Name, row, legacy)) {
 				c.mutate(fmt.Sprintf("remove %s NAT of %s for %s from router %s", row.Type, row.ExternalIP, row.LogicalIP, router.Name),
 					router, &router.Nat, ovsdb.MutateOperationDelete, []string{uuid})
 			}

@@ -15,8 +15,9 @@ import (
 
 func TestSubnetWaitsForAnAcceptedRange(t *testing.T) {
 	n := netapitest.Network("tenant", "n", "10.0.0.0/16", "10.1.0.0/16")
-	n.Status.AcceptedCIDRs = []string{"10.0.0.0/16"}
 	s := netapitest.Subnet("tenant", "s", "n", "10.1.1.0/24")
+	require.Equal(t, "10.1.1.0/24", outside(s, n))
+	n.Status.AcceptedCIDRs = []string{"10.0.0.0/16"}
 	require.Equal(t, "10.1.1.0/24", outside(s, n))
 	n.Status.AcceptedCIDRs = n.Spec.CIDRs
 	require.Empty(t, outside(s, n))

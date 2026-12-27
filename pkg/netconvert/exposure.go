@@ -80,17 +80,45 @@ func peersOf(spec netv1.SecurityGroupSpec) []netv1.Peer {
 
 func (c *converter) fips() (map[string][]oldFip, error) {
 	fips, err := decode[oldFip](c.dump, fabricv1.SchemeGroupVersion.Group, "OvnFip")
+	if err != nil {
+		return nil, err
+	}
+	records, err := decode[oldVip](c.dump, fabricv1.SchemeGroupVersion.Group, "Vip")
+	if err != nil {
+		return nil, err
+	}
+	vips := make(map[string]oldVip, len(records))
+	for _, vip := range records {
+		vips[vip.Name] = vip
+	}
 	out := map[string][]oldFip{}
 	for _, fip := range fips {
-		if fip.Spec.Vpc == "" {
-			fip.Spec.Vpc = fip.Status.Vpc
-		}
-		if fip.Spec.V4Ip == "" {
-			fip.Spec.V4Ip = fip.Status.V4Ip
+		spec := &fip.Spec
+		// When ipName was set the engine took both the address and the
+		// router from that record, even if explicit fields were present.
+		if name := spec.IPName; name != "" {
+			var subnet string
+			spec.Vpc, spec.V4Ip, spec.V6Ip = "", "", ""
+			if spec.IPType == util.Vip {
+				vip := vips[name]
+				subnet, spec.V4Ip, spec.V6Ip = vip.Spec.Subnet, vip.Status.V4ip, vip.Status.V6ip
+			} else if ip := c.ips[name]; ip != nil {
+				subnet, spec.V4Ip, spec.V6Ip = ip.Spec.Subnet, ip.Spec.V4IPAddress, ip.Spec.V6IPAddress
+			}
+			if record := c.subnets[subnet]; record != nil {
+				spec.Vpc = record.Spec.Vpc
+			}
+		} else if fip.Status.V4Eip != "" && fip.Status.Vpc != "" && fip.Status.V4Ip != "" {
+			if spec.Vpc == "" {
+				spec.Vpc = fip.Status.Vpc
+			}
+			if spec.V4Ip == "" {
+				spec.V4Ip = fip.Status.V4Ip
+			}
 		}
 		out[fip.Spec.OvnEip] = append(out[fip.Spec.OvnEip], fip)
 	}
-	return out, err
+	return out, nil
 }
 
 func (c *converter) balancers() ([]oldBalancer, error) {
@@ -174,15 +202,21 @@ func (c *converter) elasticIPs() error {
 		}
 		external := c.external[eip.Spec.ExternalSubnet]
 		spec := netv1.ElasticIPSpec{ExternalNetworkRef: &netv1.LocalRef{Name: external.Name}, Address: eip.Spec.V4Ip}
-		if len(fips[name]) > 1 {
-			c.block(object, "two floating IPs use it")
-		}
-		for _, fip := range fips[name] {
-			spec.Target = c.target(fip, namespace)
-		}
 		out := &netv1.ElasticIP{ObjectMeta: publicMeta(namespace, name, eip), Spec: spec}
 		out.Status.Addresses = []string{eip.Spec.V4Ip}
 		out.Status.ExternalNetwork = external.Name
+		switch len(fips[name]) {
+		case 0:
+		case 1:
+			fip := fips[name][0]
+			if target := c.target(fip, namespace); target != nil {
+				out.Spec.Target = target
+				out.Finalizers = []string{netv1.Finalizer}
+				out.Status.LegacyFIP = &netv1.LegacyFIP{Router: fip.Spec.Vpc, ExternalIP: eip.Spec.V4Ip, LogicalIP: fip.Spec.V4Ip}
+			}
+		default:
+			c.block(object, "two floating IPs use it")
+		}
 		c.elastic[name] = out
 		c.emit("ElasticIP", out)
 	}
@@ -203,9 +237,25 @@ func (c *converter) target(fip oldFip, namespace string) *netv1.WorkloadRef {
 		c.block(object, "a distributed floating IP cannot be expressed")
 		return nil
 	}
+	eip, status := c.eips[fip.Spec.OvnEip], fip.Status
 	address, err := netip.ParseAddr(fip.Spec.V4Ip)
-	if err != nil {
-		c.block(object, "it has no IPv4 address")
+	if err != nil || !address.Is4() || fip.Spec.Vpc == "" {
+		c.block(object, "the floating IP has no resolved IPv4 address and router")
+		return nil
+	}
+	if external, err := netip.ParseAddr(eip.Spec.V4Ip); err != nil || !external.Is4() ||
+		eip.Status.V4Ip != "" && eip.Status.V4Ip != eip.Spec.V4Ip {
+		c.block(object, "the OvnEip IPv4 address is missing or disagrees with its status")
+		return nil
+	}
+	if status.Ready && (status.Vpc == "" || status.V4Ip == "" || status.V4Eip == "") ||
+		status.Vpc != "" && status.Vpc != fip.Spec.Vpc || status.V4Ip != "" && status.V4Ip != fip.Spec.V4Ip ||
+		status.V4Eip != "" && status.V4Eip != eip.Spec.V4Ip {
+		c.block(object, "the floating IP status is incomplete or disagrees with its router or addresses")
+		return nil
+	}
+	if (fip.Spec.V6Ip != "" || status.V6Ip != "") && (eip.Spec.V6Ip != "" || eip.Status.V6Ip != "" || status.V6Eip != "") {
+		c.block(object, "a floating IPv6 address cannot be expressed")
 		return nil
 	}
 	record, ok := c.subnetOf(fip.Spec.Vpc, address)
@@ -242,21 +292,33 @@ func (c *converter) internetGateways() error {
 	if err != nil {
 		return err
 	}
-	byEip := map[string][]oldSnat{}
+	byEip := map[string][]snatRule{}
 	addresses := map[string]int{}
+	invalid := map[string]bool{}
 	for _, rule := range rules {
-		if eip := c.eips[rule.Spec.OvnEip]; eip == nil {
-			c.block(ref("OvnSnatRule", rule.Name), "its OvnEip is not in the dump")
-		} else if !c.isShared(eip.Spec.ExternalSubnet) {
-			if len(byEip[eip.Name]) == 0 {
-				addresses[rule.Spec.Vpc]++
-			}
-			byEip[eip.Name] = append(byEip[eip.Name], rule)
+		eip := c.eips[rule.Spec.OvnEip]
+		if eip == nil {
+			c.block(ref("OvnSnatRule", rule.Name), "%s", rule.problem)
+			continue
 		}
+		if rule.problem != "" {
+			c.block(ref("OvnEip", eip.Name)+" snat", "OvnSnatRule %s: %s", rule.Name, rule.problem)
+			invalid[eip.Name] = true
+		}
+		if c.isShared(eip.Spec.ExternalSubnet) {
+			continue
+		}
+		if len(byEip[eip.Name]) == 0 {
+			addresses[rule.Spec.Vpc]++
+		}
+		byEip[eip.Name] = append(byEip[eip.Name], rule)
 	}
 	whole := map[string]string{}
 	owners := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(byEip)) {
+		if invalid[name] {
+			continue
+		}
 		object := ref("OvnEip", name) + " snat"
 		elastic := c.elastic[name]
 		if elastic == nil {
@@ -265,7 +327,7 @@ func (c *converter) internetGateways() error {
 		}
 		vpc := byEip[name][0].Spec.Vpc
 		network := c.networks[vpc]
-		if network == nil || slices.ContainsFunc(byEip[name], func(r oldSnat) bool { return r.Spec.Vpc != vpc }) {
+		if network == nil || slices.ContainsFunc(byEip[name], func(r snatRule) bool { return r.Spec.Vpc != vpc }) {
 			c.block(object, "its SNAT rules are not those of one converted Network")
 			continue
 		}
@@ -283,35 +345,19 @@ func (c *converter) internetGateways() error {
 		var legacy []string
 		ok := true
 		for _, rule := range byEip[name] {
-			switch {
-			case rule.Spec.IPName != "" || rule.Spec.V6IpCidr != "":
-				c.block(object, "SNAT of one workload or of IPv6 cannot be expressed")
-				ok = false
-			case rule.Spec.VpcSubnet != "":
-				record := c.subnets[rule.Spec.VpcSubnet]
-				if record == nil || record.Spec.Vpc != vpc {
-					c.block(object, "the SNAT Subnet %s is missing from %s", rule.Spec.VpcSubnet, vpc)
-					ok = false
-					continue
-				}
-				for _, prefix := range prefixes(record.Spec.CIDRBlock) {
-					if prefix.Addr().Is4() {
-						legacy = append(legacy, prefix.String())
-					}
-				}
+			legacy = append(legacy, rule.source.String())
+			if rule.Spec.VpcSubnet != "" {
 				subnets = append(subnets, rule.Spec.VpcSubnet)
-			default:
-				source := prefixes(rule.Spec.V4IpCidr)
-				if len(source) != 1 || !source[0].Addr().Is4() || slices.ContainsFunc(c.subnetsOf(vpc), func(s *fabricv1.Subnet) bool {
-					return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return p != source[0] && contains(p, source[0]) })
-				}) {
-					c.block(object, "SNAT of a part of a subnet cannot be expressed")
-					ok = false
-					continue
-				}
-				sources = append(sources, source[0])
-				legacy = append(legacy, source[0].String())
+				continue
 			}
+			if slices.ContainsFunc(c.subnetsOf(vpc), func(s *fabricv1.Subnet) bool {
+				return slices.ContainsFunc(prefixes(s.Spec.CIDRBlock), func(p netip.Prefix) bool { return p != rule.source && contains(p, rule.source) })
+			}) {
+				c.block(object, "SNAT of a part of a subnet cannot be expressed")
+				ok = false
+				continue
+			}
+			sources = append(sources, rule.source)
 		}
 		if !ok {
 			continue
@@ -324,7 +370,8 @@ func (c *converter) internetGateways() error {
 				}
 			}
 			slices.Sort(subnets)
-			for _, record := range slices.Compact(subnets) {
+			subnets = slices.Compact(subnets)
+			for _, record := range subnets {
 				subnet := c.subnetObjectsBy[record]
 				if subnet == nil {
 					c.block(object, "the Subnet %s is not converted", record)
@@ -338,11 +385,14 @@ func (c *converter) internetGateways() error {
 					c.block(object, "the Subnet %s already has the gateway %s", record, owner)
 					continue
 				}
-				owners[record] = name
 				spec.SubnetRefs = append(spec.SubnetRefs, netv1.LocalRef{Name: subnet.Name})
 			}
-			if len(spec.SubnetRefs) == 0 {
+			// A partial gateway would still retire every saved source.
+			if len(spec.SubnetRefs) == 0 || len(spec.SubnetRefs) != len(subnets) {
 				continue
+			}
+			for _, record := range subnets {
+				owners[record] = name
 			}
 		}
 		if len(spec.SubnetRefs) == 0 {
@@ -350,12 +400,7 @@ func (c *converter) internetGateways() error {
 				c.block(object, "the whole Network %s already has the gateway %s", vpc, owner)
 				continue
 			}
-			covered := slices.Clone(sources)
-			for _, record := range subnets {
-				if s := c.subnets[record]; s != nil {
-					covered = append(covered, prefixes(s.Spec.CIDRBlock)...)
-				}
-			}
+			covered := prefixes(legacy...)
 			if missing := c.uncoveredSpokes(vpc, covered); len(missing) != 0 {
 				c.block(object, "the gateway would translate spoke addresses %s that its SNAT rules do not cover", strings.Join(missing, ", "))
 				continue
@@ -370,10 +415,8 @@ func (c *converter) internetGateways() error {
 		// Network ranges can be narrower than the old rules. Preserve the
 		// exact tuples for takeover, including a deletion before first sync.
 		slices.Sort(legacy)
-		if len(legacy) != 0 {
-			out.Finalizers = []string{netv1.Finalizer}
-			out.Status.LegacySNAT = &netv1.LegacySNAT{Router: vpc, Sources: slices.Compact(legacy)}
-		}
+		out.Finalizers = []string{netv1.Finalizer}
+		out.Status.LegacySNAT = &netv1.LegacySNAT{Router: vpc, Sources: slices.Compact(legacy)}
 		c.emit("InternetGateway", out)
 	}
 	return nil

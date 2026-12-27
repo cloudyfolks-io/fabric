@@ -1296,6 +1296,22 @@ spec:
                 x-kubernetes-list-type: map
               externalNetwork:
                 type: string
+              legacyFIP:
+                description: |-
+                  The floating IP to adopt or retire on the first live reconciliation.
+                  Only the converter records this tuple, before the old controller stops owning it.
+                properties:
+                  externalIP:
+                    type: string
+                  logicalIP:
+                    type: string
+                  router:
+                    type: string
+                required:
+                - externalIP
+                - logicalIP
+                - router
+                type: object
               observedGeneration:
                 description: The generation of the spec that the status reports.
                 format: int64

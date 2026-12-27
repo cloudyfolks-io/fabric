@@ -16,6 +16,8 @@ const steps = `
 1. Back up etcd and the OVN northbound database. Use the data of the destination
    fabric-network-config ConfigMap with the plan command's -config option.
    Generate a new plan if either the configuration or the export changed.
+   Keep the applied plan with the backups. After takeover the controller clears
+   status.legacySNAT on InternetGateways and status.legacyFIP on ElasticIPs.
 2. Stop the old fabric-controller: scale its Deployment to 0. Nothing moves the network
    from here on. Running workloads keep their connections.
 3. Upgrade the CRDs. Keep the CRDs of the old kinds and their objects: check that the
@@ -29,7 +31,11 @@ const steps = `
    deletion or replacement of a row, route or record. The controller
    announces LoadBalancer rows that it would add, as expected: the old rows are shared
    and a public LoadBalancer has its own. Review any planned policy changes.
-   The dry run names the changed fields. Inspect the rows once writes begin.
+   The dry run names the changed fields. Check each proposed SNAT retirement
+   against the saved InternetGateway and the northbound backup. For floating
+   IPs compare the router, external address and internal address in the
+   saved ElasticIP with the dnat_and_snat row. Stop on any discrepancy.
+   Inspect the rows once writes begin.
 7. Remove dry-run from the ConfigMap. Check that pods keep their addresses, that
    floating IPs answer, that pods leave with their public address and that balancers
    answer. On a hub, verify the priority 31400 drops between peering ports.
@@ -49,14 +55,37 @@ const steps = `
 Until step 10, scale the new fabric-controller to 0. Check the hub routes and
 priority 31400 policies against the pre-move backup before starting the old
 controller. Restore changed routes and their protections together with traffic
-stopped. Never remove the drops while transit routes remain. The old controller reads the old
-objects, which this conversion does not change, and the records. The new controller adds
+stopped. Never remove the drops while transit routes remain.
+
+With both controllers stopped, check the SNAT rows on each router against the
+saved plan and the pre-move northbound backup. For each InternetGateway use
+status.legacySNAT.router, each source in status.legacySNAT.sources and the
+external IP in status.address. Restore only missing SNAT rows confirmed by
+those exact tuples and the backup, including broad rules retired during
+takeover. Restore their original gateway ports and router attachments.
+For each converted floating IP, check status.legacyFIP.router,
+status.legacyFIP.externalIP and status.legacyFIP.logicalIP in the saved plan.
+Restore the matching dnat_and_snat row and its original port settings from
+the backup if missing or changed. Leave all other NAT rows alone.
+If the records conflict, keep traffic stopped and
+resolve the discrepancy before restarting the old controller.
+
+For a Ready OvnSnatRule the old controller only updates the gateway port of
+an existing row. Restarting it will not recreate a missing SNAT row. After
+starting the old controller, verify egress with new connections from each
+affected Subnet and spoke. Check the public source address against the saved
+plan and test inbound connections to the restored floating IPs before
+resuming normal traffic.
+
+The old controller reads the old objects, which this conversion does not
+change, and the records. The new controller adds
 its labels to the records it takes over. The SecurityGroup records keep their rules, so the
 old controller has the rules of the day of the move: a rule changed since then is lost. It
-rewrites the ACLs of a group at the next change of its record. Rows that the new controller
-added stay:
-remove the LoadBalancer rows whose name starts with ` + "`netapi/`" + ` when their balancer
-misbehaves. After step 10 there is no way back but the backups.
+rewrites the ACLs of a group at the next change of its record. Leave the other
+rows in place. If a balancer misbehaves, check the LoadBalancer rows whose
+names start with ` + "`netapi/`" + ` against the backup.
+
+After step 10 there is no way back but the backups.
 `
 
 // Runbook is the order of the move with what this plan leaves to a person.

@@ -62,13 +62,9 @@ func gateways(s *netv1.Subnet, prefixes []netip.Prefix) []netip.Addr {
 }
 
 func outside(s *netv1.Subnet, network *netv1.Network) string {
-	// A converted router may not have published its first status yet. Once
-	// it has, wait for the router to admit any additional range.
-	cidrs := network.Status.AcceptedCIDRs
-	if len(cidrs) == 0 {
-		cidrs = network.Spec.CIDRs
-	}
-	outer := parsePrefixes(cidrs)
+	// A requested range must pass the router's checks before a child can use it.
+	// The converter seeds these ranges for routers that are already live.
+	outer := parsePrefixes(network.Status.AcceptedCIDRs)
 	for _, cidr := range parsePrefixes(s.Spec.CIDRs) {
 		if !slices.ContainsFunc(outer, func(o netip.Prefix) bool { return o.Bits() <= cidr.Bits() && o.Contains(cidr.Addr()) }) {
 			return cidr.String()

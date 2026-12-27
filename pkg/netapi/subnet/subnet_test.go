@@ -123,6 +123,7 @@ func (h *harness) network(t *testing.T, namespace, name string, cidrs ...string)
 	n := netapitest.Network(namespace, name, cidrs...)
 	h.Create(t, n)
 	n.Status.OVNName = netv1.NetworkRecordName(namespace, name)
+	n.Status.AcceptedCIDRs = cidrs
 	require.NoError(t, h.Client.Status().Update(context.Background(), n))
 	return n
 }

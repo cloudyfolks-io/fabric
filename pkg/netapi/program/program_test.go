@@ -202,9 +202,9 @@ func TestApplyAdoptsTheRowsOfTheEngine(t *testing.T) {
 func TestMigrateSNATRequiresTheExactUnownedTuple(t *testing.T) {
 	legacy := []netapi.NAT{snat("10.0.0.0/8")}
 	row := ovnnb.NAT{Type: ovnnb.NATTypeSNAT, ExternalIP: legacy[0].ExternalIP, LogicalIP: legacy[0].LogicalIP}
-	require.True(t, legacySNAT(router, row, legacy))
-	require.False(t, legacySNAT("another", row, legacy))
-	require.False(t, legacySNAT(router, row, nil))
+	require.True(t, legacyNAT(router, row, legacy))
+	require.False(t, legacyNAT("another", row, legacy))
+	require.False(t, legacyNAT(router, row, nil))
 	for _, change := range []func(*ovnnb.NAT){
 		func(r *ovnnb.NAT) { r.Type = ovnnb.NATTypeDNATAndSNAT },
 		func(r *ovnnb.NAT) { r.ExternalIP = "203.0.113.5" },
@@ -214,7 +214,7 @@ func TestMigrateSNATRequiresTheExactUnownedTuple(t *testing.T) {
 	} {
 		other := row
 		change(&other)
-		require.False(t, legacySNAT(router, other, legacy), "%+v", other)
+		require.False(t, legacyNAT(router, other, legacy), "%+v", other)
 	}
 }
 
@@ -229,10 +229,10 @@ func TestMigrateSNATRetriesWithoutReplacingAdoptedRules(t *testing.T) {
 	before := read(t, nb)
 	bad := exact
 	bad.Router = "missing"
-	require.Error(t, p.MigrateSNAT(ctx, g, []netapi.NAT{exact, bad}, legacy))
+	require.Error(t, p.ApplyNATs(ctx, g, netapi.NATPlan{Wanted: []netapi.NAT{exact, bad}, Legacy: legacy}))
 	require.Equal(t, before, read(t, nb))
 	for range 2 {
-		require.NoError(t, p.MigrateSNAT(ctx, g, []netapi.NAT{exact}, legacy))
+		require.NoError(t, p.ApplyNATs(ctx, g, netapi.NATPlan{Wanted: []netapi.NAT{exact}, Legacy: legacy}))
 		after := read(t, nb)
 		require.Len(t, after.nats, 1)
 		require.Equal(t, before.nats[1].UUID, after.nats[0].UUID)
@@ -240,6 +240,50 @@ func TestMigrateSNATRetriesWithoutReplacingAdoptedRules(t *testing.T) {
 	}
 	require.NoError(t, p.Remove(ctx, g))
 	require.Empty(t, read(t, nb).nats)
+}
+
+func TestNATPlanKeepsItsModeAcrossConfigReloads(t *testing.T) {
+	p, nb, f := newProgrammer(t)
+	old, next := fip("10.0.0.6"), fip("10.0.0.7")
+	require.NoError(t, nb.AddNat(router, old.Type, old.ExternalIP, old.LogicalIP, "", "", "", nil))
+	before := read(t, nb)
+	plan := netapi.NATPlan{Legacy: []netapi.NAT{old}, Wanted: []netapi.NAT{next}, DryRun: true}
+	require.NoError(t, p.ApplyNATs(ctx, eip, plan))
+	require.Equal(t, before, read(t, nb))
+	cfg := netapi.DefaultConfig()
+	cfg.DryRun = true
+	f.SetConfig(cfg)
+	plan.DryRun = false
+	require.Error(t, p.ApplyNATs(ctx, lbo, plan))
+	require.Equal(t, before, read(t, nb))
+	for range 2 {
+		require.NoError(t, p.ApplyNATs(ctx, eip, plan))
+		rows := read(t, nb).nats
+		require.Len(t, rows, 1)
+		require.Equal(t, before.nats[0].UUID, rows[0].UUID)
+		require.Equal(t, next.LogicalIP, rows[0].LogicalIP)
+		require.Equal(t, eip.Value(netapi.WriterProgram), rows[0].ExternalIDs[netapi.OwnerKey])
+	}
+}
+
+func TestMigratingFloatingIPLeavesOtherOwnersAndWrongTuplesAlone(t *testing.T) {
+	p, nb, _ := newProgrammer(t)
+	old := fip("10.0.0.6")
+	other := netapi.Owner{Kind: "ElasticIP", Namespace: "b", Name: "foreign", UID: "other"}
+	require.NoError(t, p.Apply(ctx, other, []netapi.NAT{old}, nil))
+	plan := netapi.NATPlan{Legacy: []netapi.NAT{old}}
+	before := read(t, nb)
+	require.NoError(t, p.ApplyNATs(ctx, eip, plan))
+	require.Equal(t, before, read(t, nb))
+	plan.Wanted = []netapi.NAT{fip("10.0.0.7")}
+	require.Error(t, p.ApplyNATs(ctx, eip, plan))
+	require.Equal(t, before, read(t, nb))
+	require.NoError(t, p.Remove(ctx, other))
+	require.NoError(t, nb.AddNat(router, old.Type, old.ExternalIP, "10.0.0.9", "", "", "", nil))
+	before = read(t, nb)
+	plan.Wanted = nil
+	require.NoError(t, p.ApplyNATs(ctx, eip, plan))
+	require.Equal(t, before, read(t, nb))
 }
 
 func TestApplyInDryRunWritesNothing(t *testing.T) {

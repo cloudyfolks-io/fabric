@@ -19,17 +19,89 @@ import (
 // maxCIDRs is the number of ranges a Network takes.
 const maxCIDRs = 8
 
-func (c *converter) snatRules() ([]oldSnat, error) {
-	rules, err := decode[oldSnat](c.dump, fabricv1.SchemeGroupVersion.Group, "OvnSnatRule")
-	for i := range rules {
-		if rules[i].Spec.Vpc == "" {
-			rules[i].Spec.Vpc = rules[i].Status.Vpc
-		}
-		if subnet := c.subnets[rules[i].Spec.VpcSubnet]; rules[i].Spec.Vpc == "" && subnet != nil {
-			rules[i].Spec.Vpc = subnet.Spec.Vpc
-		}
+type snatRule struct {
+	*oldSnat
+	source  netip.Prefix
+	problem string
+}
+
+// Several steps read the same rules. Only internetGateways reports problems,
+// so it can withhold the entire gateway if any of its tuples is uncertain.
+func (c *converter) snatRules() ([]snatRule, error) {
+	records, err := decode[oldSnat](c.dump, fabricv1.SchemeGroupVersion.Group, "OvnSnatRule")
+	if err != nil {
+		return nil, err
 	}
-	return rules, err
+	rules := make([]snatRule, len(records))
+	for i := range records {
+		source, problem := c.snatSource(&records[i])
+		rules[i] = snatRule{oldSnat: &records[i], source: source, problem: problem}
+	}
+	return rules, nil
+}
+
+// The old controller consulted the Subnet (including its Vpc) only in the
+// absence of an explicit IPv4 source. Keep a Subnet name only in that case.
+func (c *converter) snatSource(rule *oldSnat) (netip.Prefix, string) {
+	spec, status := &rule.Spec, rule.Status
+	eip := c.eips[spec.OvnEip]
+	if eip == nil {
+		return netip.Prefix{}, "its OvnEip is not in the dump"
+	}
+	if spec.IPName != "" && spec.VpcSubnet != "" {
+		return netip.Prefix{}, "spec.ipName and spec.vpcSubnet cannot both be set"
+	}
+	// Only a complete saved tuple can supply a missing router or source.
+	observed := status.Vpc != "" && status.V4IpCidr != "" && status.V4Eip != ""
+	if status.Ready && !observed {
+		return netip.Prefix{}, "the Ready SNAT has an incomplete IPv4 status"
+	}
+	var subnetV6 string
+	switch {
+	case spec.V4IpCidr != "":
+		spec.VpcSubnet, spec.IPName = "", ""
+	case spec.IPName != "":
+		return netip.Prefix{}, "SNAT of one workload cannot be expressed"
+	case spec.VpcSubnet != "":
+		subnet := c.subnets[spec.VpcSubnet]
+		if subnet == nil || subnet.Spec.Vpc == "" || spec.Vpc != "" && spec.Vpc != subnet.Spec.Vpc {
+			return netip.Prefix{}, "the SNAT Subnet " + spec.VpcSubnet + " is missing or belongs to another Vpc"
+		}
+		spec.Vpc = subnet.Spec.Vpc
+		spec.V4IpCidr, subnetV6 = util.SplitStringIP(subnet.Spec.CIDRBlock)
+	case observed:
+		spec.V4IpCidr = status.V4IpCidr
+	}
+	if observed && spec.Vpc == "" {
+		spec.Vpc = status.Vpc
+	}
+	hasV6Address := eip.Spec.V6Ip != "" || eip.Status.V6Ip != "" || status.V6Eip != ""
+	if spec.V6IpCidr != "" || (subnetV6 != "" || status.V6IpCidr != "") && hasV6Address {
+		return netip.Prefix{}, "SNAT of IPv6 cannot be expressed"
+	}
+	if spec.Vpc == "" || spec.V4IpCidr == "" {
+		return netip.Prefix{}, "the SNAT router or IPv4 source is missing and its status is incomplete"
+	}
+	if status.Vpc != "" && status.Vpc != spec.Vpc {
+		return netip.Prefix{}, "status.vpc " + status.Vpc + " disagrees with the SNAT router " + spec.Vpc
+	}
+	// The controller recorded the tuple before creating the row, even when
+	// it never became Ready. Do not mask host bits or discard malformed parts.
+	source, err := netip.ParsePrefix(spec.V4IpCidr)
+	if err != nil || !source.Addr().Is4() || source != source.Masked() {
+		return netip.Prefix{}, "the SNAT source must be one IPv4 CIDR with no host bits"
+	}
+	if status.V4IpCidr != "" && status.V4IpCidr != source.String() {
+		return netip.Prefix{}, "status.v4IpCidr " + status.V4IpCidr + " disagrees with the SNAT source " + source.String()
+	}
+	if address, err := netip.ParseAddr(eip.Spec.V4Ip); err != nil || !address.Is4() ||
+		eip.Status.V4Ip != "" && eip.Status.V4Ip != eip.Spec.V4Ip {
+		return netip.Prefix{}, "the OvnEip IPv4 address is missing or disagrees with its status"
+	}
+	if status.V4Eip != "" && status.V4Eip != eip.Spec.V4Ip {
+		return netip.Prefix{}, "status.v4Eip " + status.V4Eip + " disagrees with the OvnEip address " + eip.Spec.V4Ip
+	}
+	return source, ""
 }
 
 func (c *converter) isShared(subnet string) bool {
@@ -45,7 +117,7 @@ func (c *converter) identities() error {
 	}
 	for _, rule := range rules {
 		eip := c.eips[rule.Spec.OvnEip]
-		if eip == nil || !c.isShared(eip.Spec.ExternalSubnet) || rule.Spec.Vpc == "" {
+		if rule.problem != "" || !c.isShared(eip.Spec.ExternalSubnet) {
 			continue
 		}
 		vpc, external := rule.Spec.Vpc, eip.Spec.ExternalSubnet
@@ -244,14 +316,14 @@ func (c *converter) whole(vpc string, sources []netip.Prefix, multiple bool) boo
 }
 
 // sources are the ranges that the public SNAT rules of a Vpc translate.
-func (c *converter) sources(rules []oldSnat, vpc string) []netip.Prefix {
+func (c *converter) sources(rules []snatRule, vpc string) []netip.Prefix {
 	var out []netip.Prefix
 	for _, rule := range rules {
 		eip := c.eips[rule.Spec.OvnEip]
-		if rule.Spec.Vpc != vpc || eip == nil || c.isShared(eip.Spec.ExternalSubnet) || rule.Spec.VpcSubnet != "" {
+		if rule.problem != "" || rule.Spec.Vpc != vpc || c.isShared(eip.Spec.ExternalSubnet) || rule.Spec.VpcSubnet != "" {
 			continue
 		}
-		out = append(out, prefixes(rule.Spec.V4IpCidr)...)
+		out = append(out, rule.source)
 	}
 	return out
 }
@@ -259,17 +331,17 @@ func (c *converter) sources(rules []oldSnat, vpc string) []netip.Prefix {
 // A shared services gateway translates private ranges independently of the
 // Network's CIDRs. On a router with no Subnets, those rules are only candidates
 // for the required initial range. Never reserve a platform plane with one.
-func (c *converter) emptyRanges(name string, rules []oldSnat, policy rangepolicy.Policy) []netip.Prefix {
+func (c *converter) emptyRanges(name string, rules []snatRule, policy rangepolicy.Policy) []netip.Prefix {
 	var shared []netip.Prefix
 	for _, rule := range rules {
-		if rule.Spec.Vpc != name {
+		if rule.problem != "" || rule.Spec.Vpc != name {
 			continue
 		}
 		eip := c.eips[rule.Spec.OvnEip]
-		if eip == nil || !c.isShared(eip.Spec.ExternalSubnet) {
+		if !c.isShared(eip.Spec.ExternalSubnet) {
 			continue
 		}
-		shared = append(shared, prefixes(rule.Spec.V4IpCidr)...)
+		shared = append(shared, rule.source)
 	}
 	if public := c.sources(rules, name); len(public) != 0 {
 		return public
@@ -347,9 +419,11 @@ func (c *converter) networkObjects() error {
 			c.block(object, "it has %d ranges and a Network takes %d", len(cidrs), maxCIDRs)
 			continue
 		}
+		accepted := true
 		for _, prefix := range prefixes(cidrs...) {
 			if refusal := rangepolicy.Check(prefix, policy, nil); refusal != nil && !rangepolicy.MayRetain(c.cfg, prefix, live) {
 				c.block(object, "%s", refusal.Message)
+				accepted = false
 			}
 		}
 
@@ -357,6 +431,11 @@ func (c *converter) networkObjects() error {
 		spec := netv1.NetworkSpec{CIDRs: cidrs, StaticRoutes: c.staticRoutes(vpc, cidrs), InternetAccess: netv1.InternetAccessPrivate}
 		var status netv1.NetworkStatus
 		status.OVNName = name
+		// During the dry run the router controller cannot publish live status.
+		// Seed only the validated initial ranges, never a refused addition.
+		if accepted {
+			status.AcceptedCIDRs = slices.Clone(cidrs)
+		}
 		if d := vpc.Spec.DynamicRouting; d != nil && d.Enabled {
 			status.VRFID = int32(d.VrfID) // #nosec G115 -- a routing table id
 		}

@@ -214,6 +214,13 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 		if !isProblem(err) {
 			return err
 		}
+		// During conversion the Subnet and router controllers may not yet
+		// have adopted their records. Leave the original translation in
+		// place until its dependencies are ready or the target changes.
+		var wait waiting
+		if eip.Status.LegacyFIP != nil && eip.Generation == 1 && errors.As(err, &wait) {
+			return err
+		}
 		problem, nats, forwards = err, nil, forwarding{}
 	}
 	if router := cmp.Or(forwards.router, routerOf(nats)); router != "" {
@@ -229,8 +236,11 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 			return err
 		}
 	}
-	if err := r.deps.Program.Apply(ctx, owner, nats, nil); err != nil {
+	if err := r.writeNATs(ctx, eip, nats, dry); err != nil {
 		return err
+	}
+	if !dry {
+		eip.Status.LegacyFIP = nil
 	}
 	if !dry && len(forwards.rules) != 0 {
 		if err := r.applyForwards(owner, forwards, external); err != nil {
@@ -238,6 +248,16 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 		}
 	}
 	return problem
+}
+
+func (r *reconciler) writeNATs(ctx context.Context, eip *netv1.ElasticIP, wanted []netapi.NAT, dry bool) error {
+	plan := netapi.NATPlan{Wanted: wanted, DryRun: dry}
+	if old := eip.Status.LegacyFIP; old != nil {
+		plan.Legacy = []netapi.NAT{{
+			Router: old.Router, Type: ovnnb.NATTypeDNATAndSNAT, ExternalIP: old.ExternalIP, LogicalIP: old.LogicalIP,
+		}}
+	}
+	return r.deps.Program.ApplyNATs(ctx, ownerOf(eip), plan)
 }
 
 func routerOf(nats []netapi.NAT) string {
@@ -447,7 +467,7 @@ func (r *reconciler) finalize(ctx context.Context, eip *netv1.ElasticIP, dry boo
 		return wait(netv1.ReasonNotProgrammed, "dry run: the rows stay")
 	}
 	owner := ownerOf(eip)
-	if err := errors.Join(r.removeForwards(r.deps.NB, owner), r.deps.Program.Remove(ctx, owner)); err != nil {
+	if err := errors.Join(r.removeForwards(r.deps.NB, owner), r.writeNATs(ctx, eip, nil, false)); err != nil {
 		return ctrl.Result{}, err
 	}
 	if name := eip.Status.ExternalNetwork; name != "" {

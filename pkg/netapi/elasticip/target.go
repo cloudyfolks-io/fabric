@@ -249,6 +249,9 @@ func (r *reconciler) addressEndpoint(ctx context.Context, namespace string, ref 
 	if err != nil {
 		return nil, err
 	}
+	if record.Labels[netv1.LabelOwnerKind] == "" {
+		return nil, pending("the Subnet record %s has not been adopted yet", name)
+	}
 	if l := record.Labels; l[netv1.LabelOwnerKind] != "Subnet" || l[netv1.LabelOwnerNamespace] != namespace || l[netv1.LabelOwnerName] != ref.SubnetRef.Name {
 		return nil, refusal(netv1.ReasonNotPermitted, "the Subnet %s does not own the record %s", ref.SubnetRef.Name, name)
 	}

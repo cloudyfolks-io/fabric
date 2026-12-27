@@ -58,6 +58,8 @@ status:
 apiVersion: network.cloudyfolks.io/v1
 kind: ElasticIP
 metadata:
+  finalizers:
+  - network.cloudyfolks.io/fabric
   labels:
     app.kubernetes.io/managed-by: example
     bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
@@ -76,6 +78,10 @@ status:
   addresses:
   - 203.0.113.20
   externalNetwork: public
+  legacyFIP:
+    externalIP: 203.0.113.20
+    logicalIP: 10.1.0.20
+    router: t-aaaaaaaaaa-main
 --- # network.cloudyfolks.io/externalnetworks/_/public.yaml
 apiVersion: network.cloudyfolks.io/v1
 kind: ExternalNetwork
@@ -266,6 +272,8 @@ spec:
   - 10.30.0.0/24
   internetAccess: Private
 status:
+  acceptedCIDRs:
+  - 10.30.0.0/24
   externalAddresses:
   - address: 192.168.77.31
     externalNetwork: transit
@@ -288,6 +296,8 @@ spec:
   - 10.31.0.0/24
   internetAccess: Private
 status:
+  acceptedCIDRs:
+  - 10.31.0.0/24
   externalAddresses:
   - address: 192.168.77.32
     externalNetwork: transit
@@ -310,6 +320,8 @@ spec:
   - 10.32.0.0/24
   internetAccess: Private
 status:
+  acceptedCIDRs:
+  - 10.32.0.0/24
   externalAddresses:
   - address: 192.168.77.33
     externalNetwork: transit
@@ -336,6 +348,9 @@ spec:
   - 100.69.0.0/24
   internetAccess: Private
 status:
+  acceptedCIDRs:
+  - 10.1.0.0/24
+  - 100.69.0.0/24
   externalAddresses:
   - address: 192.168.77.10
     externalNetwork: transit
@@ -361,6 +376,8 @@ spec:
   - 172.16.0.0/12
   internetAccess: Private
 status:
+  acceptedCIDRs:
+  - 172.16.0.0/12
   externalAddresses:
   - address: 192.168.77.11
     externalNetwork: transit

@@ -28,6 +28,15 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 			ctx := context.Background()
 			api, f := netapitest.Start(t), netapitest.NewDeps(t)
 			ns := api.Namespace(t)
+			// A reload immediately after reading the mode cannot make OVN
+			// and the status/finalizer take different decisions.
+			reads := 0
+			f.Deps.Config = func() netapi.Config {
+				reads++
+				cfg := netapi.DefaultConfig()
+				cfg.DryRun = reads == 1
+				return cfg
+			}
 			f.Deps.Program = program.New(f.OVN, f.Deps.Config)
 			r := reconciler{client: api.Client, deps: f.Deps}
 			require.NoError(t, f.OVN.CreateLogicalRouter(ns))
@@ -52,9 +61,10 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 			g.Status.LegacySNAT = &netv1.LegacySNAT{Router: ns, Sources: []string{broad}}
 			require.NoError(t, api.Client.Status().Update(ctx, g))
 			key := client.ObjectKeyFromObject(g)
-			reconcile := func() {
-				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			reconcile := func() ctrl.Result {
+				result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 				require.NoError(t, err)
+				return result
 			}
 			switch step {
 			case "apply":
@@ -73,16 +83,15 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 			case "refused":
 				// The referenced Network is missing.
 			}
-			cfg := netapi.DefaultConfig()
-			cfg.DryRun = true
-			f.SetConfig(cfg)
-			reconcile()
+			require.Equal(t, dryRunRequeue, reconcile().RequeueAfter)
+			require.Equal(t, 1, reads)
 			require.NoError(t, api.Client.Get(ctx, key, g))
+			require.Contains(t, g.Finalizers, netv1.Finalizer)
 			require.NotNil(t, g.Status.LegacySNAT)
 			require.Equal(t, address, g.Status.Address)
 			require.Equal(t, map[string]string{broad: "", manual: ""}, rows())
-			f.SetConfig(netapi.DefaultConfig())
 			reconcile()
+			require.Equal(t, 2, reads)
 			if step != "delete before first sync" {
 				require.NoError(t, api.Client.Get(ctx, key, g))
 				require.Nil(t, g.Status.LegacySNAT)

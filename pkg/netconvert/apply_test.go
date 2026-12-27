@@ -10,14 +10,19 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/all"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/internetgateway"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
+	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
 
 func TestMain(m *testing.M) { netapitest.Main(m) }
@@ -64,7 +69,7 @@ func accepted(t *testing.T, api *netapitest.API) *PlanFiles {
 	// The API server is that of the package: -count runs this again.
 	t.Cleanup(func() {
 		for _, o := range read.Objects {
-			// This fixture runs without a controller to release converted gateways.
+			// This fixture runs without a controller to release converted translations.
 			patch := client.RawPatch("application/merge-patch+json", []byte(`{"metadata":{"finalizers":null}}`))
 			require.NoError(t, client.IgnoreNotFound(api.Client.Patch(context.Background(), o.DeepCopy(), patch)))
 			require.NoError(t, client.IgnoreNotFound(api.Client.Delete(context.Background(), o.DeepCopy())))
@@ -106,6 +111,61 @@ func TestApply(t *testing.T) {
 	done, err = Apply(ctx, api.Client, p, ApplyOptions{})
 	require.NoError(t, err)
 	require.Equal(t, Applied{Unchanged: len(p.Objects)}, done, "it runs again")
+}
+
+func TestApplyRefusesMissingConversionFinalizers(t *testing.T) {
+	for _, kind := range []string{"ElasticIP", "InternetGateway"} {
+		t.Run(kind, func(t *testing.T) {
+			api := netapitest.Start(t)
+			ctx := context.Background()
+			oldObjects(t, api)
+			p := accepted(t, api)
+			var existing *unstructured.Unstructured
+			for _, o := range p.Objects {
+				if o.GetKind() == kind && len(o.GetFinalizers()) != 0 {
+					existing = o.DeepCopy()
+					break
+				}
+			}
+			require.NotNil(t, existing)
+			existing.SetFinalizers(nil)
+			delete(existing.Object, "status")
+			require.NoError(t, api.Client.Create(ctx, existing))
+			done, err := Apply(ctx, api.Client, p, ApplyOptions{})
+			require.ErrorContains(t, err, "lacks its conversion finalizer")
+			require.Equal(t, Applied{}, done)
+		})
+	}
+}
+
+func TestConvertedGatewayPreviewsSNATBeforeFirstLiveWrite(t *testing.T) {
+	api := netapitest.Start(t)
+	ctx := context.Background()
+	oldObjects(t, api)
+	p := accepted(t, api)
+	_, err := Apply(ctx, api.Client, p, ApplyOptions{})
+	require.NoError(t, err)
+	f := netapitest.NewDeps(t)
+	cfg := netapi.DefaultConfig()
+	cfg.DryRun = true
+	f.SetConfig(cfg)
+	f.Deps.Program = program.New(f.OVN, f.Deps.Config)
+	require.NoError(t, f.OVN.CreateLogicalRouter(mainVpc))
+	require.NoError(t, f.OVN.CreateLogicalRouterPort(mainVpc, mainVpc+"-transit", "02:00:00:00:01:0a", []string{"192.168.77.10/24"}))
+	require.NoError(t, f.OVN.AddNat(mainVpc, ovnnb.NATTypeSNAT, "203.0.113.21", "10.0.0.0/8", "", "", "", nil))
+	api.Run(t, f.Deps, internetgateway.Setup)
+	g := &netv1.InternetGateway{ObjectMeta: metav1.ObjectMeta{Name: "out-ip", Namespace: tenantA}}
+	api.Eventually(t, g, func() bool {
+		ready := meta.FindStatusCondition(g.Status.Conditions, netv1.ConditionReady)
+		return ready != nil && ready.Reason == netv1.ReasonNotProgrammed
+	})
+	require.NotNil(t, g.Status.LegacySNAT)
+	require.Contains(t, g.Status.LegacySNAT.Sources, "10.0.0.0/8")
+	rows, err := f.OVN.ListNats(mainVpc, "", "", nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "10.0.0.0/8", rows[0].LogicalIP)
+	require.Empty(t, rows[0].ExternalIDs[netapi.OwnerKey])
 }
 
 // A run that stopped between an object and its status goes on.

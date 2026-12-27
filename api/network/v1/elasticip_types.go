@@ -70,6 +70,17 @@ type ElasticIPStatus struct {
 	// +listType=atomic
 	// +optional
 	UsedBy []KindName `json:"usedBy,omitempty"`
+	// The floating IP to adopt or retire on the first live reconciliation.
+	// Only the converter records this tuple, before the old controller stops owning it.
+	// +optional
+	LegacyFIP *LegacyFIP `json:"legacyFIP,omitempty"`
+}
+
+// LegacyFIP identifies one unowned dnat_and_snat row on the original router.
+type LegacyFIP struct {
+	Router     string `json:"router"`
+	ExternalIP string `json:"externalIP"`
+	LogicalIP  string `json:"logicalIP"`
 }
 
 // KindName names an object by kind and name.

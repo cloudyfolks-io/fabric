@@ -13,6 +13,14 @@ type NAT struct {
 	ExternalNetwork string
 }
 
+// NATPlan keeps the controller's dry-run decision and its exact conversion
+// evidence together with the desired rows for one OVN transaction.
+type NATPlan struct {
+	Wanted []NAT
+	Legacy []NAT
+	DryRun bool
+}
+
 // LB is one address of a load balancer.
 type LB struct {
 	Router           string
@@ -46,9 +54,9 @@ type HealthCount struct {
 type Programmer interface {
 	// Apply makes the rows of the owner exactly these.
 	Apply(ctx context.Context, o Owner, nats []NAT, lbs []LB) error
-	// MigrateSNAT applies a converted gateway and retires only its exact
-	// unowned legacy translations in the same OVN transaction.
-	MigrateSNAT(ctx context.Context, o Owner, wanted, legacy []NAT) error
+	// ApplyNATs reconciles an InternetGateway or ElasticIP, including any
+	// unowned legacy translations that the converter identified.
+	ApplyNATs(ctx context.Context, o Owner, plan NATPlan) error
 	Remove(ctx context.Context, o Owner) error
 	// Health is keyed by "vip/protocol".
 	Health(ctx context.Context, o Owner) (map[string]HealthCount, error)
