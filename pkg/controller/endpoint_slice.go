@@ -158,6 +158,11 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if len(lbVips) == 0 {
 		return nil
 	}
+	externalIPs := c.serviceExternalTrafficIPs(svc)
+	externalPorts, err := c.serviceExternalPorts(svc)
+	if err != nil {
+		return err
+	}
 	for _, ip := range checkedVips {
 		if util.CheckProtocol(ip) == fabricv1.ProtocolIPv4 && !serviceHealthChecksDisabled(svc) {
 			ignoreHealthCheck = false
@@ -225,9 +230,14 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	var backendPorts IPPortMapping
 	for _, lbVip := range lbVips {
 		skipHealthCheck := ignoreHealthCheck || !slices.Contains(checkedVips, lbVip)
-		for _, port := range svc.Spec.Ports {
+		ports := svc.Spec.Ports
+		external := slices.Contains(externalIPs, lbVip)
+		if external {
+			ports = externalPorts
+		}
+		for _, port := range ports {
 			var lb string
-			switch port.Protocol {
+			switch protocolOrDefault(port.Protocol) {
 			case v1.ProtocolTCP:
 				lb = tcpLb
 			case v1.ProtocolUDP:
@@ -317,7 +327,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 				if isPreferLocalBackend &&
 					svc.Spec.Type == v1.ServiceTypeLoadBalancer &&
 					svc.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal &&
-					serviceL2StatusReady && slices.Contains(c.serviceExternalTrafficIPs(svc), lbVip) {
+					serviceL2StatusReady && external {
 					vipNodeLSP := ""
 					if externalVIPNode != "" {
 						vipNodeLSP = util.NodeLspName(externalVIPNode)
@@ -572,10 +582,14 @@ func (c *Controller) clearLoadBalancerVIPExternalTrafficLocal(svc *v1.Service, t
 		return nil
 	}
 
+	ports, err := c.serviceExternalPorts(svc)
+	if err != nil {
+		return err
+	}
 	for _, ip := range c.serviceExternalTrafficIPs(svc) {
-		for _, port := range svc.Spec.Ports {
+		for _, port := range ports {
 			var lb string
-			switch port.Protocol {
+			switch protocolOrDefault(port.Protocol) {
 			case v1.ProtocolTCP:
 				lb = tcpLb
 			case v1.ProtocolUDP:

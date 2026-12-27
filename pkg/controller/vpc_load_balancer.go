@@ -7,7 +7,6 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/set"
 
@@ -117,39 +116,50 @@ func (c *Controller) attachVpcLBsToRouter(vpcName string) error {
 	return nil
 }
 
-// releaseServiceFrontends withdraws one Service from the given frontends. With
-// lbNames it looks at those rows only; without, at every row that carries a
-// record of this Service for one of the frontends. Nothing is deleted by
-// address and port alone: rows of other protocols, other VPCs or other users
-// hold no record of this Service and stay as they are.
-func (c *Controller) releaseServiceFrontends(lbNames set.Set[string], vips []string, owner string, uid types.UID) error {
-	if len(vips) == 0 || owner == "" || uid == "" {
+// A legacy assignment can predate an edit to the Service ports. In that case
+// the recorded owner on the original IP identifies the listener to withdraw.
+// The OVN client rechecks the UID at the time of each release.
+func (c *Controller) releaseServiceFrontends(lbNames set.Set[string], vips []string, rel *ovnLbSvcRelease) error {
+	if (len(vips) == 0 && !rel.unknownPorts) || rel.key == "" || rel.uid == "" {
 		return nil
 	}
-
-	if lbNames == nil {
+	release := func(lb, vip string) error {
+		_, err := c.OVNNbClient.LoadBalancerReleaseVip(lb, vip, rel.key, string(rel.uid))
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if lbNames == nil || rel.unknownPorts {
 		lbs, err := c.OVNNbClient.ListLoadBalancers(func(lb *ovnnb.LoadBalancer) bool {
-			owners := ovs.LoadBalancerVipOwners(lb)
-			return slices.ContainsFunc(vips, func(vip string) bool {
-				return slices.ContainsFunc(owners[vip], func(recorded ovs.LoadBalancerVipOwner) bool {
-					return recorded.Owner == owner && recorded.UID == string(uid)
-				})
-			})
+			return len(lb.ExternalIDs) != 0
 		})
-		if err != nil && !k8serrors.IsNotFound(err) {
-			klog.Errorf("failed to list LBs used by %s: %v", owner, err)
+		if err != nil {
 			return err
 		}
-		lbNames = set.New[string]()
-		for _, lb := range lbs {
-			lbNames.Insert(lb.Name)
+		for i := range lbs {
+			for vip, owners := range ovs.LoadBalancerVipOwners(&lbs[i]) {
+				if !slices.Contains(vips, vip) {
+					ip, _, err := net.SplitHostPort(vip)
+					if !rel.unknownPorts || err != nil || !containsServiceIP(rel.addresses, ip) {
+						continue
+					}
+				}
+				if slices.ContainsFunc(owners, func(o ovs.LoadBalancerVipOwner) bool {
+					return o.Owner == rel.key && o.UID == string(rel.uid)
+				}) {
+					if err := release(lbs[i].Name, vip); err != nil {
+						return err
+					}
+				}
+			}
 		}
+		return nil
 	}
 
 	for _, lbName := range lbNames.SortedList() {
 		for _, vip := range vips {
-			if _, err := c.OVNNbClient.LoadBalancerReleaseVip(lbName, vip, owner, string(uid)); err != nil && !k8serrors.IsNotFound(err) {
-				klog.Errorf("failed to release vip %s on LB %s for %s: %v", vip, lbName, owner, err)
+			if err := release(lbName, vip); err != nil {
 				return err
 			}
 		}

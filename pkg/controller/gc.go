@@ -652,7 +652,7 @@ func (c *Controller) gcLoadBalancer() error {
 					for _, user := range users {
 						svc := owners[user.Owner]
 						if svc != nil && string(svc.UID) == user.UID && svc.DeletionTimestamp == nil &&
-							serviceVIPActive(activeServiceVIPs([]*corev1.Service{svc}), vip) {
+							serviceVIPActive(c.activeServiceVIPs([]*corev1.Service{svc}), vip) {
 							continue
 						}
 						klog.Infof("release stale record of %s (%s) for VIP %s on load balancer %s", user.Owner, user.UID, socket, name)

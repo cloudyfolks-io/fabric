@@ -175,7 +175,11 @@ func serviceAddressUsers(svc *corev1.Service, others []*corev1.Service, ips []st
 		if !sharesAddress(svc, o) {
 			return nil, &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: fmt.Sprintf("ip %s is in use by service %s", strings.Join(ips, ","), owner.key)}
 		}
-		if servicePortsOverlap(svc.Spec.Ports, o.Spec.Ports) {
+		accepted := acceptedServiceListeners(o)
+		if len(accepted.ports) == 0 && !intersects(ips, serviceAddresses(svc)) {
+			return nil, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("cannot share ip until the listeners of service %s are known", owner.key)}
+		}
+		if servicePortsOverlap(svc.Spec.Ports, accepted.ports) {
 			return nil, &netapi.Refusal{Reason: netv1.ReasonConflict, Message: fmt.Sprintf("cannot share ip with service %s: port/protocol overlap", owner.key)}
 		}
 		users = append(users, owner)

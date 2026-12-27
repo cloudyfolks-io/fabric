@@ -50,6 +50,7 @@ type ovnLbSvcRelease struct {
 	addresses       []string
 	clusterIPs      []string
 	ports           []corev1.ServicePort
+	unknownPorts    bool
 }
 
 func (c *Controller) ovnLbSvcEnabled() bool {
@@ -138,7 +139,8 @@ func newOvnLbSvcRelease(svc *corev1.Service, defaultVpc string) *ovnLbSvcRelease
 		vpc:             vpc,
 		addresses:       assigned,
 		clusterIPs:      util.ServiceClusterIPs(*svc),
-		ports:           svc.Spec.Ports,
+		ports:           serviceReleasePorts(svc),
+		unknownPorts:    len(assigned) != 0 && len(acceptedServiceListeners(svc).ports) == 0,
 	}
 }
 
@@ -474,9 +476,14 @@ func setOvnLbSvcIngress(svc *corev1.Service, ips []string) {
 }
 
 func (c *Controller) updateOvnLbSvcStatus(svc *corev1.Service, lbIPs []string, network string) (*corev1.Service, error) {
+	if err := c.prepareServiceListeners(svc, lbIPs); err != nil {
+		return nil, c.refuseOvnLbSvcAddress(svc, err)
+	}
 	newSvc := svc.DeepCopy()
 	setOvnLbSvcIngress(newSvc, lbIPs)
 	setOvnLbSvcAllocation(newSvc, lbIPs, svc.Generation)
+	allocation := meta.FindStatusCondition(newSvc.Status.Conditions, ovnLbSvcAllocatedCondition)
+	allocation.Message += " on " + requestedServiceListeners(svc).String()
 	meta.SetStatusCondition(&newSvc.Status.Conditions, metav1.Condition{
 		Type:               ovnLbSvcReadyCondition,
 		Status:             metav1.ConditionTrue,
@@ -588,7 +595,7 @@ func (c *Controller) withdrawOvnLbSvc(rel *ovnLbSvcRelease, moving bool) error {
 		return err
 	}
 
-	if err = c.releaseServiceFrontends(vpcLBNames, vipPorts, rel.key, rel.uid); err != nil {
+	if err = c.releaseServiceFrontends(vpcLBNames, vipPorts, rel); err != nil {
 		klog.Error(err)
 		return err
 	}

@@ -23,6 +23,14 @@ moves them with `netconvert`: `netconvert plan` writes a runbook with the order.
   existing `Vip` objects to reserve their addresses and `OvnEip` objects to
   recover router ports. It no longer reconciles the old rules, so other
   addresses need their public objects before the allocator starts.
+- Keep the Service UIDs and status in the export. For each Service-owned
+  `OvnEip`, the converter checks the original Service, its address assignment
+  and the listeners of all Services sharing it. A failed allocation condition
+  can hide an address that is still serving traffic. Repair the claim with
+  the old controller, then stop it and regenerate the plan from a fresh export.
+  Separate any floating IP or NAT rule using that same address before conversion.
+  Keep `--enable-ovn-lb-svc=true` enabled. If the plan lists a Service with
+  no explicit class, keep `--default-load-balancer-class=true` as well.
 - The controller does not delete the rows of these objects. The headless
   Services of old balancer rules keep their frontends until somebody deletes
   them.
@@ -470,9 +478,12 @@ checked. A public `LoadBalancer` says it for each listener in
 `healthCheck.enabled`, and `netconvert` sets it to `false` where the old
 object had the annotation `false`.
 
-The native allocator records the Service UID and its assigned addresses in
-the `fabric.cloudyfolks.io/LoadBalancerAllocated` condition. It serves only
-the assigned addresses that also appear in the Service's ingress status.
+The native allocator records the Service UID, addresses and listeners in
+the `fabric.cloudyfolks.io/LoadBalancerAllocated` condition. An edit that
+conflicts with a shared listener cannot add backends to that listener.
+If another controller replaces an assigned ingress address, Fabric keeps
+the old reservation until it withdraws its OVN frontends. It leaves the
+other controller's ingress entries in place.
 `fabric.cloudyfolks.io/LoadBalancerReady` reports the latest attempt. A
 failed move can leave Ready false while the previously assigned address
 still serves traffic. On upgrade, Fabric recognizes a successful legacy
