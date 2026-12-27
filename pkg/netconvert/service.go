@@ -68,16 +68,28 @@ func (c *converter) serviceEIPAddresses(eip *oldEip) []netip.Addr {
 	return addresses
 }
 
-// The pool controller mirrored a shared address before updating status. The
-// endpoint worker could still serve it after a failed reconcile or a change
-// to ingress. The mirror identifies a possible borrower, never an assignment.
-func mirrorsServiceAddress(svc *corev1.Service, addresses []netip.Addr) bool {
-	for ip := range strings.SplitSeq(svc.Annotations[util.RouterLBRuleVipsAnnotation], ",") {
-		if addr, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil && slices.Contains(addresses, addr.Unmap()) {
-			return true
+// The old endpoint worker used the router VIP for a native LoadBalancer
+// and both VIP annotations after a change of type. Classless Services
+// could take either path. Headless rules retain their own OVN records.
+// An annotation identifies a possible borrower, never an assignment.
+func legacyServiceVIPAnnotation(svc *corev1.Service, addresses []netip.Addr) string {
+	if svc.Spec.ClusterIP == corev1.ClusterIPNone {
+		return ""
+	}
+	class := svc.Spec.LoadBalancerClass
+	explicitFabricClass := svc.Spec.Type == corev1.ServiceTypeLoadBalancer && class != nil && *class == util.LoadBalancerClass
+	for _, key := range []string{util.RouterLBRuleVipsAnnotation, util.SwitchLBRuleVipsAnnotation} {
+		raw := svc.Annotations[key]
+		if raw == "" || explicitFabricClass && key == util.SwitchLBRuleVipsAnnotation {
+			continue
+		}
+		for ip := range strings.SplitSeq(raw, ",") {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil && slices.Contains(addresses, addr.Unmap()) {
+				return key
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 // Only the donor owned an EIP. Each borrower still needs its own successful
@@ -111,8 +123,8 @@ func (c *converter) checkServiceEIP(eip *oldEip, donor *corev1.Service, services
 		class := svc.Spec.LoadBalancerClass
 		native := svc.Spec.Type == corev1.ServiceTypeLoadBalancer && (class == nil || *class == util.LoadBalancerClass)
 		if svc != donor && !slices.ContainsFunc(ingress, func(addr netip.Addr) bool { return slices.Contains(addresses, addr) }) {
-			if native && mirrorsServiceAddress(svc, addresses) {
-				c.block(object, "Service %s still lists an address from %s in %s without matching ingress. Reconcile it with the old controller and export again", describe(svc), ips, util.RouterLBRuleVipsAnnotation)
+			if key := legacyServiceVIPAnnotation(svc, addresses); key != "" {
+				c.block(object, "Service %s still lists an address from %s in %s without matching ingress. Reconcile it with the old controller and export again", describe(svc), ips, key)
 				return
 			}
 			continue

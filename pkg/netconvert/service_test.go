@@ -207,6 +207,36 @@ func TestLegacyServiceEIPChecksBorrowersAfterIngressLoss(t *testing.T) {
 	require.Empty(t, blocked(p, claim))
 }
 
+func TestLegacyServiceEIPChecksFormerBorrowersAfterTypeChange(t *testing.T) {
+	eip := poolEIP("public", donorIP)
+	donor := poolService("web", donorUID, donorIP, 80)
+	donor["metadata"].(obj)["annotations"].(obj)[util.LoadBalancerSharedIPAnnotation] = "shared"
+	claim := ref("OvnEip", donorEIP)
+	for _, key := range []string{util.RouterLBRuleVipsAnnotation, util.SwitchLBRuleVipsAnnotation} {
+		t.Run(key, func(t *testing.T) {
+			// Switching to ClusterIP clears the class and ingress. The old
+			// endpoint worker could still publish this Service on the EIP.
+			svc := poolService("metrics", "second", donorIP, 8080)
+			svc["spec"] = obj{"type": "ClusterIP", "clusterIP": "10.96.0.17", "ports": []obj{{"port": 8080}}}
+			svc["metadata"].(obj)["annotations"] = obj{key: donorIP}
+			delete(svc, "status")
+			p := convert(t, Options{}, eip, donor, svc)
+			require.Contains(t, blocked(p, claim), tenantA+"/metrics")
+			require.Contains(t, blocked(p, claim), key+" without matching ingress")
+
+			svc["spec"].(obj)["clusterIP"] = "None"
+			p = convert(t, Options{}, eip, donor, svc)
+			require.Empty(t, blocked(p, claim))
+		})
+	}
+
+	// With the Fabric class still set, only the router annotation applied.
+	svc := poolService("other", "third", "10.240.1.56", 80)
+	svc["metadata"].(obj)["annotations"].(obj)[util.SwitchLBRuleVipsAnnotation] = donorIP
+	p := convert(t, Options{}, eip, donor, svc)
+	require.Empty(t, blocked(p, claim))
+}
+
 func TestServiceEIPCannotDropATranslation(t *testing.T) {
 	// Reproduce a misplaced label on web-ip with the original web-fip.
 	// Even accepting the EIP finding cannot silently accept loss of the FIP.
