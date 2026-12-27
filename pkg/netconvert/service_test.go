@@ -162,6 +162,51 @@ func TestLegacyServiceEIPChecksEverySharedFrontend(t *testing.T) {
 	require.Contains(t, blocked(p, claim), "lb-<UID>")
 }
 
+func TestLegacyServiceEIPChecksBorrowersAfterIngressLoss(t *testing.T) {
+	eip := poolEIP("public", donorIP)
+	donor := poolService("web", donorUID, donorIP, 80)
+	donor["metadata"].(obj)["annotations"].(obj)[util.LoadBalancerSharedIPAnnotation] = "shared"
+	claim := ref("OvnEip", donorEIP)
+	for _, tc := range []struct {
+		name string
+		edit func(svc obj)
+	}{
+		{"failed pool selection and replaced ingress", func(svc obj) {
+			status := svc["status"].(obj)
+			status["loadBalancer"] = obj{"ingress": []obj{{"ip": "203.0.113.43"}}}
+			ready := status["conditions"].([]obj)[0]
+			ready["status"], ready["reason"], ready["message"] = "False", "PoolSelectionFailed", "no matching pool"
+		}},
+		{"missing status and sharing key", func(svc obj) {
+			delete(svc, "status")
+			delete(svc["metadata"].(obj)["annotations"].(obj), util.LoadBalancerSharedIPAnnotation)
+		}},
+		{"default class and multiple VIPs", func(svc obj) {
+			delete(svc["spec"].(obj), "loadBalancerClass")
+			delete(svc["status"].(obj), "loadBalancer")
+			svc["metadata"].(obj)["annotations"].(obj)[util.RouterLBRuleVipsAnnotation] = "2001:db8::42, " + donorIP + " "
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := poolService("metrics", "second", donorIP, 8080)
+			svc["metadata"].(obj)["annotations"].(obj)[util.LoadBalancerSharedIPAnnotation] = "shared"
+			tc.edit(svc)
+			p := convert(t, Options{}, eip, donor, svc)
+			require.Contains(t, blocked(p, claim), tenantA+"/metrics")
+			require.Contains(t, blocked(p, claim), "without matching ingress")
+			require.NotContains(t, names(t, p), "ElasticIP "+tenantA+"/"+donorEIP)
+		})
+	}
+
+	// A headless rule Service can use the same annotation without borrowing
+	// an EIP. An unrelated native Service can reuse the key on another subnet.
+	rule := object("v1", "Service", tenantA, "rule", obj{"type": "ClusterIP", "clusterIP": "None"}, obj{util.RouterLBRuleVipsAnnotation: donorIP})
+	other := poolService("other", "third", "10.240.1.56", 80)
+	other["metadata"].(obj)["annotations"].(obj)[util.LoadBalancerSharedIPAnnotation] = "shared"
+	p := convert(t, Options{}, eip, donor, rule, other)
+	require.Empty(t, blocked(p, claim))
+}
+
 func TestServiceEIPCannotDropATranslation(t *testing.T) {
 	// Reproduce a misplaced label on web-ip with the original web-fip.
 	// Even accepting the EIP finding cannot silently accept loss of the FIP.
