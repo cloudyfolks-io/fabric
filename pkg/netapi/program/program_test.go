@@ -7,12 +7,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 	"github.com/stretchr/testify/require"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
+	ovsclient "github.com/cloudyfolks-io/fabric/pkg/ovsdb/client"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnsb"
 )
@@ -201,20 +203,224 @@ func TestApplyAdoptsTheRowsOfTheEngine(t *testing.T) {
 
 func TestMigrateSNATRequiresTheExactUnownedTuple(t *testing.T) {
 	legacy := []netapi.NAT{snat("10.0.0.0/8")}
-	row := ovnnb.NAT{Type: ovnnb.NATTypeSNAT, ExternalIP: legacy[0].ExternalIP, LogicalIP: legacy[0].LogicalIP}
-	require.True(t, legacyNAT(router, row, legacy))
-	require.False(t, legacyNAT("another", row, legacy))
-	require.False(t, legacyNAT(router, row, nil))
+	row := ovnnb.NAT{UUID: "old", Type: ovnnb.NATTypeSNAT, ExternalIP: legacy[0].ExternalIP, LogicalIP: legacy[0].LogicalIP}
+	matches := func(name string, row ovnnb.NAT, saved []netapi.NAT) bool {
+		t.Helper()
+		s := state{
+			routers: []ovnnb.LogicalRouter{{Name: name, Nat: []string{row.UUID}}},
+			nats:    map[string]ovnnb.NAT{row.UUID: row},
+		}
+		rows, err := s.legacyNATs(saved)
+		require.NoError(t, err)
+		return rows[row.UUID]
+	}
+	require.True(t, matches(router, row, legacy))
+	require.False(t, matches("another", row, legacy))
+	require.False(t, matches(router, row, nil))
 	for _, change := range []func(*ovnnb.NAT){
 		func(r *ovnnb.NAT) { r.Type = ovnnb.NATTypeDNATAndSNAT },
 		func(r *ovnnb.NAT) { r.ExternalIP = "203.0.113.5" },
 		func(r *ovnnb.NAT) { r.LogicalIP = "10.1.0.0/16" },
 		func(r *ovnnb.NAT) { r.ExternalIDs = eip.ExternalIDs(netapi.WriterProgram) },
-		func(r *ovnnb.NAT) { r.ExternalIDs = map[string]string{netapi.OwnerKey: "unknown"} },
+		func(r *ovnnb.NAT) { r.ExternalIDs = eip.ExternalIDs(netapi.WriterSharedServices) },
 	} {
 		other := row
 		change(&other)
-		require.False(t, legacyNAT(router, other, legacy), "%+v", other)
+		require.False(t, matches(router, other, legacy), "%+v", other)
+	}
+}
+
+func TestNATAdoptionRequiresAnEngineRule(t *testing.T) {
+	port, mac, set := "pod.a", "00:00:5e:00:53:01", "address-set"
+	for _, want := range []netapi.NAT{snat("10.0.0.0/24"), fip("10.0.0.5")} {
+		for name, change := range map[string]func(*ovnnb.NAT){
+			"match":           func(r *ovnnb.NAT) { r.Match = "ip4.dst == 192.0.2.2" },
+			"priority":        func(r *ovnnb.NAT) { r.Priority = 10 },
+			"allowed":         func(r *ovnnb.NAT) { r.AllowedExtIPs = &set },
+			"exempted":        func(r *ovnnb.NAT) { r.ExemptedExtIPs = &set },
+			"ports":           func(r *ovnnb.NAT) { r.ExternalPortRange = "1024-2048" },
+			"gateway":         func(r *ovnnb.NAT) { r.GatewayPort = &port },
+			"MAC only":        func(r *ovnnb.NAT) { r.ExternalMAC = &mac },
+			"invalid MAC":     func(r *ovnnb.NAT) { r.LogicalPort, r.ExternalMAC = &port, &port },
+			"invalid owner":   func(r *ovnnb.NAT) { r.ExternalIDs = map[string]string{netapi.OwnerKey: "unknown"} },
+			"foreign IDs":     func(r *ovnnb.NAT) { r.ExternalIDs = map[string]string{"controller": "other"} },
+			"stateless":       func(r *ovnnb.NAT) { r.Options = map[string]string{"stateless": "true"} },
+			"foreign options": func(r *ovnnb.NAT) { r.Options = map[string]string{"stateless": "false", "add_route": "true"} },
+		} {
+			t.Run(want.Type+"/"+name, func(t *testing.T) {
+				row := ovnnb.NAT{UUID: "old", Type: want.Type, ExternalIP: want.ExternalIP, LogicalIP: want.LogicalIP}
+				change(&row)
+				s := state{
+					routers: []ovnnb.LogicalRouter{{Name: router, Nat: []string{row.UUID}}},
+					nats:    map[string]ovnnb.NAT{row.UUID: row},
+				}
+				var refused *netapi.Refusal
+				_, err := s.legacyNATs([]netapi.NAT{want})
+				require.ErrorAs(t, err, &refused)
+				// Without saved status the exact-match path must be just as strict.
+				_, err = findNAT(&s, &s.routers[0], eip, want, []netapi.NAT{want}, nil, nil)
+				require.ErrorAs(t, err, &refused)
+			})
+		}
+	}
+	require.False(t, engineNAT(ovnnb.NAT{Type: ovnnb.NATTypeSNAT, LogicalPort: &port}))
+	require.False(t, engineNAT(ovnnb.NAT{Type: ovnnb.NATTypeSNAT, LogicalIP: "10.0.0.1/24"}))
+	require.False(t, engineNAT(ovnnb.NAT{Type: ovnnb.NATTypeSNAT, Options: map[string]string{"stateless": "false"}}))
+	require.True(t, engineNAT(ovnnb.NAT{Type: ovnnb.NATTypeDNATAndSNAT, LogicalPort: &port, Options: map[string]string{"stateless": "false"}}))
+}
+
+func TestNATAdoptionRequiresASingleRouter(t *testing.T) {
+	want := fip("10.0.0.5")
+	row := ovnnb.NAT{UUID: "old", Type: want.Type, ExternalIP: want.ExternalIP, LogicalIP: want.LogicalIP}
+	s := state{
+		routers: []ovnnb.LogicalRouter{
+			{UUID: "one", Name: router, Nat: []string{row.UUID}},
+			{UUID: "two", Name: "foreign", Nat: []string{row.UUID}},
+		},
+		nats: map[string]ovnnb.NAT{row.UUID: row},
+	}
+	_, err := s.legacyNATs([]netapi.NAT{want})
+	require.ErrorContains(t, err, "attached to both")
+	_, err = findNAT(&s, &s.routers[0], eip, want, []netapi.NAT{want}, nil, nil)
+	require.ErrorContains(t, err, "attached to both")
+	delete(s.nats, row.UUID)
+	_, err = s.legacyNATs([]netapi.NAT{want})
+	require.ErrorContains(t, err, "missing NAT")
+	_, err = findNAT(&s, &s.routers[0], eip, want, []netapi.NAT{want}, nil, nil)
+	require.ErrorContains(t, err, "missing NAT")
+}
+
+func TestNATConflictsPreserveTheEntirePlan(t *testing.T) {
+	gateway := netapi.Owner{Kind: "InternetGateway", Namespace: "a", Name: "out", UID: "uid-3"}
+	for _, tc := range []struct {
+		owner     netapi.Owner
+		old, next netapi.NAT
+	}{
+		{gateway, snat("10.0.0.5"), snat("10.1.0.0/24")},
+		{eip, fip("10.0.0.5"), fip("10.0.0.7")},
+	} {
+		for _, kind := range []string{"policy", "duplicate", "duplicate with owner", "duplicate with foreign owner", "duplicate with policy"} {
+			t.Run(tc.old.Type+"/"+kind, func(t *testing.T) {
+				p, nb, _ := newProgrammer(t)
+				row := ovnnb.NAT{UUID: ovsclient.NamedUUID(), Type: tc.old.Type, ExternalIP: tc.old.ExternalIP, LogicalIP: tc.old.LogicalIP}
+				if kind == "policy" {
+					row.Match = "ip4.dst == 192.0.2.2"
+					require.NoError(t, nb.CreateNats(router, &row))
+				} else {
+					duplicate := row
+					duplicate.UUID = ovsclient.NamedUUID()
+					duplicate.LogicalIP += "/32"
+					switch kind {
+					case "duplicate with owner":
+						duplicate.ExternalIDs = tc.owner.ExternalIDs(netapi.WriterProgram)
+					case "duplicate with foreign owner":
+						duplicate.ExternalIDs = lbo.ExternalIDs(netapi.WriterProgram)
+					case "duplicate with policy":
+						duplicate.Priority = 10
+					}
+					require.NoError(t, nb.CreateNats(router, &row, &duplicate))
+				}
+				before := read(t, nb)
+				old := []netapi.NAT{tc.old}
+				for _, plan := range []netapi.NATPlan{
+					{Wanted: old},
+					{Legacy: old, Wanted: old},
+					{Legacy: old, Wanted: []netapi.NAT{tc.next}},
+					{Legacy: old, DryRun: true},
+					{Legacy: old},
+				} {
+					var refused *netapi.Refusal
+					require.ErrorAs(t, p.ApplyNATs(ctx, tc.owner, plan), &refused, "%+v", plan)
+					require.Equal(t, netv1.ReasonAddressInUse, refused.Reason)
+					require.Equal(t, before, read(t, nb))
+				}
+			})
+		}
+	}
+}
+
+func TestNATAdoptionLeavesSharedServicesWithTheNetwork(t *testing.T) {
+	p, nb, f := newProgrammer(t)
+	network := netapi.Owner{Kind: "Network", Namespace: "a", Name: "net", UID: "uid-3"}
+	gateway := netapi.Owner{Kind: "InternetGateway", Namespace: "a", Name: "out", UID: "uid-4"}
+	shared := snat("10.0.0.0/8")
+	shared.ExternalIP, shared.ExternalNetwork = "10.241.0.10", "shared"
+	require.NoError(t, nb.CreateLogicalRouterPort(router, router+"-shared", "00:00:5e:00:53:01", []string{"10.241.0.2/24"}))
+	port, err := nb.GetLogicalRouterPort(router+"-shared", false)
+	require.NoError(t, err)
+	require.NoError(t, nb.AddNat(router, shared.Type, shared.ExternalIP, shared.LogicalIP, "", "", port.UUID, nil))
+	before := read(t, nb)
+	for range 2 {
+		require.NoError(t, p.Apply(ctx, network, []netapi.NAT{shared}, nil))
+		p = New(nb, f.Deps.Config)
+	}
+	after := read(t, nb)
+	require.Len(t, after.nats, 1)
+	require.Equal(t, before.nats[0].UUID, after.nats[0].UUID)
+	require.Equal(t, &port.UUID, after.nats[0].GatewayPort)
+	require.Equal(t, network.Value(netapi.WriterProgram), after.nats[0].ExternalIDs[netapi.OwnerKey])
+	plan := netapi.NATPlan{Legacy: []netapi.NAT{shared}}
+	require.NoError(t, p.ApplyNATs(ctx, gateway, plan))
+	plan.Wanted = []netapi.NAT{shared}
+	require.Error(t, p.ApplyNATs(ctx, gateway, plan))
+	require.Equal(t, after, read(t, nb))
+}
+
+type failingNATDatabase struct {
+	*ovs.OVNNbClient
+	calls int
+}
+
+func (db *failingNATDatabase) Transact(method string, ops []ovsdb.Operation) error {
+	db.calls++
+	if db.calls == 1 {
+		// Abort the transaction after the server has processed the NAT changes.
+		ops = append(ops, ovsdb.Operation{
+			Op: ovsdb.OperationWait, Table: ovnnb.LogicalRouterTable, Timeout: new(0),
+			Where:   []ovsdb.Condition{ovsdb.NewCondition("name", ovsdb.ConditionEqual, router)},
+			Columns: []string{"name"}, Until: string(ovsdb.WaitConditionNotEqual), Rows: []ovsdb.Row{{"name": router}},
+		})
+	}
+	return db.OVNNbClient.Transact(method, ops)
+}
+
+func TestNATMigrationRetriesAFailedTransaction(t *testing.T) {
+	gateway := netapi.Owner{Kind: "InternetGateway", Namespace: "a", Name: "out", UID: "uid-3"}
+	for _, tc := range []struct {
+		owner       netapi.Owner
+		old, wanted []netapi.NAT
+	}{
+		{gateway, []netapi.NAT{snat("10.0.0.0/8"), snat("10.1.0.0/24")}, []netapi.NAT{snat("10.1.0.0/24")}},
+		{eip, []netapi.NAT{fip("10.0.0.5")}, []netapi.NAT{fip("10.0.0.7")}},
+	} {
+		t.Run(tc.owner.Kind, func(t *testing.T) {
+			nb, f := newNB(t)
+			for _, old := range tc.old {
+				var options map[string]string
+				if old.Type == ovnnb.NATTypeDNATAndSNAT {
+					options = map[string]string{"stateless": "false"}
+				}
+				require.NoError(t, nb.AddNat(router, old.Type, old.ExternalIP, old.LogicalIP, old.LogicalMAC, old.LogicalPort, "", options))
+			}
+			before := read(t, nb)
+			db := &failingNATDatabase{OVNNbClient: nb}
+			p := New(db, f.Deps.Config)
+			plan := netapi.NATPlan{Legacy: tc.old, Wanted: tc.wanted}
+			require.ErrorContains(t, p.ApplyNATs(ctx, tc.owner, plan), "write the rows")
+			require.Equal(t, 1, db.calls)
+			require.Equal(t, before, read(t, nb))
+			require.NoError(t, p.ApplyNATs(ctx, tc.owner, plan))
+			after := read(t, nb)
+			require.Len(t, after.nats, 1)
+			require.Equal(t, before.nats[len(before.nats)-1].UUID, after.nats[0].UUID)
+			require.Equal(t, tc.wanted[0].LogicalIP, after.nats[0].LogicalIP)
+			require.Equal(t, tc.owner.Value(netapi.WriterProgram), after.nats[0].ExternalIDs[netapi.OwnerKey])
+			// A restart before the status update sees the old evidence again.
+			p = New(db, f.Deps.Config)
+			require.NoError(t, p.ApplyNATs(ctx, tc.owner, plan))
+			require.Equal(t, 2, db.calls)
+			require.Equal(t, after, read(t, nb))
+		})
 	}
 }
 

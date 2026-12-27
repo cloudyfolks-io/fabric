@@ -269,43 +269,92 @@ func conflict(format string, args ...any) error {
 	return &netapi.Refusal{Reason: netv1.ReasonAddressInUse, Message: fmt.Sprintf(format, args...)}
 }
 
-// findNAT returns the row of the router that becomes the wanted NAT: the one that has its
-// type and both addresses, or for dnat_and_snat an own row of the external address that
-// nothing wants as it is.
-func findNAT(s *state, router *ovnnb.LogicalRouter, o netapi.Owner, want netapi.NAT, wanted, legacy []netapi.NAT, taken map[string]bool) (*ovnnb.NAT, error) {
-	var exact, retarget *ovnnb.NAT
-	var other error
+// The converter accepts plain SNATs and stateful floating IPs. The latter
+// may use the default or explicitly set stateless=false. The engine gave
+// a VIP a logical port without a MAC.
+func engineNAT(row ovnnb.NAT) bool {
+	if len(row.ExternalIDs) != 0 || row.Match != "" || row.Priority != 0 ||
+		row.AllowedExtIPs != nil || row.ExemptedExtIPs != nil || row.ExternalPortRange != "" {
+		return false
+	}
+	switch row.Type {
+	case ovnnb.NATTypeSNAT:
+		// canonical masks host bits, but the converter never accepts such a source.
+		if prefix, err := netip.ParsePrefix(row.LogicalIP); err == nil && prefix != prefix.Masked() {
+			return false
+		}
+		return len(row.Options) == 0 && row.LogicalPort == nil && row.ExternalMAC == nil
+	case ovnnb.NATTypeDNATAndSNAT:
+		if len(row.Options) != 0 && (len(row.Options) != 1 || row.Options["stateless"] != "false") {
+			return false
+		}
+		if row.LogicalPort == nil {
+			return row.ExternalMAC == nil
+		}
+		if *row.LogicalPort == "" {
+			return false
+		}
+		if row.ExternalMAC == nil {
+			return true
+		}
+		mac, err := net.ParseMAC(*row.ExternalMAC)
+		return err == nil && len(mac) == 6
+	default:
+		return false
+	}
+}
+
+// Check both a saved tuple and an exact match found without conversion
+// evidence. Updating a row shared by two routers would change both.
+func (s *state) checkAdoption(router *ovnnb.LogicalRouter, row ovnnb.NAT) error {
+	if !engineNAT(row) || row.GatewayPort != nil && !slices.Contains(router.Ports, *row.GatewayPort) {
+		return conflict("%s NAT %s of %s for %s on router %s does not match an engine rule", row.Type, row.UUID, row.ExternalIP, row.LogicalIP, router.Name)
+	}
+	for _, other := range s.routers {
+		if other.UUID != router.UUID && slices.Contains(other.Nat, row.UUID) {
+			return conflict("NAT %s is attached to both %s and %s", row.UUID, router.Name, other.Name)
+		}
+	}
+	return nil
+}
+
+// A floating IP can be retargeted only from our own row or the saved
+// translation. Scan the whole router so a second match cannot be hidden
+// by the order of its NAT references.
+func findNAT(s *state, router *ovnnb.LogicalRouter, o netapi.Owner, want netapi.NAT, wanted []netapi.NAT, legacy, taken map[string]bool) (*ovnnb.NAT, error) {
+	var match *ovnnb.NAT
 	for _, uuid := range router.Nat {
 		row, ok := s.nats[uuid]
-		if !ok || taken[uuid] || row.Type != want.Type || canonical(row.ExternalIP) != canonical(want.ExternalIP) {
+		if !ok {
+			return nil, fmt.Errorf("router %s references missing NAT %s", router.Name, uuid)
+		}
+		if taken[uuid] || row.Type != want.Type || canonical(row.ExternalIP) != canonical(want.ExternalIP) {
 			continue
 		}
-		mine := ownedBy(row.ExternalIDs, o) || legacyNAT(router.Name, row, legacy)
-		free := !netapi.Owned(row.ExternalIDs)
-		same := canonical(row.LogicalIP) == canonical(want.LogicalIP)
-		switch {
-		case same && mine:
-			return &row, nil
-		case same && free:
-			exact = &row
-		case same:
-			other = conflict("NAT of %s for %s on router %s belongs to %s", want.ExternalIP, want.LogicalIP, router.Name, row.ExternalIDs[netapi.OwnerKey])
-		case want.Type != ovnnb.NATTypeDNATAndSNAT:
-		case mine && !slices.ContainsFunc(wanted, func(n netapi.NAT) bool {
-			return n.Router == router.Name && n.Type == row.Type && canonical(n.LogicalIP) == canonical(row.LogicalIP)
-		}):
-			retarget = &row
-		default:
-			other = conflict("%s on router %s already leads to %s", want.ExternalIP, router.Name, row.LogicalIP)
+		mine := ownedBy(row.ExternalIDs, o) || legacy[uuid]
+		if canonical(row.LogicalIP) != canonical(want.LogicalIP) {
+			if want.Type != ovnnb.NATTypeDNATAndSNAT {
+				continue
+			}
+			if !mine || slices.ContainsFunc(wanted, func(n netapi.NAT) bool {
+				return n.Router == router.Name && n.Type == row.Type && canonical(n.LogicalIP) == canonical(row.LogicalIP)
+			}) {
+				return nil, conflict("%s on router %s already leads to %s", want.ExternalIP, router.Name, row.LogicalIP)
+			}
+		} else if !mine {
+			if netapi.Owned(row.ExternalIDs) {
+				return nil, conflict("NAT of %s for %s on router %s belongs to %s", want.ExternalIP, want.LogicalIP, router.Name, row.ExternalIDs[netapi.OwnerKey])
+			}
+			if err := s.checkAdoption(router, row); err != nil {
+				return nil, err
+			}
 		}
+		if match != nil {
+			return nil, conflict("multiple %s rows for %s on router %s match %s", want.Type, want.ExternalIP, router.Name, want.LogicalIP)
+		}
+		match = &row
 	}
-	if other != nil {
-		return nil, other
-	}
-	if exact != nil {
-		return exact, nil
-	}
-	return retarget, nil
+	return match, nil
 }
 
 func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Owner, external string) (string, error) {
@@ -327,20 +376,49 @@ func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Ow
 	return p.gatewayPort(router.Name, external)
 }
 
-// A legacy rule may be wider than every range of the new Network. The
-// converter captured the original tuple before the old kinds went away.
-// The same address or a covering prefix alone is never enough to adopt it.
-func legacyNAT(router string, row ovnnb.NAT, legacy []netapi.NAT) bool {
-	if len(legacy) == 0 || netapi.Owned(row.ExternalIDs) {
-		return false
+// Resolve each saved tuple even on withdrawal. Silently skipping a policy
+// rule or choosing one of two matches would let the caller release an
+// address while its old translation could still be active.
+func (s *state) legacyNATs(legacy []netapi.NAT) (map[string]bool, error) {
+	rows := map[string]bool{}
+	for _, old := range legacy {
+		router, ok := s.router(old.Router)
+		if !ok {
+			continue
+		}
+		found := false
+		for _, uuid := range router.Nat {
+			row, ok := s.nats[uuid]
+			if !ok {
+				return nil, fmt.Errorf("router %s references missing NAT %s", router.Name, uuid)
+			}
+			if row.Type != old.Type || canonical(row.ExternalIP) != canonical(old.ExternalIP) || canonical(row.LogicalIP) != canonical(old.LogicalIP) {
+				continue
+			}
+			if found {
+				return nil, conflict("multiple %s rows of %s for %s on router %s", old.Type, old.ExternalIP, old.LogicalIP, old.Router)
+			}
+			found = true
+			if netapi.Owned(row.ExternalIDs) {
+				if _, _, err := netapi.ParseOwner(row.ExternalIDs[netapi.OwnerKey]); err != nil {
+					return nil, conflict("NAT %s on router %s has an invalid owner", uuid, old.Router)
+				}
+				continue
+			}
+			if err := s.checkAdoption(router, row); err != nil {
+				return nil, err
+			}
+			rows[uuid] = true
+		}
 	}
-	return slices.ContainsFunc(legacy, func(old netapi.NAT) bool {
-		return old.Router == router && old.Type == row.Type &&
-			canonical(old.ExternalIP) == canonical(row.ExternalIP) && canonical(old.LogicalIP) == canonical(row.LogicalIP)
-	})
+	return rows, nil
 }
 
 func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted, legacy []netapi.NAT) error {
+	oldRows, err := s.legacyNATs(legacy)
+	if err != nil {
+		return err
+	}
 	taken := map[string]bool{}
 	seen := map[netapi.NAT]bool{}
 	for _, want := range wanted {
@@ -356,7 +434,7 @@ func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted, legac
 		if err != nil {
 			return fmt.Errorf("gateway port of router %s to %s: %w", want.Router, want.ExternalNetwork, err)
 		}
-		row, err := findNAT(s, router, o, want, wanted, legacy, taken)
+		row, err := findNAT(s, router, o, want, wanted, oldRows, taken)
 		if err != nil {
 			return err
 		}
@@ -383,7 +461,7 @@ func (p *programmer) planNATs(c *change, s *state, o netapi.Owner, wanted, legac
 	for i := range s.routers {
 		router := &s.routers[i]
 		for _, uuid := range router.Nat {
-			if row, ok := s.nats[uuid]; ok && !taken[uuid] && (ownedBy(row.ExternalIDs, o) || legacyNAT(router.Name, row, legacy)) {
+			if row, ok := s.nats[uuid]; ok && !taken[uuid] && (ownedBy(row.ExternalIDs, o) || oldRows[uuid]) {
 				c.mutate(fmt.Sprintf("remove %s NAT of %s for %s from router %s", row.Type, row.ExternalIP, row.LogicalIP, router.Name),
 					router, &router.Nat, ovsdb.MutateOperationDelete, []string{uuid})
 			}
