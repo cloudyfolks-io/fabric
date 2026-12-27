@@ -53,6 +53,20 @@ func TestFloatingIPConversionProtectsTheOriginalRow(t *testing.T) {
 	}
 }
 
+func TestFloatingIPRejectsAWorkloadFromAnotherNamespaceOnASharedSubnet(t *testing.T) {
+	for _, ns := range []string{"t-bbbbbbbbbb", ""} {
+		record := engine("IP", "nic", obj{"subnet": web, "v4IpAddress": "10.1.0.21", "podName": "web-1", "namespace": ns})
+		fip := engine("OvnFip", "web-fip", obj{"ovnEip": "web-ip", "ipName": "nic"})
+		// The dump already contains a Pod named web-1 in the owner namespace.
+		vpc := engine("Vpc", mainVpc, obj{"namespaces": []string{tenantA}})
+		p := convert(t, Options{}, record, fip, vpc)
+		require.Contains(t, blocked(p, ref("OvnFip", "web-fip")), "must belong to namespace "+tenantA)
+		e := find[*netv1.ElasticIP](t, p, "web-ip")
+		require.Nil(t, e.Spec.Target)
+		require.Nil(t, e.Status.LegacyFIP)
+	}
+}
+
 func TestFloatingIPRefusesUnprovenTranslations(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -73,7 +87,7 @@ func TestFloatingIPRefusesUnprovenTranslations(t *testing.T) {
 			p := convert(t, Options{Overrides: Overrides{Namespaces: map[string]string{"OvnEip/web-ip": tenantA}}}, fip)
 			require.NotEmpty(t, blocked(p, ref("OvnFip", "web-fip")))
 			e := find[*netv1.ElasticIP](t, p, "web-ip")
-			require.NotContains(t, e.Finalizers, netv1.Finalizer)
+			require.Contains(t, e.Finalizers, netv1.Finalizer)
 			require.Nil(t, e.Status.LegacyFIP)
 			require.Nil(t, e.Spec.Target)
 		})

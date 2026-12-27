@@ -108,6 +108,8 @@ func TestSNATChecksTheAddressRecordedOnTheEIP(t *testing.T) {
 	eip := engine("OvnEip", "out-ip", obj{"externalSubnet": "public", "v4Ip": "203.0.113.21", "type": "nat"})
 	eip["status"] = obj{"v4Ip": "203.0.113.49"}
 	p := convert(t, Options{}, eip)
+	require.Contains(t, blocked(p, ref("OvnEip", "out-ip")), "OvnEip IPv4 address")
+	require.NotContains(t, names(t, p), "ElasticIP "+tenantA+"/out-ip")
 	require.Contains(t, blocked(p, ref("OvnEip", "out-ip")+" snat"), "OvnEip IPv4 address")
 	require.NotContains(t, names(t, p), "InternetGateway "+tenantA+"/out-ip")
 

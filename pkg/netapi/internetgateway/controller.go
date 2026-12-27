@@ -93,7 +93,11 @@ func (r *reconciler) program(ctx context.Context, gateway *netv1.InternetGateway
 	status, generation := &gateway.Status.Status, gateway.Generation
 	// Rows of another spec must not stay while this one cannot be written: their ElasticIP
 	// counts as unused and may be released and given to someone else.
-	stale := status.ObservedGeneration != 0 && status.ObservedGeneration != generation && !dry
+	// A conversion records rows for the initial spec before any controller
+	// sets observedGeneration. A dry run of an edit can also report its
+	// generation while the original rows are still present.
+	edited := status.ObservedGeneration != 0 && status.ObservedGeneration != generation
+	stale := !dry && (edited || (gateway.Status.LegacySNAT != nil && generation > 1))
 	if p.refused != nil {
 		if err := r.withdraw(ctx, gateway, owner, dry); err != nil {
 			return ctrl.Result{}, err

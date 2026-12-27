@@ -19,6 +19,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/all"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/elasticip"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/internetgateway"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
@@ -103,6 +104,9 @@ func TestApply(t *testing.T) {
 		have, err := get(t, api, want)
 		require.NoError(t, err)
 		require.Subset(t, have.GetFinalizers(), want.GetFinalizers())
+		if want.GetKind() == "ElasticIP" {
+			require.Contains(t, have.GetFinalizers(), netv1.Finalizer)
+		}
 		if status, ok := want.Object["status"]; ok {
 			require.Equal(t, status, have.Object["status"], describeKind(want))
 		}
@@ -111,6 +115,30 @@ func TestApply(t *testing.T) {
 	done, err = Apply(ctx, api.Client, p, ApplyOptions{})
 	require.NoError(t, err)
 	require.Equal(t, Applied{Unchanged: len(p.Objects)}, done, "it runs again")
+}
+
+func TestConvertedGatewayKeepsItsAddressBeforeFirstLiveSync(t *testing.T) {
+	api := netapitest.Start(t)
+	ctx := context.Background()
+	oldObjects(t, api)
+	p := accepted(t, api)
+	_, err := Apply(ctx, api.Client, p, ApplyOptions{})
+	require.NoError(t, err)
+	e := &netv1.ElasticIP{ObjectMeta: metav1.ObjectMeta{Name: "out-ip", Namespace: tenantA}}
+	require.NoError(t, api.Client.Delete(ctx, e))
+	f := netapitest.NewDeps(t)
+	cfg := netapi.DefaultConfig()
+	cfg.DryRun = true
+	f.SetConfig(cfg)
+	api.Run(t, f.Deps, elasticip.Setup)
+	api.Eventually(t, e, func() bool {
+		ready := meta.FindStatusCondition(e.Status.Conditions, netv1.ConditionReady)
+		return ready != nil && ready.Reason == netv1.ReasonInUse
+	})
+	require.NotNil(t, e.DeletionTimestamp)
+	require.Contains(t, e.Finalizers, netv1.Finalizer)
+	require.Equal(t, []string{"203.0.113.21"}, e.Status.Addresses)
+	require.Contains(t, e.Status.UsedBy, netv1.KindName{Kind: "InternetGateway", Name: "out-ip"})
 }
 
 func TestApplyRefusesMissingConversionFinalizers(t *testing.T) {

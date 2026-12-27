@@ -23,7 +23,7 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 		narrow  = "10.1.0.0/24"
 		manual  = "10.2.0.0/24"
 	)
-	for _, step := range []string{"apply", "delete before first sync", "refused"} {
+	for _, step := range []string{"apply", "delete before first sync", "refused", "original pending", "edited before sync"} {
 		t.Run(step, func(t *testing.T) {
 			ctx := context.Background()
 			api, f := netapitest.Start(t), netapitest.NewDeps(t)
@@ -82,8 +82,23 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 				require.NoError(t, api.Client.Delete(ctx, g))
 			case "refused":
 				// The referenced Network is missing.
+			case "original pending", "edited before sync":
+				n := netapitest.Network(ns, "net", narrow)
+				s := netapitest.Subnet(ns, "pending", "net", narrow)
+				e := netapitest.ElasticIP(ns, "nat")
+				api.Create(t, n, s, e)
+				if step == "edited before sync" {
+					g.Spec.SubnetRefs = []netv1.LocalRef{{Name: s.Name}}
+					require.NoError(t, api.Client.Update(ctx, g))
+					require.Greater(t, g.Generation, int64(1))
+				}
+				require.Zero(t, g.Status.ObservedGeneration)
 			}
-			require.Equal(t, dryRunRequeue, reconcile().RequeueAfter)
+			requeue := dryRunRequeue
+			if step == "edited before sync" || step == "original pending" {
+				requeue = pendingRequeue
+			}
+			require.Equal(t, requeue, reconcile().RequeueAfter)
 			require.Equal(t, 1, reads)
 			require.NoError(t, api.Client.Get(ctx, key, g))
 			require.Contains(t, g.Finalizers, netv1.Finalizer)
@@ -94,11 +109,16 @@ func TestConvertedGatewayRetiresOnlyItsOriginalSNATs(t *testing.T) {
 			require.Equal(t, 2, reads)
 			if step != "delete before first sync" {
 				require.NoError(t, api.Client.Get(ctx, key, g))
-				require.Nil(t, g.Status.LegacySNAT)
-				if step == "apply" {
+				if step == "original pending" {
+					require.NotNil(t, g.Status.LegacySNAT)
+					require.Equal(t, address, g.Status.Address)
+					require.Equal(t, map[string]string{broad: "", manual: ""}, rows())
+				} else if step == "apply" {
+					require.Nil(t, g.Status.LegacySNAT)
 					o := netapi.Owner{Kind: kind, Name: g.Name, Namespace: ns, UID: g.UID}
 					require.Equal(t, map[string]string{narrow: o.Value(netapi.WriterProgram), manual: ""}, rows())
 				} else {
+					require.Nil(t, g.Status.LegacySNAT)
 					require.Empty(t, g.Status.Address)
 					require.Equal(t, map[string]string{manual: ""}, rows())
 				}

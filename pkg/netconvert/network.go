@@ -94,8 +94,7 @@ func (c *converter) snatSource(rule *oldSnat) (netip.Prefix, string) {
 	if status.V4IpCidr != "" && status.V4IpCidr != source.String() {
 		return netip.Prefix{}, "status.v4IpCidr " + status.V4IpCidr + " disagrees with the SNAT source " + source.String()
 	}
-	if address, err := netip.ParseAddr(eip.Spec.V4Ip); err != nil || !address.Is4() ||
-		eip.Status.V4Ip != "" && eip.Status.V4Ip != eip.Spec.V4Ip {
+	if !eip.validIPv4() {
 		return netip.Prefix{}, "the OvnEip IPv4 address is missing or disagrees with its status"
 	}
 	if status.V4Eip != "" && status.V4Eip != eip.Spec.V4Ip {

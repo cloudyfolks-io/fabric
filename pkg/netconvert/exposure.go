@@ -136,6 +136,13 @@ func (c *converter) publicEip(eip *oldEip) bool {
 	return eip.Spec.Type == util.OvnEipTypeNAT && external != nil && external.Spec.Purpose == netv1.PurposeAddresses
 }
 
+// A seeded status is an existing IPAM claim. Never seed the requested IPv4
+// address if the engine recorded a different one.
+func (eip *oldEip) validIPv4() bool {
+	ip, err := netip.ParseAddr(eip.Spec.V4Ip)
+	return err == nil && ip.Is4() && (eip.Status.V4Ip == "" || eip.Status.V4Ip == eip.Spec.V4Ip)
+}
+
 func (c *converter) elasticIPs() error {
 	fips, err := c.fips()
 	if err != nil {
@@ -166,6 +173,10 @@ func (c *converter) elasticIPs() error {
 		}
 		if eip.Labels[util.LoadBalancerServiceLabel] != "" {
 			c.skip(object, "the address of a Service; the Service keeps it")
+			continue
+		}
+		if !eip.validIPv4() {
+			c.block(object, "the OvnEip IPv4 address is missing or disagrees with its status")
 			continue
 		}
 		users := map[string]bool{}
@@ -203,6 +214,9 @@ func (c *converter) elasticIPs() error {
 		external := c.external[eip.Spec.ExternalSubnet]
 		spec := netv1.ElasticIPSpec{ExternalNetworkRef: &netv1.LocalRef{Name: external.Name}, Address: eip.Spec.V4Ip}
 		out := &netv1.ElasticIP{ObjectMeta: publicMeta(namespace, name, eip), Spec: spec}
+		// The seeded address is already in use before the first live sync.
+		// Keep it claimed through dry run, including for gateways and balancers.
+		out.Finalizers = []string{netv1.Finalizer}
 		out.Status.Addresses = []string{eip.Spec.V4Ip}
 		out.Status.ExternalNetwork = external.Name
 		switch len(fips[name]) {
@@ -211,7 +225,6 @@ func (c *converter) elasticIPs() error {
 			fip := fips[name][0]
 			if target := c.target(fip, namespace); target != nil {
 				out.Spec.Target = target
-				out.Finalizers = []string{netv1.Finalizer}
 				out.Status.LegacyFIP = &netv1.LegacyFIP{Router: fip.Spec.Vpc, ExternalIP: eip.Spec.V4Ip, LogicalIP: fip.Spec.V4Ip}
 			}
 		default:
@@ -243,11 +256,6 @@ func (c *converter) target(fip oldFip, namespace string) *netv1.WorkloadRef {
 		c.block(object, "the floating IP has no resolved IPv4 address and router")
 		return nil
 	}
-	if external, err := netip.ParseAddr(eip.Spec.V4Ip); err != nil || !external.Is4() ||
-		eip.Status.V4Ip != "" && eip.Status.V4Ip != eip.Spec.V4Ip {
-		c.block(object, "the OvnEip IPv4 address is missing or disagrees with its status")
-		return nil
-	}
 	if status.Ready && (status.Vpc == "" || status.V4Ip == "" || status.V4Eip == "") ||
 		status.Vpc != "" && status.Vpc != fip.Spec.Vpc || status.V4Ip != "" && status.V4Ip != fip.Spec.V4Ip ||
 		status.V4Eip != "" && status.V4Eip != eip.Spec.V4Ip {
@@ -272,9 +280,16 @@ func (c *converter) target(fip oldFip, namespace string) *netv1.WorkloadRef {
 	// Without dynamic routing the engine gives the NAT of a floating IP that names an IP
 	// record the port and the MAC of that record. Only a workload as the target has them.
 	// A VIP has no MAC, so its NAT is not distributed either way.
-	if vpc := c.vpcs[fip.Spec.Vpc]; fip.Spec.IPName != "" && fip.Spec.IPType != util.Vip && vpc != nil && !vpc.Spec.DynamicRouting.IsEnabled() {
+	if fip.Spec.IPName != "" && fip.Spec.IPType != util.Vip {
 		ip := c.ips[fip.Spec.IPName]
-		if ip == nil || ip.Spec.PodName == "" {
+		if ip == nil || ip.Spec.Subnet != record.Name || ip.Spec.Namespace != namespace {
+			c.block(object, "the IP record %s must belong to namespace %s on Subnet %s", fip.Spec.IPName, namespace, record.Name)
+			return nil
+		}
+		if vpc := c.vpcs[fip.Spec.Vpc]; vpc != nil && vpc.Spec.DynamicRouting.IsEnabled() {
+			return &netv1.WorkloadRef{Kind: netv1.WorkloadAddress, SubnetRef: subnetRef, Address: fip.Spec.V4Ip}
+		}
+		if ip.Spec.PodName == "" {
 			c.block(object, "there is no IP record %s of a workload", fip.Spec.IPName)
 			return nil
 		}
@@ -284,7 +299,7 @@ func (c *converter) target(fip oldFip, namespace string) *netv1.WorkloadRef {
 		}
 		return &netv1.WorkloadRef{Kind: kind, Name: ip.Spec.PodName, SubnetRef: subnetRef}
 	}
-	return &netv1.WorkloadRef{Kind: "Address", SubnetRef: subnetRef, Address: fip.Spec.V4Ip}
+	return &netv1.WorkloadRef{Kind: netv1.WorkloadAddress, SubnetRef: subnetRef, Address: fip.Spec.V4Ip}
 }
 
 func (c *converter) internetGateways() error {

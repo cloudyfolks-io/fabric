@@ -24,6 +24,8 @@ spec:
 apiVersion: network.cloudyfolks.io/v1
 kind: ElasticIP
 metadata:
+  finalizers:
+  - network.cloudyfolks.io/fabric
   labels:
     app.kubernetes.io/managed-by: example
     bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
@@ -41,6 +43,8 @@ status:
 apiVersion: network.cloudyfolks.io/v1
 kind: ElasticIP
 metadata:
+  finalizers:
+  - network.cloudyfolks.io/fabric
   labels:
     app.kubernetes.io/managed-by: example
     bedrock.cloudyfolks.com/project-id: 11111111-1111-1111-1111-111111111111
