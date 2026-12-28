@@ -169,6 +169,8 @@ spec:
             value: {{ .Values.handoff.edge.transitVLAN | quote }}
           - name: FABRIC_HANDOFF_DC_VLAN
             value: {{ .Values.handoff.edge.dcVLAN | quote }}
+          - name: FABRIC_HANDOFF_CONTROL_VLAN
+            value: {{ .Values.handoff.controlVLAN | quote }}
           - name: FABRIC_HANDOFF_GATEWAYS
             value: {{ join "," .Values.handoff.gateways | quote }}
           {{- end }}

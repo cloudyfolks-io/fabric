@@ -1,6 +1,6 @@
 // Package edge prepares and verifies an operator-owned, two-port OVN router.
 // The VPC controllers retain ownership of their transit ports, routes and NAT.
-// Run mutations only during a fenced maintenance window with those writers idle.
+// Prepare and Remove require a fenced window. Only the lease holder may Sync.
 package edge
 
 import (
@@ -15,19 +15,18 @@ import (
 // Config describes one handoff. The first pool provides the default next hop.
 // Chassis are listed in descending priority order.
 type Config struct {
-	Name           string    `json:"name"`
-	Provider       string    `json:"provider"`
-	TransitSwitch  string    `json:"transitSwitch"`
-	PreviousSwitch string    `json:"previousSwitch,omitempty"`
-	DCSwitch       string    `json:"dcSwitch,omitempty"`
-	TransitVLAN    int       `json:"transitVLAN"`
-	DCVLAN         int       `json:"dcVLAN"`
-	TransitCIDR    string    `json:"transitCIDR"`
-	TransitMAC     string    `json:"transitMAC"`
-	DCMAC          string    `json:"dcMAC"`
-	Chassis        []string  `json:"chassis"`
-	Pools          []Pool    `json:"pools"`
-	Bindings       []Binding `json:"bindings"`
+	Name          string   `json:"name"`
+	Provider      string   `json:"provider"`
+	TransitSwitch string   `json:"transitSwitch"`
+	DCSwitch      string   `json:"dcSwitch,omitempty"`
+	TransitVLAN   int      `json:"transitVLAN"`
+	ControlVLAN   int      `json:"-"` // Provided by the enclosing gateway configuration.
+	DCVLAN        int      `json:"dcVLAN"`
+	TransitCIDR   string   `json:"transitCIDR"`
+	TransitMAC    string   `json:"transitMAC"`
+	DCMAC         string   `json:"dcMAC"`
+	Chassis       []string `json:"chassis"`
+	Pools         []Pool   `json:"pools"`
 }
 
 type Pool struct {
@@ -35,14 +34,16 @@ type Pool struct {
 	Gateway      string `json:"gateway"`
 }
 
-// Binding ties a public /32 to one existing VPC router port on the transit.
-type Binding struct {
+// A binding ties a public /32 to one existing VPC router port on the transit.
+type binding struct {
 	IP           string `json:"ip"`
 	Router       string `json:"router"`
 	Port         string `json:"port"`
 	NextHop      string `json:"nextHop"`
 	MAC          string `json:"mac"`
 	LoadBalancer bool   `json:"loadBalancer,omitempty"`
+	Peer         string `json:"peer"`
+	PortForward  bool   `json:"portForward,omitempty"` // Direct VIPs sharing a centralized SNAT.
 }
 
 func (c Config) dc() string {
@@ -73,14 +74,14 @@ func (c Config) Validate() error {
 		!identifier.MatchString(c.TransitSwitch) || !identifier.MatchString(c.dc()) || c.dc() == c.TransitSwitch {
 		return errors.New("invalid or overlapping handoff names")
 	}
-	if c.PreviousSwitch != "" && (!identifier.MatchString(c.PreviousSwitch) || c.PreviousSwitch == c.TransitSwitch || c.PreviousSwitch == c.dc()) {
-		return errors.New("invalid or reused previous switch")
-	}
 	if c.TransitVLAN < 1 || c.TransitVLAN > 4094 || c.DCVLAN < 1 || c.DCVLAN > 4094 || c.TransitVLAN == c.DCVLAN {
 		return errors.New("need distinct tagged transit and DC VLANs")
 	}
-	if len(c.Pools) == 0 || len(c.Bindings) == 0 || len(c.Chassis) < 2 || len(c.Chassis) > 32767 {
-		return errors.New("handoff requires pools, address bindings and at least two gateway chassis")
+	if c.ControlVLAN < 1 || c.ControlVLAN > 4094 || c.ControlVLAN == c.TransitVLAN || c.ControlVLAN == c.DCVLAN {
+		return errors.New("missing or reused BGP control VLAN")
+	}
+	if len(c.Pools) == 0 || len(c.Chassis) < 2 || len(c.Chassis) > 32767 {
+		return errors.New("handoff requires pools and at least two gateway chassis")
 	}
 	seen := map[string]bool{}
 	for _, ch := range c.Chassis {
@@ -91,11 +92,12 @@ func (c Config) Validate() error {
 	}
 
 	transit, err := netip.ParsePrefix(c.TransitCIDR)
-	if err != nil || !usable(transit, transit.Addr()) || !validMAC(c.TransitMAC) || !validMAC(c.DCMAC) || c.TransitMAC == c.DCMAC {
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	if err != nil || !usable(transit, transit.Addr()) || !cgnat.Contains(transit.Addr()) || transit.Bits() < cgnat.Bits() || !validMAC(c.TransitMAC) || !validMAC(c.DCMAC) || c.TransitMAC == c.DCMAC {
 		return errors.New("invalid transit CIDR or edge MACs")
 	}
-	reserved := map[string]bool{}
-	ranges := []netip.Prefix{transit}
+	// Public sender eligibility must never include a private or CGNAT source.
+	ranges := []netip.Prefix{cgnat, netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"), netip.MustParsePrefix("192.168.0.0/16")}
 	for _, pool := range c.Pools {
 		p, err := netip.ParsePrefix(pool.PresenceCIDR)
 		gateway, gwErr := netip.ParseAddr(pool.Gateway)
@@ -108,27 +110,40 @@ func (c Config) Validate() error {
 			}
 		}
 		ranges = append(ranges, p)
-		reserved[pool.Gateway], reserved[p.Addr().String()] = true, true
 	}
 
-	ports := map[string]Binding{}
+	return nil
+}
+
+// Validate a projection independently of the current tenants. Persisted
+// metadata must never introduce matches or next hops outside the handoff.
+func (c Config) validateBindings(bindings []binding) error {
+	transit, err := netip.ParsePrefix(c.TransitCIDR)
+	if err != nil {
+		return err
+	}
+	reserved := map[string]bool{}
+	ports := map[string]binding{}
 	byHop := map[string]string{}
 	byMAC := map[string]string{}
 	byRouter := map[string]string{}
-	for _, b := range c.Bindings {
+	for _, b := range bindings {
 		ip, err := netip.ParseAddr(b.IP)
 		hop, hopErr := netip.ParseAddr(b.NextHop)
+		if b.LoadBalancer && b.PortForward {
+			return fmt.Errorf("conflicting address roles for %s", b.IP)
+		}
 		if err != nil || reserved[b.IP] || c.gateway(ip) == "" {
 			return fmt.Errorf("unusable or duplicate public IP %q", b.IP)
 		}
 		reserved[b.IP] = true
 		if hopErr != nil || !usable(transit, hop) || hop == transit.Addr() || !validMAC(b.MAC) ||
-			b.MAC == c.TransitMAC || b.MAC == c.DCMAC || !identifier.MatchString(b.Port) || !identifier.MatchString(b.Router) ||
+			b.MAC == c.TransitMAC || b.MAC == c.DCMAC || !identifier.MatchString(b.Peer) || !identifier.MatchString(b.Port) || !identifier.MatchString(b.Router) ||
 			b.Router == c.Name || b.Port == c.Name+"-transit" || b.Port == c.Name+"-dc" {
 			return fmt.Errorf("invalid transit owner for %s", b.IP)
 		}
 		if prior, ok := ports[b.Port]; ok {
-			if prior.Router != b.Router || prior.MAC != b.MAC || prior.NextHop != b.NextHop {
+			if prior.Peer != b.Peer || prior.Router != b.Router || prior.MAC != b.MAC || prior.NextHop != b.NextHop {
 				return fmt.Errorf("inconsistent addresses for port %s", b.Port)
 			}
 		} else if byHop[b.NextHop] != "" || byMAC[b.MAC] != "" || byRouter[b.Router] != "" {
@@ -141,7 +156,7 @@ func (c Config) Validate() error {
 
 func (c Config) gateway(ip netip.Addr) string {
 	for _, pool := range c.Pools {
-		if p, err := netip.ParsePrefix(pool.PresenceCIDR); err == nil && usable(p, ip) {
+		if p, err := netip.ParsePrefix(pool.PresenceCIDR); err == nil && usable(p, ip) && ip != p.Addr() && ip.String() != pool.Gateway {
 			return pool.Gateway
 		}
 	}

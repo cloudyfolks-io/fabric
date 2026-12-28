@@ -5,10 +5,18 @@
 {{- if or .Values.features.enableHardwareOffload .Values.ovsOvn.dpdkHybrid.enabled }}{{ fail "handoff requires kernel OVS without hardware offload" }}{{ end -}}
 {{- if not (has $h.phase (list "closed" "prepare" "active" "remove")) }}{{ fail "invalid handoff phase" }}{{ end -}}
 {{- if or (lt (len $h.gateways) 3) (ne (len $h.gateways) (len (uniq $h.gateways))) (ne (len $h.gateways) (len ($e.chassis | default list))) }}{{ fail "handoff needs three or more distinct gateway nodes and matching chassis" }}{{ end -}}
-{{- if or (not $e.bindings) (not $e.transitCIDR) (not $e.provider) (not $e.name) (not $e.transitSwitch) (not $h.previousSwitch) (eq $e.transitSwitch $h.previousSwitch) (not $e.dcVLAN) (not $e.transitVLAN) (eq (int $e.dcVLAN) (int $e.transitVLAN)) }}{{ fail "handoff requires explicit bindings, disjoint switches and VLANs" }}{{ end -}}
-{{- if and .Values.networking.enableSsl (or (not (hasPrefix "ssl:" $h.northbound)) (not (hasPrefix "ssl:" $h.southbound))) }}{{ fail "handoff must use SSL endpoints when OVN TLS is enabled" }}{{ end -}}
-{{- $_ := set $e "previousSwitch" $h.previousSwitch -}}
-{{- $data := mustToJson (dict "uplink" (required "handoff.uplink required" $h.uplink) "edge" $e "requiredPorts" $h.requiredPorts "gateways" $h.gateways "northbound" $h.northbound "southbound" $h.southbound) -}}
+{{- $c := $h.collector -}}
+{{- if not .Values.frr.enabled }}{{ fail "handoff requires the dynamic routing speakers" }}{{ end -}}
+{{- if or (hasKey $e "bindings") (hasKey $e "previousSwitch") (hasKey $h "previousSwitch") (hasKey $h "poolSubnets") }}{{ fail "handoff learns dynamic routes and rejects static migration settings" }}{{ end -}}
+{{- if or (not $e.pools) (not $e.transitCIDR) (not $e.provider) (not $e.name) (not $e.transitSwitch) (not $e.dcVLAN) (not $e.transitVLAN) (not $h.controlVLAN) (ne (len (uniq (list (int $e.dcVLAN) (int $e.transitVLAN) (int $h.controlVLAN)))) 3) }}{{ fail "handoff requires public pools and distinct transit, DC and control VLANs" }}{{ end -}}
+{{- if or (not $c.network) (not $c.image) (not $c.localASN) (not $c.peerASN) (ne (len $h.gateways) (len $c.speakers)) (ne (len $h.gateways) (len $c.receivers)) (ne (len (uniq (concat $c.speakers $c.receivers))) (int (mul 2 (len $h.gateways)))) }}{{ fail "handoff needs one distinct BGP speaker and receiver per gateway" }}{{ end -}}
+{{- range $db := list $h.northbound $h.southbound -}}
+{{- range $endpoint := splitList "," $db -}}
+{{- if or (and $.Values.networking.enableSsl (not (hasPrefix "ssl:" $endpoint))) (and (not $.Values.networking.enableSsl) (not (hasPrefix "tcp:" $endpoint))) }}{{ fail "handoff OVN endpoints must match networking.enableSsl" }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- $collector := pick $c "speakers" "receivers" "localASN" "peerASN" -}}
+{{- $data := mustToJson (dict "controlVLAN" $h.controlVLAN "collector" $collector "uplink" (required "handoff.uplink required" $h.uplink) "edge" $e "requiredPorts" $h.requiredPorts "gateways" $h.gateways "northbound" $h.northbound "southbound" $h.southbound) -}}
 {{- $hash := sha256sum $data -}}
 {{- $gen := printf "%s-%s" $h.phase $hash -}}
 apiVersion: coordination.k8s.io/v1
@@ -146,6 +154,9 @@ spec:
               mountPath: /etc/fabric-handoff
               readOnly: true
             {{- if $run }}
+            - name: collector
+              mountPath: /run/fabric-handoff-frr
+              readOnly: true
             - name: ovs
               mountPath: /var/run/openvswitch
             {{- end }}
@@ -159,6 +170,10 @@ spec:
           configMap:
             name: fabric-handoff-{{ $hash | trunc 16 }}
         {{- if $run }}
+        - name: collector
+          hostPath:
+            path: /run/fabric-handoff-frr
+            type: DirectoryOrCreate
         - name: ovs
           hostPath:
             path: /run/openvswitch

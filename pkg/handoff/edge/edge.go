@@ -2,9 +2,11 @@ package edge
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"slices"
 	"strings"
 )
 
@@ -19,41 +21,52 @@ func (c Config) inspect(s snapshot) (plan, row, bool, error) {
 	if err != nil {
 		return plan{}, nil, false, err
 	}
-	for _, b := range c.Bindings {
-		if err := c.checkBinding(s, b); err != nil {
-			return plan{}, nil, false, err
-		}
+	p, err := c.installedPlan(s, sw)
+	if err != nil {
+		return plan{}, nil, false, err
 	}
-	return c.inspectGraph(s, sw, c.build(wire, peers))
+	if p.wire == "" {
+		p = c.build(wire, projection{revision: rand.Text(), writer: "prepare"})
+	} else if wire != p.wire {
+		return plan{}, nil, false, errors.New("changed transit localnet")
+	}
+	p.peers = peers
+	return c.inspectGraph(s, sw, p)
 }
 
-// inspectWithdrawal checks ownership independently from tenant readiness.
-// The old ACL matches must be reconstructed from their original peer names.
-// A missing attachment is acceptable only if no handoff parts remain.
+// Read the original projection, including the then-current tenant patch
+// names. Neither withdrawal nor replacement relies on a deleted VPC.
+func (c Config) installedPlan(s snapshot, sw row) (plan, error) {
+	port, err := s.named(lsp, c.TransitSwitch+"-"+c.Name)
+	if err != nil {
+		return plan{}, err
+	}
+	if port == nil {
+		return c.build("", projection{}), nil
+	}
+	wire := port.one(wireKey)
+	saved := projection{writer: port.one(writerKey), revision: port.one(revisionKey), preferred: port.one(preferredKey)}
+	if sw == nil || sw.one(ownerID) != "" || !identifier.MatchString(wire) ||
+		!slices.Contains(c.Chassis, saved.preferred) || !identifier.MatchString(saved.writer) || !identifier.MatchString(saved.revision) ||
+		json.Unmarshal([]byte(port.one(bindingsKey)), &saved.bindings) != nil {
+		return plan{}, errors.New("invalid or missing handoff projection")
+	}
+	if err := c.validateBindings(saved.bindings); err != nil {
+		return plan{}, err
+	}
+	return c.build(wire, saved), nil
+}
+
 func (c Config) inspectWithdrawal(s snapshot) (row, bool, error) {
 	sw, err := s.named(ls, c.TransitSwitch)
 	if err != nil {
 		return nil, false, err
 	}
-	port, err := s.named(lsp, c.TransitSwitch+"-"+c.Name)
+	p, err := c.installedPlan(s, sw)
 	if err != nil {
 		return nil, false, err
 	}
-	wire := port.one(wireKey)
-	peers := make(map[string]string)
-	if port != nil {
-		if !identifier.MatchString(wire) || sw == nil || sw.one(ownerID) != "" {
-			return nil, false, errors.New("cannot establish ownership of transit attachment")
-		}
-		for i, b := range c.Bindings {
-			peer := port.one(peerKey + strconv.Itoa(i))
-			if !identifier.MatchString(peer) {
-				return nil, false, fmt.Errorf("missing original transit peer for %s", b.Port)
-			}
-			peers[b.Port] = peer
-		}
-	}
-	_, _, installed, err := c.inspectGraph(s, sw, c.build(wire, peers))
+	_, _, installed, err := c.inspectGraph(s, sw, p)
 	return sw, installed, err
 }
 
@@ -136,6 +149,13 @@ func (c Config) Prepare(ctx context.Context, db string) error {
 	if err != nil {
 		return err
 	}
+	if installed && (p.writer != "prepare" || p.preferred != c.Chassis[0] || len(p.bindings) > 0) {
+		// Maintenance also begins with a fresh, empty projection.
+		current := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
+		if _, err := current.apply(ctx, db, projection{writer: "prepare", revision: rand.Text(), preferred: c.Chassis[0]}); err != nil {
+			return err
+		}
+	}
 	args := []string{"--wait=hv"}
 	if !installed {
 		args = append(args, guard(ls, sw, "ports", "acls")...)
@@ -157,20 +177,29 @@ func (c Config) Prepare(ctx context.Context, db string) error {
 	return c.Verify(ctx, db)
 }
 
-// Verify is read-only. Callers must withhold renewal on every error.
-func (c Config) Verify(ctx context.Context, db string) error {
+// Snapshot reads and verifies the entire owned graph before lease acquisition.
+// The immutable revision from this read fences a later Sync.
+func (c Config) Snapshot(ctx context.Context, db string) (*Snapshot, error) {
+	c.Chassis = slices.Clone(c.Chassis)
+	c.Pools = slices.Clone(c.Pools)
 	s, err := c.read(ctx, db)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, _, installed, err := c.inspect(s)
+	p, sw, installed, err := c.inspect(s)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !installed {
-		return errors.New("edge has not been prepared")
+		return nil, errors.New("edge has not been prepared")
 	}
-	return nil
+	return &Snapshot{cfg: c, state: s, sw: sw, plan: p}, nil
+}
+
+// Verify is read-only. A healthy graph can have zero eligible addresses.
+func (c Config) Verify(ctx context.Context, db string) error {
+	_, err := c.Snapshot(ctx, db)
+	return err
 }
 
 // Remove requires the original configuration. Stop renewal and prove all
@@ -193,6 +222,7 @@ func (c Config) Remove(ctx context.Context, db string) error {
 		dc, _ := s.named(ls, c.dc())
 		port, _ := s.named(lsp, c.TransitSwitch+"-"+c.Name)
 		args = append(args, guard(ls, sw, "ports", "acls")...)
+		args = append(args, revisionGuard(port)...)
 		args = append(args, guard(router, lr, ownerID, "ports", "static_routes", "policies", "nat")...)
 		args = append(args, guard(ls, dc, ownerID, "ports", "acls")...)
 		args = append(args, "--", "remove", ls, sw.one("_uuid"), "ports", port.one("_uuid"),

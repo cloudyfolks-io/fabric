@@ -448,3 +448,33 @@ func TestHandoffRejectsExternalSwitch(t *testing.T) {
 	require.True(t, gone(api, subnet(en.Name)))
 	require.True(t, gone(api, vlan(en.Name)))
 }
+
+func TestHandoffExternalCarrier(t *testing.T) {
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "ho-public")
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "public-transit")
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_VLAN", "30")
+	t.Setenv("FABRIC_HANDOFF_CONTROL_VLAN", "31")
+	t.Setenv("FABRIC_HANDOFF_DC_VLAN", "101")
+	t.Setenv("FABRIC_HANDOFF_NEXT_HOP", "100.65.0.1")
+	api := start(t)
+	en := external("public-transit", "ho-public", "100.65.0.0/16", "100.65.0.1", 30)
+	en.Spec.Purpose = netv1.PurposeTransit
+	provider := netapitest.ProviderNetwork("ho-public")
+	provider.Spec.DefaultInterface = "eth-handoff"
+	alias := netapitest.ProviderNetwork("ho-alias")
+	alias.Spec.DefaultInterface = provider.Spec.DefaultInterface
+	api.Create(t, provider, alias, en)
+	record := subnet(en.Name)
+	api.Eventually(t, record, func() bool { return record.Spec.Vlan != "" })
+	require.Equal(t, en.Spec.Gateways[0], record.Spec.Gateway)
+	for _, rogue := range []*netv1.ExternalNetwork{
+		external("rogue-alias", "ho-alias", "198.18.220.0/24", "198.18.220.1", 31),
+		external("rogue-control", "ho-public", "198.18.221.0/24", "198.18.221.1", 31),
+		external("rogue-dc", "ho-public", "198.18.222.0/24", "198.18.222.1", 101),
+		external("rogue-transit", "ho-public", "198.18.223.0/24", "198.18.223.1", 30),
+	} {
+		api.Create(t, rogue)
+		api.Eventually(t, rogue, reason(rogue, netv1.ConditionAccepted, netv1.ReasonNotPermitted))
+		require.True(t, gone(api, subnet(rogue.Name)))
+	}
+}

@@ -22,6 +22,7 @@ const handoffDCKey = "fabric-handoff-dc"
 type providerHandoff struct {
 	provider string
 	transit  string
+	control  string
 	dc       string
 	gateway  bool
 }
@@ -35,14 +36,16 @@ func readProviderHandoff(node string) (*providerHandoff, error) {
 	h := &providerHandoff{
 		provider: os.Getenv("FABRIC_HANDOFF_PROVIDER"),
 		transit:  os.Getenv("FABRIC_HANDOFF_TRANSIT_VLAN"),
+		control:  os.Getenv("FABRIC_HANDOFF_CONTROL_VLAN"),
 		dc:       os.Getenv("FABRIC_HANDOFF_DC_VLAN"),
 	}
 	gateways := os.Getenv("FABRIC_HANDOFF_GATEWAYS")
-	if h.provider == "" && h.transit == "" && h.dc == "" && gateways == "" {
+	if h.provider == "" && h.transit == "" && h.dc == "" && h.control == "" && gateways == "" {
 		return nil, nil
 	}
-	if len(validation.IsDNS1123Subdomain(h.provider)) > 0 || !validHandoffVLAN(h.transit) || !validHandoffVLAN(h.dc) || h.transit == h.dc {
-		return nil, fmt.Errorf("gateway handoff requires a provider and two distinct VLANs in 1..4094")
+	if len(validation.IsDNS1123Subdomain(h.provider)) > 0 || !validHandoffVLAN(h.transit) || !validHandoffVLAN(h.dc) ||
+		!validHandoffVLAN(h.control) || h.transit == h.dc || h.control == h.dc || h.control == h.transit {
+		return nil, fmt.Errorf("gateway handoff requires a provider and three distinct VLANs in 1..4094")
 	}
 	for name := range strings.SplitSeq(gateways, ",") {
 		if len(validation.IsDNS1123Subdomain(name)) > 0 {
@@ -77,7 +80,7 @@ func (h *providerHandoff) checkBridgePort(port string) error {
 	if err != nil {
 		return err
 	}
-	if !validHandoffVLAN(tag) || tag == h.dc || tag == h.transit || (mode != "[]" && mode != "access") {
+	if !validHandoffVLAN(tag) || tag == h.dc || tag == h.transit || tag == h.control || (mode != "[]" && mode != "access") {
 		return fmt.Errorf("unmanaged port %s could receive reserved handoff VLANs", port)
 	}
 	return nil
@@ -171,9 +174,13 @@ func (h *providerHandoff) trunks(generic []string) providerTrunks {
 	// OVS treats an empty trunks set as all VLANs.
 	local := []string{"0"}
 	for _, tag := range generic {
-		if tag != "0" && tag != h.transit && tag != h.dc {
+		if tag != "0" && tag != h.transit && tag != h.dc && tag != h.control {
 			local = append(local, tag)
 		}
+	}
+	// Control is a host-only network, with no workload Vlan or localnet.
+	if h.gateway {
+		local = append(local, h.control)
 	}
 	ports := providerTrunks{physical: local, local: local, flood: "[]"}
 	if h.gateway {

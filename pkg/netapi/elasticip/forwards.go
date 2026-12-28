@@ -17,8 +17,9 @@ import (
 
 // forwarding is what the port forwards of an ElasticIP become.
 type forwarding struct {
-	router string
-	rules  map[netip.Addr][]portforward.Rule // by external address
+	router  string
+	transit string
+	rules   map[netip.Addr][]portforward.Rule // by external address
 }
 
 // forwards resolves every forward. One that cannot be resolved is left out and returned as
@@ -127,8 +128,12 @@ func (r *reconciler) applyForwards(owner netapi.Owner, f forwarding, external []
 	if err != nil {
 		return err
 	}
+	sync := r.syncForwards
+	if f.transit != "" {
+		sync = portforward.SyncRouted
+	}
 	for _, address := range external {
-		if err := r.syncForwards(r.deps.NB, owner, f.router, address, f.rules[address], replaces); err != nil {
+		if err := sync(r.deps.NB, owner, f.router, address, f.rules[address], replaces); err != nil {
 			return err
 		}
 	}

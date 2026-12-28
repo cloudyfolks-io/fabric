@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +12,7 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -175,8 +175,8 @@ func (c *Controller) handleAddVlan(key string) error {
 }
 
 func (c *Controller) checkVlanConflict(vlan *fabricv1.Vlan) error {
-	if h := handoffPolicy(); h.provider != "" && vlan.Spec.Provider == h.provider && strconv.Itoa(vlan.Spec.ID) == h.dcTag {
-		return fmt.Errorf("DC VLAN %d of provider %s is reserved for the gateway handoff", vlan.Spec.ID, h.provider)
+	if route.EdgeVLAN(vlan.Spec.Provider, vlan.Spec.ID) {
+		return fmt.Errorf("edge VLAN %d of provider %s is reserved for the gateway handoff", vlan.Spec.ID, vlan.Spec.Provider)
 	}
 	vlans, err := c.vlansLister.List(labels.Everything())
 	if err != nil {

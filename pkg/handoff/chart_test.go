@@ -43,12 +43,13 @@ func TestHandoffChart(t *testing.T) {
 	const chart = "../../charts/fabric"
 	for _, phase := range []string{"prepare", "active", "closed", "remove"} {
 		t.Run(phase, func(t *testing.T) {
-			raw, err := exec.CommandContext(t.Context(), "helm", "template", "fabric", chart, "-f", chart+"/tests/values/handoff.yaml", "--set", "namespace=default", "--set", "handoff.phase="+phase, "--set", "global.registry.imagePullSecrets[0]=example", "--show-only", "templates/handoff/handoff.yaml").Output()
+			raw, err := exec.CommandContext(t.Context(), "helm", "template", "fabric", chart, "-f", chart+"/tests/values/handoff.yaml", "--set", "namespace=default", "--set", "handoff.phase="+phase, "--set", "global.registry.imagePullSecrets[0]=example", "--show-only", "templates/handoff/handoff.yaml", "--show-only", "templates/handoff/collector.yaml").Output()
 			if err != nil {
 				t.Fatal(err)
 			}
 			reader := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
 			var config, generation string
+			receivers := 0
 			for {
 				obj := &unstructured.Unstructured{}
 				if err := reader.Decode(obj); errors.Is(err, io.EOF) {
@@ -64,7 +65,31 @@ func TestHandoffChart(t *testing.T) {
 				}
 				switch obj.GetKind() {
 				case "ConfigMap":
+					if strings.HasPrefix(obj.GetName(), "fabric-handoff-collector-") {
+						continue
+					}
 					config, _, err = unstructured.NestedString(obj.Object, "data", "config.json")
+				case "Deployment":
+					receivers++
+					token, ok, _ := unstructured.NestedBool(obj.Object, "spec", "template", "spec", "automountServiceAccountToken")
+					if host, _, _ := unstructured.NestedBool(obj.Object, "spec", "template", "spec", "hostNetwork"); host || token || !ok {
+						t.Fatal("collector must be isolated from the host network and API")
+					}
+					containers, _, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+					if err != nil || len(containers) != 1 {
+						t.Fatal("expected a single collector")
+					}
+					mounts, _, _ := unstructured.NestedSlice(containers[0].(map[string]any), "volumeMounts")
+					receiver := ""
+					for _, mount := range mounts {
+						m := mount.(map[string]any)
+						if m["mountPath"] == "/run/frr" {
+							receiver, _ = m["subPath"].(string)
+						}
+					}
+					if receiver != fmt.Sprintf("100.65.0.2%d", receivers) {
+						t.Fatalf("unexpected receiver socket path %q", receiver)
+					}
 				case "Lease":
 					generation = obj.GetAnnotations()[generationKey]
 				}
@@ -80,8 +105,15 @@ func TestHandoffChart(t *testing.T) {
 				!slices.Equal(plan.Gateways, []string{"worker-a", "worker-b", "worker-c"}) {
 				t.Fatal("endpoints and selected nodes must be in the immutable configuration")
 			}
+			if receivers != 3 || plan.Edge.ControlVLAN != 31 || plan.Edge.TransitVLAN != 30 || plan.Edge.TransitSwitch != "public-transit" ||
+				!slices.Equal(plan.Collector.Receivers, []string{"100.65.0.21", "100.65.0.22", "100.65.0.23"}) {
+				t.Fatal("BGP control and CGNAT transit must remain separate")
+			}
 			for _, bad := range []string{
 				config + "{}",
+				strings.Replace(config, `"controlVLAN":31`, `"controlVLAN":30`, 1),
+				strings.Replace(config, "100.65.0.22", "100.65.0.11", 1),
+				strings.Replace(config, `"edge":{`, `"edge":{"bindings":[],`, 1),
 				strings.Replace(config, "worker-b", "worker-a", 1),
 				strings.Replace(config, "northbound", "unknown", 1),
 			} {

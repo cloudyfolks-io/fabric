@@ -260,8 +260,12 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 		return ctrl.Result{}, err
 	}
 	problem = cmp.Or(front.Conflict, problem)
-	_, selected := route.For(router)
-	routedVIP := selected && front.ExternalNetwork != ""
+	var pool, carrier *netv1.ExternalNetwork
+	var carrierErr error
+	if front.ExternalNetwork != "" && router != "" {
+		pool, carrier, carrierErr = r.carrier(ctx, front.ExternalNetwork)
+	}
+	routedVIP := carrier != nil && route.Reserved(carrier.Status.OVNName)
 	network, switches, err := r.place(ctx, router, routedVIP)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -270,11 +274,25 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if routedVIP && len(rows) != 0 {
-		// Check the public carrier before installing a VIP the edge can route.
-		// Empty plans must still withdraw previously programmed listeners.
-		if err := r.announce(ctx, network, front, dry); err != nil {
-			return ctrl.Result{}, err
+	// Empty plans must withdraw old listeners even if the carrier is gone.
+	if len(rows) != 0 && route.Enabled() {
+		if carrierErr != nil {
+			return ctrl.Result{}, carrierErr
+		}
+		if carrier != nil && carrier.Status.OVNName == "" {
+			return ctrl.Result{}, &pending{netv1.ReasonPending, "waiting for the carrier " + carrier.Name}
+		}
+		if routedVIP {
+			defer netapi.LockHandoffClaim(lb.Namespace, lb.Spec.Frontend.ElasticIPRef.Name)()
+			leg, err := netapi.PublicHandoff(r.deps.NB, router, pool, carrier)
+			if err != nil {
+				return ctrl.Result{}, &pending{netv1.ReasonPending, err.Error()}
+			}
+			for _, address := range front.Addresses {
+				if err := netapi.CheckHandoffListener(ctx, r.deps.NB, router, leg, address, ownerOf(lb)); err != nil {
+					return ctrl.Result{}, &pending{netv1.ReasonPending, err.Error()}
+				}
+			}
 		}
 	}
 	if err := r.deps.Program.Apply(ctx, ownerOf(lb), nil, rows); err != nil {
@@ -295,8 +313,11 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 	}
 	lb.Status.Listeners = listenerStatus(served, front.Addresses, resolved, health)
 
-	if !routedVIP && front.ExternalNetwork != "" && network != nil {
-		if err := r.announce(ctx, network, front, dry); err != nil {
+	if carrierErr != nil {
+		return result, carrierErr
+	}
+	if !routedVIP && carrier != nil && network != nil {
+		if err := r.announce(network, carrier, front, dry); err != nil {
 			return result, err
 		}
 	}
@@ -457,33 +478,27 @@ func listenerStatus(lb *netv1.LoadBalancer, addresses []string, resolved []targe
 	return out
 }
 
-// announce makes the address reachable once the router is on the network that carries it,
-// which the Network controller sees to. With BGP that is the transit network and not the one
-// of the address.
-func (r *reconciler) announce(ctx context.Context, network *netv1.Network, front frontend, dry bool) error {
-	carrier := &netv1.ExternalNetwork{}
-	if err := r.client.Get(ctx, client.ObjectKey{Name: front.ExternalNetwork}, carrier); err != nil {
-		return err
+func (r *reconciler) carrier(ctx context.Context, external string) (*netv1.ExternalNetwork, *netv1.ExternalNetwork, error) {
+	pool := &netv1.ExternalNetwork{}
+	if err := r.client.Get(ctx, client.ObjectKey{Name: external}, pool); err != nil {
+		return nil, nil, err
 	}
-	pool := carrier
-	if ref := carrier.Spec.BGPTransitRef; carrier.Spec.Announce == netv1.AnnounceBGP && ref != nil {
+	carrier := pool
+	if ref := pool.Spec.BGPTransitRef; pool.Spec.Announce == netv1.AnnounceBGP && ref != nil {
 		carrier = &netv1.ExternalNetwork{}
 		if err := r.client.Get(ctx, client.ObjectKey{Name: ref.Name}, carrier); err != nil {
 			if client.IgnoreNotFound(err) != nil {
-				return err
+				return nil, nil, err
 			}
-			return &pending{netv1.ReasonPending, "there is no transit ExternalNetwork " + ref.Name}
+			return nil, nil, &pending{netv1.ReasonPending, "there is no transit ExternalNetwork " + ref.Name}
 		}
 	}
-	handoff, err := netapi.PublicHandoff(r.deps.NB, network.Status.OVNName, pool, carrier)
-	if err != nil {
-		return &pending{netv1.ReasonPending, err.Error()}
-	}
-	if handoff != "" {
-		// The dedicated edge alone publishes this VIP on the DC link.
-		// Enabling router GARP on the internal transit would be incorrect.
-		return nil
-	}
+	return pool, carrier, nil
+}
+
+// The handoff edge answers for routed VIPs on the DC link. All other
+// frontends use the normal announcement on their carrier.
+func (r *reconciler) announce(network *netv1.Network, carrier *netv1.ExternalNetwork, front frontend, dry bool) error {
 	if !slices.ContainsFunc(network.Status.ExternalAddresses, func(a netv1.ExternalAddress) bool {
 		return a.ExternalNetwork == carrier.Name
 	}) {

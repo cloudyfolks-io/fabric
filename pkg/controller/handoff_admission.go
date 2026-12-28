@@ -3,7 +3,7 @@ package controller
 import (
 	"fmt"
 	"os"
-	"strconv"
+	"slices"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
@@ -15,7 +15,7 @@ import (
 // tag on an unrelated provider is still an ordinary tenant network.
 type handoffAdmission struct {
 	provider, edge, transit, dc string
-	transitTag, dcTag           string
+	nextHop                     string
 }
 
 func handoffPolicy() handoffAdmission {
@@ -27,8 +27,7 @@ func handoffPolicy() handoffAdmission {
 		if h.dc == "" && h.edge != "" {
 			h.dc = h.edge + "-dc"
 		}
-		h.transitTag = os.Getenv("FABRIC_HANDOFF_TRANSIT_VLAN")
-		h.dcTag = os.Getenv("FABRIC_HANDOFF_DC_VLAN")
+		h.nextHop = os.Getenv("FABRIC_HANDOFF_NEXT_HOP")
 	}
 	return h
 }
@@ -38,8 +37,7 @@ func (h handoffAdmission) switchReserved(name string) bool {
 }
 
 func (h handoffAdmission) tagReserved(id int) bool {
-	tag := strconv.Itoa(id)
-	return tag == h.transitTag || tag == h.dcTag
+	return route.TransitVLAN(h.provider, id) || route.EdgeVLAN(h.provider, id)
 }
 
 func (h handoffAdmission) ownsRouter(name string) bool {
@@ -58,11 +56,20 @@ func (h handoffAdmission) checkVpc(vpc *fabricv1.Vpc) error {
 			return fmt.Errorf("peering to handoff router %s is forbidden", peer.RemoteVpc)
 		}
 	}
-	for _, name := range vpc.Spec.ExtraExternalSubnets {
-		if h.switchReserved(name) {
-			if _, allowed := route.For(vpc.Name); !allowed || name != h.transit {
-				return fmt.Errorf("VPC %s cannot attach to handoff switch %s", vpc.Name, name)
-			}
+	if slices.Contains(vpc.Spec.ExtraExternalSubnets, h.dc) {
+		return fmt.Errorf("VPC %s cannot attach to handoff switch %s", vpc.Name, h.dc)
+	}
+	d := vpc.Spec.DynamicRouting
+	if slices.Contains(vpc.Spec.ExtraExternalSubnets, h.transit) || d.IsEnabled() && d.ExternalSubnet == h.transit {
+		// FRR exports this table directly. Connected or static routes would
+		// expose internal destinations to the public edge.
+		unsafeExport := func(kind fabricv1.RedistributeType) bool {
+			return kind != fabricv1.RedistributeNAT && kind != fabricv1.RedistributeLB
+		}
+		if !vpc.Spec.EnableExternal || !slices.Contains(vpc.Spec.ExtraExternalSubnets, h.transit) ||
+			!d.IsEnabled() || d.ExternalSubnet != h.transit || !d.LocalOnly || d.MaintainVrf || d.VrfID == 0 ||
+			len(d.Redistribute) == 0 || slices.ContainsFunc(d.Redistribute, unsafeExport) {
+			return fmt.Errorf("VPC %s requires local dynamic NAT/LB routing on handoff transit %s", vpc.Name, h.transit)
 		}
 	}
 	return nil
@@ -86,19 +93,19 @@ func (h handoffAdmission) checkSubnet(s *fabricv1.Subnet, vlan *fabricv1.Vlan, c
 		return fmt.Errorf("subnet %s conflicts with the isolated handoff edge", s.Name)
 	}
 	transit := false
-	if vlan != nil && vlan.Spec.Provider == h.provider {
-		tag := strconv.Itoa(vlan.Spec.ID)
-		if tag == h.dcTag {
-			return fmt.Errorf("DC VLAN %d of provider %s is reserved", vlan.Spec.ID, h.provider)
+	if vlan != nil {
+		if route.EdgeVLAN(vlan.Spec.Provider, vlan.Spec.ID) {
+			return fmt.Errorf("edge VLAN %d of provider %s is reserved", vlan.Spec.ID, h.provider)
 		}
-		transit = tag == h.transitTag
+		transit = route.TransitVLAN(vlan.Spec.Provider, vlan.Spec.ID)
 	}
 	if transit != (s.Name == h.transit) {
-		return fmt.Errorf("only subnet %s can use handoff VLAN %s on provider %s, and it must use this VLAN", h.transit, h.transitTag, h.provider)
+		return fmt.Errorf("only subnet %s can use the handoff transit VLAN on provider %s, and it must use this VLAN", h.transit, h.provider)
 	}
 	if transit {
 		spec := s.Spec
-		if spec.Provider != util.OvnProvider || spec.Vpc != clusterRouter || spec.CIDRBlock == "" ||
+		if (spec.Provider != util.OvnProvider && spec.Provider != h.transit+".kube-system."+util.OvnProvider) ||
+			spec.Vpc != clusterRouter || spec.CIDRBlock == "" || spec.Gateway == "" || spec.Gateway != h.nextHop ||
 			spec.Default || spec.LogicalGateway || spec.U2OInterconnection || spec.EnableDHCP || spec.EnableIPv6RA ||
 			spec.EnableMulticastSnoop || spec.NatOutgoing || spec.Private || len(spec.Acls) != 0 ||
 			len(spec.Namespaces)+len(spec.NamespaceSelectors)+len(spec.Vips) != 0 || (spec.EnableLb != nil && *spec.EnableLb) {
@@ -109,15 +116,25 @@ func (h handoffAdmission) checkSubnet(s *fabricv1.Subnet, vlan *fabricv1.Vlan, c
 }
 
 // Pods (including Multus and IPAM-only delegates) have no router identity.
-// The only attachments to the transit are operator-listed VPC router ports.
+// The only attachments to the transit are dynamic VPC gateway ports.
 func (c *Controller) checkHandoffAttachment(s *fabricv1.Subnet, router string) error {
 	h := handoffPolicy()
 	if h.provider == "" {
 		return nil
 	}
 	if h.switchReserved(s.Name) {
-		if _, ok := route.For(router); !ok || s.Name != h.transit {
-			return fmt.Errorf("handoff switch %s is reserved for approved gateway ports", s.Name)
+		if router == "" || router == c.config.ClusterRouter || s.Name != h.transit {
+			return fmt.Errorf("handoff switch %s is reserved for dynamic gateway ports", s.Name)
+		}
+		vpc, err := c.vpcsLister.Get(router)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(vpc.Spec.ExtraExternalSubnets, s.Name) {
+			return fmt.Errorf("VPC %s has no configured attachment to %s", router, s.Name)
+		}
+		if err := h.checkVpc(vpc); err != nil {
+			return err
 		}
 	}
 	var vlan *fabricv1.Vlan

@@ -34,7 +34,7 @@ func (r *reconciler) sync(ctx context.Context, en *netv1.ExternalNetwork, dryRun
 		return err
 	}
 	name := recordName(en)
-	if route.Reserved(name) {
+	if route.Reserved(name) && !netapi.HandoffTransit(name, en) {
 		return refuse(netv1.ReasonNotPermitted, "ExternalNetwork cannot own handoff switch %s", name)
 	}
 	owner := netapi.Owner{Kind: kind, Name: en.Name, UID: en.UID}
@@ -60,6 +60,10 @@ func (r *reconciler) sync(ctx context.Context, en *netv1.ExternalNetwork, dryRun
 		if vlan, writeVlan, err = r.vlan(ctx, en, current, dryRun); err != nil {
 			return err
 		}
+	}
+	if vlan != nil && (route.EdgeVLAN(vlan.Spec.Provider, vlan.Spec.ID) ||
+		route.TransitVLAN(vlan.Spec.Provider, vlan.Spec.ID) != route.IsTransit(name)) {
+		return refuse(netv1.ReasonNotPermitted, "VLAN %d on provider %s conflicts with gateway handoff", vlan.Spec.ID, vlan.Spec.Provider)
 	}
 	desired := ranges.subnet(name, vlan)
 	var records []client.Object
@@ -215,6 +219,15 @@ func (r *reconciler) vlan(ctx context.Context, en *netv1.ExternalNetwork, subnet
 		return nil, false, err
 	}
 	id := int(en.Spec.VlanID)
+	// A second ProviderNetwork with identical wiring shares this bridge.
+	// An alias must not make an edge or transit VLAN available to tenants.
+	if route.Enabled() {
+		for name, spec := range specs {
+			if sameWiring(spec, own) && (route.EdgeVLAN(name, id) || route.TransitVLAN(name, id) && !route.IsTransit(recordName(en))) {
+				return nil, false, refuse(netv1.ReasonNotPermitted, "VLAN %d on provider %s is reserved for gateway handoff", id, name)
+			}
+		}
+	}
 	matches := func(v *fabricv1.Vlan) bool {
 		return v.Spec.ID == id && (v.Spec.Provider == provider || sameWiring(specs[v.Spec.Provider], own))
 	}

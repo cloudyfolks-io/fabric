@@ -73,9 +73,13 @@ func CountPrefixesByNextHop(data []byte) (map[string]int, error) {
 }
 
 func readSnapshot(frrDir, name string) ([]byte, bool) {
+	return readSnapshotWithin(frrDir, name, snapshotMaxAge)
+}
+
+func readSnapshotWithin(frrDir, name string, maxAge time.Duration) ([]byte, bool) {
 	path := filepath.Join(frrDir, name)
 	info, err := os.Stat(path)
-	if err != nil || time.Since(info.ModTime()) > snapshotMaxAge {
+	if err != nil || time.Since(info.ModTime()) > maxAge {
 		return nil, false
 	}
 	data, err := os.ReadFile(path)

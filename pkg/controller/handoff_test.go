@@ -8,43 +8,46 @@ import (
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
-	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
-func TestHandoffNATPort(t *testing.T) {
-	t.Setenv("FABRIC_HANDOFF_ROUTERS", "vpc-a,vpc-b")
-	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "edge-transit")
-	t.Setenv("FABRIC_HANDOFF_PREVIOUS_SWITCH", "old")
-	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc-a"}, Spec: fabricv1.VpcSpec{
-		EnableExternal: true, ExtraExternalSubnets: []string{"services", "edge-transit"},
+func handoffVPC() *fabricv1.Vpc {
+	return &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc-a"}, Spec: fabricv1.VpcSpec{
+		EnableExternal: true, EnableBfd: true, ExtraExternalSubnets: []string{"services", "transit"},
+		DynamicRouting: &fabricv1.VpcDynamicRouting{
+			Enabled: true, ExternalSubnet: "transit", VrfID: 60002, LocalOnly: true,
+			Redistribute: []fabricv1.RedistributeType{fabricv1.RedistributeNAT, fabricv1.RedistributeLB},
+		},
 	}}
-	other := vpc.DeepCopy()
-	other.Name = "vpc"
+}
+
+func TestHandoffNATPort(t *testing.T) {
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "public")
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "transit")
+	t.Setenv("FABRIC_HANDOFF_DC_SWITCH", "carrier")
+	vpc := handoffVPC()
+	other := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc"}}
 	fc, err := newFakeControllerWithOptions(t, &FakeControllerOptions{Vpcs: []*fabricv1.Vpc{vpc, other}})
 	require.NoError(t, err)
 	c := fc.fakeController
-	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-edge-transit", true).Return(&ovnnb.LogicalRouterPort{UUID: "public-leg"}, nil)
-	id, err := c.natGatewayPort("vpc-a", "edge-transit")
-	require.NoError(t, err)
-	require.Equal(t, "public-leg", id)
+	// The allocation pool has no LRP. The existing CGNAT LRP carries
+	// multiple public pools without consuming an address from either.
+	for _, pool := range []string{"pool-a", "pool-b", "transit"} {
+		if pool != "transit" {
+			fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-"+pool, true).Return(nil, nil)
+		}
+		fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-transit", false).Return(&ovnnb.LogicalRouterPort{UUID: "public-leg"}, nil)
+		id, err := c.natGatewayPort("vpc-a", pool)
+		require.NoError(t, err)
+		require.Equal(t, "public-leg", id)
+	}
 	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-services", true).Return(nil, nil)
 	_, err = c.natGatewayPort("vpc-a", "services")
 	require.ErrorContains(t, err, "vpc-a-services")
 	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-services", true).Return(&ovnnb.LogicalRouterPort{UUID: "services-leg"}, nil)
-	id, err = c.natGatewayPort("vpc-a", "services")
+	id, err := c.natGatewayPort("vpc-a", "services")
 	require.NoError(t, err)
 	require.Equal(t, "services-leg", id)
-	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-shared", true).Return(&ovnnb.LogicalRouterPort{UUID: "shared-leg", ExternalIDs: map[string]string{util.RouterPortKey: "shared"}}, nil)
-	id, err = c.natGatewayPort("vpc-a", "shared")
-	require.NoError(t, err)
-	require.Equal(t, "shared-leg", id)
-	fc.mockOvnClient.EXPECT().GetLogicalRouterPort("vpc-a-unknown-leg", true).Return(&ovnnb.LogicalRouterPort{UUID: "unknown"}, nil)
-	_, err = c.natGatewayPort("vpc-a", "unknown-leg")
-	require.Error(t, err)
 	id, err = c.natGatewayPort("vpc", "pool")
 	require.NoError(t, err)
 	require.Empty(t, id)
-	t.Setenv("FABRIC_HANDOFF_PREVIOUS_SWITCH", "services")
-	_, err = c.natGatewayPort("vpc-a", "pool")
-	require.ErrorContains(t, err, "exclusively")
 }

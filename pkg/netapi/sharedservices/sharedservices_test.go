@@ -533,7 +533,7 @@ func TestHandoffWaitsForServicesPort(t *testing.T) {
 	e := newEnv(t)
 	ext := e.shared("services-handoff")
 	n := e.network("handoff")
-	t.Setenv("FABRIC_HANDOFF_ROUTERS", n.Status.OVNName)
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "public-transit")
 	e.f.Router.Fail(context.DeadlineExceeded)
 	e.run()
 	identity := e.identity(n)

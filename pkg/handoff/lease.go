@@ -38,22 +38,46 @@ type elector struct {
 	uid                  types.UID
 	observed, written    string
 	since                time.Duration
+	writer               string
+	lastPermit           time.Duration
 }
 
-func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
+func (e *elector) observe(ctx context.Context) (*coordination.Lease, time.Duration, error) {
 	l, err := e.client.Get(ctx, leaseName, metav1.GetOptions{})
 	if err != nil {
-		return 0, fmt.Errorf("read handoff lease: %w", err)
+		return nil, 0, fmt.Errorf("read handoff lease: %w", err)
 	}
 	if l.UID == "" || l.ResourceVersion == "" || l.DeletionTimestamp != nil || locked(l) || e.generation == "" || l.Annotations[generationKey] != e.generation {
-		return 0, errors.New("missing, retiring or mismatched handoff lease")
+		return nil, 0, errors.New("missing, retiring or mismatched handoff lease")
 	}
 	now, err := e.now()
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if e.uid != l.UID || e.observed != l.ResourceVersion || now < e.since {
 		e.uid, e.observed, e.since, e.written = l.UID, l.ResourceVersion, now, ""
+	}
+	return l, now, nil
+}
+
+// Give the current OVN redirect owner first choice. If its uplink or local
+// collector fails while Geneve remains healthy, the other gateways can
+// eventually contend. A later acquire must still win the same Lease CAS.
+func (e *elector) standbyReady(ctx context.Context, index int) error {
+	_, now, err := e.observe(ctx)
+	if err != nil {
+		return err
+	}
+	if now-e.since < reservation+time.Duration(2+index)*time.Second {
+		return errStandby
+	}
+	return nil
+}
+
+func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
+	l, now, err := e.observe(ctx)
+	if err != nil {
+		return 0, err
 	}
 	renewed := e.written == l.ResourceVersion && l.Spec.HolderIdentity != nil && *l.Spec.HolderIdentity == e.identity
 	if !renewed && now-e.since < reservation {
@@ -85,6 +109,13 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 		out.Annotations[generationKey] != e.generation || out.Spec.HolderIdentity == nil || *out.Spec.HolderIdentity != e.identity {
 		return 0, errors.New("lease update was not confirmed")
 	}
+	// Force a new OVN revision for each tenure, including a return to the
+	// same process after its old permit elapsed or the Lease was recreated.
+	if !renewed || now >= e.lastPermit {
+		e.writer = e.identity + "/" + string(out.UID) + "/" + out.ResourceVersion
+	}
+	e.lastPermit = cutoff
+	e.since = now
 	e.observed, e.written = out.ResourceVersion, out.ResourceVersion
 	if err := before(e.now, cutoff); err != nil {
 		return 0, err

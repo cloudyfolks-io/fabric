@@ -387,7 +387,7 @@ func TestProgrammerRefusal(t *testing.T) {
 // That address is its claim, so a later refusal takes the rows and leaves it.
 func TestInternalFrontendKeepsItsAddress(t *testing.T) {
 	e := newEnv(t)
-	t.Setenv("FABRIC_HANDOFF_ROUTERS", e.router)
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "public-transit")
 	e.setTargets(80, e.backends("10.0.1.10"))
 	refuse := atomic.Bool{}
 	e.internal = func(ctx context.Context, c client.Client, _ *netapi.Deps, lb *netv1.LoadBalancer) ([]string, string, error) {
@@ -661,21 +661,25 @@ func TestPodChurnAndSlowBalancers(t *testing.T) {
 
 func TestHandoffVIP(t *testing.T) {
 	e := newEnv(t)
-	e.api.Handoff(t, e.router, e.extName)
+	leg := e.api.Handoff(t, e.extName)
 	require.NoError(t, e.f.OVN.CreateLogicalRouter(e.router))
-	require.NoError(t, e.f.OVN.CreateLogicalRouterPort(e.router, e.router+"-isolated", "00:00:5e:00:53:02", []string{"100.70.1.11/16"}))
+	netapitest.DynamicRouter(t, e.f.OVN, e.router)
+	require.NoError(t, e.f.OVN.CreateLogicalRouterPort(e.router, e.router+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
 	backends := e.backends("10.0.1.10")
 	e.setTargets(80, backends)
 	e.f.Deps.Program = program.New(e.f.OVN, e.f.Deps.Config)
 	lb := e.create(t, "l")
 	ctx := context.Background()
-	// Seed the previous placement to exercise removal of an existing
-	// switch attachment using the real northbound programmer.
-	initial := netapi.LB{Router: e.router, Switches: []string{e.ls}, Protocol: "TCP", VIP: "192.0.2.10:80", Backends: backends.Backends}
-	require.NoError(t, e.f.Deps.Program.Apply(ctx, ownerOf(lb), nil, []netapi.LB{initial}))
+	// The previous VPC and its internal switch must lose both the old
+	// backend and any retired listeners in the same OVN transaction.
+	require.NoError(t, e.f.OVN.CreateLogicalRouter("previous"))
+	initial := netapi.LB{Router: "previous", Switches: []string{e.ls}, Protocol: "TCP", VIP: "192.0.2.10:80", Backends: e.backends("10.2.1.11").Backends}
+	retired := initial
+	retired.VIP = "192.0.2.10:81"
+	require.NoError(t, e.f.Deps.Program.Apply(ctx, ownerOf(lb), nil, []netapi.LB{initial, retired}))
 	ls, err := e.f.OVN.GetLogicalSwitch(e.ls, false)
 	require.NoError(t, err)
-	require.Len(t, ls.LoadBalancer, 1)
+	require.Len(t, ls.LoadBalancer, 2)
 	e.run(t)
 	e.ready(t, lb)
 	rows, err := e.f.OVN.ListLoadBalancers(nil)
@@ -686,6 +690,9 @@ func TestHandoffVIP(t *testing.T) {
 	ls, err = e.f.OVN.GetLogicalSwitch(e.ls, false)
 	require.NoError(t, err)
 	require.Empty(t, ls.LoadBalancer)
+	previous, err := e.f.OVN.GetLogicalRouter("previous", false)
+	require.NoError(t, err)
+	require.Empty(t, previous.LoadBalancer)
 	router, err := e.f.OVN.GetLogicalRouter(e.router, false)
 	require.NoError(t, err)
 	require.Equal(t, []string{rows[0].UUID}, router.LoadBalancer)
@@ -696,4 +703,35 @@ func TestHandoffVIP(t *testing.T) {
 		rows, err := e.f.OVN.ListLoadBalancers(nil)
 		return err == nil && len(rows) == 0
 	}, publicWait, publicTick)
+}
+
+func TestHandoffVIPRefusesSNAT(t *testing.T) {
+	e := newEnv(t)
+	leg := e.api.Handoff(t, e.extName)
+	nb := e.f.OVN
+	require.NoError(t, nb.CreateLogicalRouter(e.router))
+	netapitest.DynamicRouter(t, nb, e.router)
+	require.NoError(t, nb.CreateLogicalRouterPort(e.router, e.router+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
+	port, err := nb.GetLogicalRouterPort(e.router+"-"+leg, false)
+	require.NoError(t, err)
+	e.f.Deps.Program = program.New(nb, e.f.Deps.Config, program.WithGatewayPort(func(string, string) (string, error) { return port.UUID, nil }))
+	gw := netapi.Owner{Kind: "InternetGateway", Namespace: e.ns, Name: "gw", UID: "gateway-uid"}
+	snat := netapi.NAT{Router: e.router, Type: "snat", ExternalIP: "192.0.2.10", LogicalIP: "10.0.0.0/16", ExternalNetwork: leg}
+	require.NoError(t, e.f.Deps.Program.Apply(t.Context(), gw, []netapi.NAT{snat}, nil))
+	before, err := nb.ListNats(e.router, "", "", nil)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	e.setTargets(80, e.backends("10.0.1.10"))
+	lb := e.create(t, "l")
+	e.run(t)
+	e.api.Eventually(t, lb, func() bool {
+		c := meta.FindStatusCondition(lb.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonPending && c.Message == netv1.ReasonConflict+": LoadBalancer cannot share NAT address 192.0.2.10"
+	})
+	rows, err := nb.ListLoadBalancers(nil)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	after, err := nb.ListNats(e.router, "", "", nil)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }

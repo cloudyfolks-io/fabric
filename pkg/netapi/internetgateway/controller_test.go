@@ -20,6 +20,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/internetgateway"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
 )
 
 func TestMain(m *testing.M) { netapitest.Main(m) }
@@ -614,13 +615,64 @@ func TestRefusedOnANetworkThatLeavesThroughAPeering(t *testing.T) {
 
 func TestHandoffSNAT(t *testing.T) {
 	w := newWorld(t)
-	w.api.Handoff(t, w.router, w.external)
-	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.router, w.router+"-isolated", "00:00:5e:00:53:02", []string{"100.70.1.11/16"}))
+	leg := w.api.Handoff(t, w.external)
+	netapitest.DynamicRouter(t, w.f.OVN, w.router)
+	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.router, w.router+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
 	w.network("10.1.0.0/16")
 	w.elasticIP("nat", "192.0.2.10")
+	require.NoError(t, w.f.OVN.CreateLoadBalancer("public-vip", "tcp"))
+	require.NoError(t, w.f.OVN.LoadBalancerAddVip("public-vip", "192.0.2.10:2222", "10.1.0.5:22"))
+	require.NoError(t, w.f.OVN.LogicalRouterUpdateLoadBalancers(w.router, "insert", "public-vip"))
 	g := w.gateway("main", "nat")
 	w.ready(g)
 	want := w.snat("192.0.2.10", "10.1.0.0/16")
-	want.ExternalNetwork = "isolated"
+	want.ExternalNetwork = leg
 	w.rows(g, want)
+}
+
+func TestHandoffSNATRefusesForeignVIP(t *testing.T) {
+	w := newWorld(t)
+	leg := w.api.Handoff(t, w.external)
+	nb := w.f.OVN
+	netapitest.DynamicRouter(t, nb, w.router)
+	require.NoError(t, nb.CreateLogicalRouterPort(w.router, w.router+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
+	w.network("10.1.0.0/16")
+	w.elasticIP("nat", "192.0.2.10")
+	require.NoError(t, nb.CreateLogicalRouter("other"))
+	require.NoError(t, nb.CreateLoadBalancer("other-vip", "tcp"))
+	require.NoError(t, nb.LoadBalancerAddVip("other-vip", "192.0.2.10:2222", "10.2.0.5:22"))
+	require.NoError(t, nb.LogicalRouterUpdateLoadBalancers("other", "insert", "other-vip"))
+	g := w.gateway("main", "nat")
+	w.api.Eventually(t, g, func() bool {
+		c := meta.FindStatusCondition(g.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonPending && c.Message == netv1.ReasonConflict+": VIP 192.0.2.10 is not exclusively on router "+w.router
+	})
+	_, programmed := w.f.Program.Of(owner(g))
+	require.False(t, programmed)
+}
+
+func TestHandoffSNATRefusesLoadBalancer(t *testing.T) {
+	w := newWorld(t)
+	leg := w.api.Handoff(t, w.external)
+	nb := w.f.OVN
+	netapitest.DynamicRouter(t, nb, w.router)
+	require.NoError(t, nb.CreateLogicalRouterPort(w.router, w.router+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
+	w.network("10.1.0.0/16")
+	w.elasticIP("nat", "192.0.2.10")
+	lb := netapi.Owner{Kind: "LoadBalancer", Namespace: w.ns, Name: "public", UID: "public-lb"}
+	listener := netapi.LB{Router: w.router, Protocol: "TCP", VIP: "192.0.2.10:80", Backends: []netapi.Backend{{Address: "10.1.1.5", Port: 8080}}}
+	require.NoError(t, program.New(nb, w.f.Deps.Config).Apply(t.Context(), lb, nil, []netapi.LB{listener}))
+	before, err := nb.ListLoadBalancers(nil)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	g := w.gateway("main", "nat")
+	w.api.Eventually(t, g, func() bool {
+		c := meta.FindStatusCondition(g.Status.Conditions, netv1.ConditionReady)
+		return c != nil && c.Reason == netv1.ReasonPending && c.Message == netv1.ReasonConflict+": only port forwards can share SNAT address 192.0.2.10"
+	})
+	_, programmed := w.f.Program.Of(owner(g))
+	require.False(t, programmed)
+	after, err := nb.ListLoadBalancers(nil)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }

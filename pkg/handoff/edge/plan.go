@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -18,15 +19,28 @@ type part struct {
 }
 
 const (
-	planKey = "external_ids:fabric_handoff_plan"
-	wireKey = "external_ids:fabric_handoff_wire"
-	peerKey = "external_ids:fabric_handoff_peer_"
+	planKey      = "external_ids:fabric_handoff_plan"
+	wireKey      = "external_ids:fabric_handoff_wire"
+	bindingsKey  = "external_ids:fabric_handoff_bindings"
+	revisionKey  = "external_ids:fabric_handoff_revision"
+	writerKey    = "external_ids:fabric_handoff_writer"
+	preferredKey = "external_ids:fabric_handoff_preferred"
 )
 
+type projection struct {
+	bindings                    []binding
+	writer, revision, preferred string
+}
+
 type plan struct {
-	parts       []part
-	transitPort string
-	transitACLs []string
+	projection
+	wire              string
+	peers             map[string]string
+	dynamicStart      int
+	attachment, proxy row
+	parts             []part
+	transitPort       string
+	transitACLs       []string
 }
 
 func (p *plan) add(table, owner string, r row) string {
@@ -36,16 +50,28 @@ func (p *plan) add(table, owner string, r row) string {
 	return "@" + id
 }
 
-func (c Config) build(wire string, peers map[string]string) plan {
-	var p plan
+func (c Config) build(wire string, active projection) plan {
+	if active.preferred == "" {
+		active.preferred = c.Chassis[0]
+	}
+	p := plan{projection: active, wire: wire}
 	outer, inner := c.Name+"-dc", c.Name+"-transit"
 	dcSwitch := c.dc()
 	toEdge := c.TransitSwitch + "-" + c.Name
 
 	var networks, candidates, ips, links, gateways []string
+	// Keep each chassis in its original graph slot. Change only priorities
+	// when moving one candidate ahead of the others.
+	preferred := slices.Index(c.Chassis, active.preferred)
 	for i, chassis := range c.Chassis {
+		rank := i
+		if i == preferred {
+			rank = 0
+		} else if i < preferred {
+			rank++
+		}
 		candidates = append(candidates, p.add(gateway, c.Name, row{
-			"name": {outer + "_" + chassis}, "chassis_name": {chassis}, "priority": {strconv.Itoa(len(c.Chassis) - i)},
+			"name": {outer + "_" + chassis}, "chassis_name": {chassis}, "priority": {strconv.Itoa(len(c.Chassis) - rank)},
 		}))
 	}
 	for _, pool := range c.Pools {
@@ -53,7 +79,7 @@ func (c Config) build(wire string, peers map[string]string) plan {
 		links = append(links, netip.MustParsePrefix(pool.PresenceCIDR).Masked().String())
 		gateways = append(gateways, pool.Gateway)
 	}
-	for _, b := range c.Bindings {
+	for _, b := range active.bindings {
 		ips = append(ips, b.IP)
 	}
 
@@ -67,23 +93,28 @@ func (c Config) build(wire string, peers map[string]string) plan {
 		"name": {dcSwitch + "-wire"}, "type": {"localnet"}, "addresses": {"unknown"}, "options:network_name": {c.Provider},
 		"tag": {strconv.Itoa(c.DCVLAN)}, "tag_request": {strconv.Itoa(c.DCVLAN)},
 	})
-	proxy := p.add(lsp, c.Name, row{
+	p.proxy = row{
 		"name": {dcSwitch + "-" + c.Name}, "type": {"router"}, "addresses": {"router"}, "options:router-port": {outer},
-		"options:arp_proxy": {c.DCMAC + " " + strings.Join(ips, " ")},
-	})
+	}
+	if len(ips) > 0 {
+		p.proxy["options:arp_proxy"] = []string{c.DCMAC + " " + strings.Join(ips, " ")}
+	}
+	proxy := p.add(lsp, c.Name, p.proxy)
 	// Transit LSP names occur in the owned ACL matches. Store their
 	// original values on our port so withdrawal can verify those ACLs
 	// even after a tenant's controller removes its end of the link.
 	// Every config field is a primitive value or a slice of them.
-	manifest, _ := json.Marshal(c)
-	attachment := row{
+	manifest, _ := json.Marshal(struct {
+		Config
+		Control int
+	}{c, c.ControlVLAN})
+	bindings, _ := json.Marshal(active.bindings)
+	p.attachment = row{
 		"name": {toEdge}, "type": {"router"}, "addresses": {"router"}, "options:router-port": {inner},
+		preferredKey: {active.preferred}, revisionKey: {active.revision}, writerKey: {active.writer}, bindingsKey: {string(bindings)},
 		wireKey: {wire}, planKey: {fmt.Sprintf("%x", sha256.Sum256(manifest))},
 	}
-	for i, b := range c.Bindings {
-		attachment[peerKey+strconv.Itoa(i)] = []string{peers[b.Port]}
-	}
-	p.transitPort = p.add(lsp, c.Name, attachment)
+	p.transitPort = p.add(lsp, c.Name, p.attachment)
 
 	var routes, policies []string
 	addRoute := func(prefix, hop, port string) {
@@ -107,6 +138,10 @@ func (c Config) build(wire string, peers map[string]string) plan {
 		p.transitACLs = append(p.transitACLs, addACL("2000", match, "allow-stateless"))
 	}
 
+	dcACL := addACL("1000", "!(arp || ip4)", "drop")
+	p.add(ls, c.Name, row{"name": {dcSwitch}, "ports": {uplink, proxy}, "acls": {dcACL}})
+	p.dynamicStart = len(p.parts)
+
 	// Physical inter-gateway traffic enters via the localnet. Validate the
 	// source MAC and translated /32 before the router replaces the L2 header.
 	outbound := fmt.Sprintf("inport == %q && outport == %q", inner, outer)
@@ -120,9 +155,9 @@ func (c Config) build(wire string, peers map[string]string) plan {
 		addPolicy("2100", match, "drop", "")
 	}
 	addRoute("0.0.0.0/0", c.Pools[0].Gateway, outer)
-	for _, b := range c.Bindings {
+	for _, b := range active.bindings {
 		allow(fmt.Sprintf("(inport == %q || inport == %q) && eth.src == %s && eth.dst == %s && ip4.src == %s",
-			peers[b.Port], wire, b.MAC, c.TransitMAC, b.IP))
+			b.Peer, wire, b.MAC, c.TransitMAC, b.IP))
 		allow(fmt.Sprintf("(inport == %q || inport == %q) && eth.src == %s && eth.dst == %s && ip4.dst == %s",
 			toEdge, wire, c.TransitMAC, b.MAC, b.IP))
 		addRoute(b.IP+"/32", b.NextHop, inner)
@@ -134,13 +169,13 @@ func (c Config) build(wire string, peers map[string]string) plan {
 		}
 		addPolicy("2000", inbound+" && ip4.dst == "+b.IP, "allow", "")
 	}
-	group := "{" + strings.Join(ips, ", ") + "}"
-	addPolicy("2000", fmt.Sprintf("inport == %q && outport == %q && ip4.src == %s && ip4.dst == %s", inner, inner, group, group), "allow", "")
+	if len(ips) > 0 {
+		group := "{" + strings.Join(ips, ", ") + "}"
+		addPolicy("2000", fmt.Sprintf("inport == %q && outport == %q && ip4.src == %s && ip4.dst == %s", inner, inner, group, group), "allow", "")
+	}
 	addPolicy("1000", "ip", "drop", "")
 	allow("arp")
 	p.transitACLs = append(p.transitACLs, addACL("1000", "1", "drop"))
-	dcACL := addACL("1000", "!(arp || ip4)", "drop")
-	p.add(ls, c.Name, row{"name": {dcSwitch}, "ports": {uplink, proxy}, "acls": {dcACL}})
 	p.add(router, c.Name, row{"name": {c.Name}, "ports": {inside, outside}, "static_routes": routes, "policies": policies})
 	return p
 }

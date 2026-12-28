@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -8,7 +9,7 @@ import (
 )
 
 func TestUplinkGuard(t *testing.T) {
-	u := uplink{nic: "bond0", bridge: "br-public", dc: "101", transit: "31"}
+	u := uplink{nic: "bond0", bridge: "br-public", dc: "101", transit: "31", control: "20"}
 	fields := []string{
 		"br-public", "gw1", "public:br-public,other:br-other", "{}", "[nic, patch, host]", "system", "31",
 		"[0, 20, 31]", "trunk", "[]", "101", "nic", "[0, 20]", "trunk", "[]", "host",
@@ -35,7 +36,7 @@ func TestUplinkGuard(t *testing.T) {
 		{0, "br-other"}, {2, "other:br-public"}, {3, `{hw-offload="true"}`}, {4, "[nic, patch]"},
 		{5, "netdev"}, {6, "[20, 31]"}, {7, "[]"}, {7, "[0, 20]"}, {7, "[0, 20, 31, 32]"},
 		{8, "native-tagged"}, {9, "101"}, {10, "102"}, {12, "[]"}, {12, "[0, 20, 31]"},
-		{12, "[0, 20, 101]"}, {13, "access"}, {14, "31"},
+		{7, "[0, 31]"}, {12, "[0]"}, {12, "[0, 20, 101]"}, {13, "access"}, {14, "31"},
 	} {
 		_, err := parse(unsafe.index, unsafe.value)
 		require.Errorf(t, err, "field %d=%q", unsafe.index, unsafe.value)
@@ -45,13 +46,23 @@ func TestUplinkGuard(t *testing.T) {
 func TestGatewayConnectivity(t *testing.T) {
 	var c Config
 	c.Edge.Chassis = []string{"a", "b", "c"}
-	owner := map[string]string{"A": "a", "B": "b", "C": "c"}
-	peers := `{"data":[["b","192.0.2.2"],["c","192.0.2.3"],["unlisted","192.0.2.4"]]}`
+	c.Edge.Name = "edge"
+	ids := map[string]string{"a": "A", "b": "B", "c": "C", "unlisted": "X"}
+	ports := map[string]string{"cr-edge-dc": "A", "cr-live": "B", "cr-down": "C", "cr-missing": "", "cr-rogue": "X"}
+	peers := [][2]string{{"b", "192.0.2.2"}, {"c", "192.0.2.3"}, {"unlisted", "192.0.2.4"}}
 	links := `{"data":[[["map",[["remote_ip","192.0.2.2"]]],["map",[["state","up"],["forwarding","true"]]]]]}`
-	bound := []string{"A", "B"}
-	require.NoError(t, c.connected("a", owner, bound, peers, links))
-	require.Error(t, c.connected("a", owner, []string{"A", "C"}, peers, links))
-	require.Error(t, c.connected("a", owner, []string{"A", "[]"}, peers, links))
+	active, err := c.reachable("a", ids, ports, peers, links)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"edge-dc": "a", "live": "b"}, active)
+	c.RequiredPorts = []string{"down"}
+	_, err = c.reachable("a", ids, ports, peers, links)
+	require.ErrorContains(t, err, "down")
+	c.RequiredPorts = nil
+	// Healthy standbys can observe the existing owner for a later
+	// lease-protected promotion, even when Geneve remains healthy.
+	standby, err := c.reachable("b", ids, ports, [][2]string{{"a", "192.0.2.2"}}, links)
+	require.NoError(t, err)
+	require.Equal(t, "a", standby["edge-dc"])
 	for _, bad := range []string{
 		`{"data":[]}`,
 		strings.ReplaceAll(links, "true", "false"),
@@ -59,37 +70,38 @@ func TestGatewayConnectivity(t *testing.T) {
 		strings.ReplaceAll(links, "192.0.2.2", "192.0.2.4"),
 		strings.ReplaceAll(links, `"map"`, `"set"`),
 	} {
-		require.Error(t, c.connected("a", owner, []string{"A"}, peers, bad))
+		_, err = c.reachable("a", ids, ports, peers, bad)
+		require.Error(t, err)
 	}
-	ambiguous := strings.ReplaceAll(peers, "192.0.2.3", "192.0.2.2")
-	require.Error(t, c.connected("a", owner, bound, ambiguous, links))
+	_, err = c.reachable("a", ids, ports, append(peers, [2]string{"c", "192.0.2.2"}), links)
+	require.ErrorContains(t, err, "ambiguous")
+	ids["c"] = "B"
+	_, err = c.reachable("a", ids, ports, peers, links)
+	require.ErrorContains(t, err, "duplicate")
+	delete(ids, "c")
+	_, err = c.reachable("a", ids, ports, peers, links)
+	require.NoError(t, err)
+	delete(ids, "b")
+	_, err = c.reachable("a", ids, ports, peers, links)
+	require.ErrorContains(t, err, "majority")
 }
 
-func TestMissingStandby(t *testing.T) {
-	var c Config
-	c.Edge.Chassis = []string{"a", "b", "c"}
-	const snapshot = `{"headings":["_uuid"],"data":[[["uuid","A"]]]}
-	{"headings":["_uuid"],"data":[[["uuid","B"]]]}
-	{"headings":["_uuid"],"data":[]}
-	{"headings":["chassis"],"data":[[["uuid","A"]]]}
-	{"headings":["chassis"],"data":[[["uuid","B"]]]}`
-	ports := []string{"edge", "vpc"}
-	owners, bound, err := c.bindings(snapshot, ports)
+func TestRedirectReferences(t *testing.T) {
+	const input = `{"headings":["logical_port","chassis"],"data":[["cr-live",["uuid","B"]],["cr-absent",["set",[]]]]}`
+	read := func(s string) (map[string]string, error) {
+		return references(json.NewDecoder(strings.NewReader(s)), "logical_port", "chassis")
+	}
+	r, err := read(input)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{"A": "a", "B": "b"}, owners)
-	require.Equal(t, []string{"A", "B"}, bound)
-	peers := `{"data":[["b","192.0.2.2"],["c","192.0.2.3"]]}`
-	links := `{"data":[[["map",[["remote_ip","192.0.2.2"]]],["map",[["state","up"],["forwarding","true"]]]]]}`
-	require.NoError(t, c.connected("a", owners, bound, peers, links))
-	require.ErrorContains(t, c.connected("a", owners, bound, peers, strings.ReplaceAll(links, "192.0.2.2", "192.0.2.3")), "majority")
+	require.Equal(t, map[string]string{"cr-live": "B", "cr-absent": ""}, r)
 	for _, bad := range []string{
-		strings.Replace(snapshot, `"B"`, `"C"`, 1),
-		strings.Replace(snapshot, `"B"`, `"A"`, 1),
-		strings.Replace(snapshot, `[["uuid","B"]]`, `[["set",[]]]`, 1),
-		strings.ReplaceAll(snapshot, `[["uuid","A"]]`, `[["uuid","A"]],[["uuid","B"]]`),
-		snapshot + "{}",
+		strings.Replace(input, "logical_port", "wrong", 1),
+		strings.Replace(input, "cr-live", "cr-absent", 1),
+		strings.Replace(input, `"B"`, `""`, 1),
+		strings.Replace(input, `"set",[]`, `"set",[["uuid","C"],["uuid","A"]]`, 1),
+		strings.Replace(input, `"uuid"`, `"bogus"`, 1),
 	} {
-		_, _, err = c.bindings(bad, ports)
+		_, err = read(bad)
 		require.Error(t, err)
 	}
 }

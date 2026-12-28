@@ -1,6 +1,10 @@
 package frr
 
 import (
+	"encoding/json"
+	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -10,19 +14,19 @@ import (
 
 const (
 	isolationCheckInterval = 2 * time.Second
-	// isolationDetect is how long the node must have no Established
-	// session before it gives up its external gateways. The snapshot of the
-	// BGP summary is at most 5 s old.
+	// Allow two nominal five-second polls and scheduling slack. Missing
+	// handoff state cannot keep a partitioned speaker eligible indefinitely.
+	handoffSnapshotAge = 12 * time.Second
+	handoffPeersFile   = ".fabric-frr-handoff-peers.json"
+	// isolationDetect is how long the node can lack peer connectivity
+	// before it gives up its external gateways.
 	isolationDetect = 5 * time.Second
-	// isolationRecover is how long a session must be Established again
+	// isolationRecover is how long peer connectivity must be healthy again
 	// before the node takes external gateways again.
 	isolationRecover = 10 * time.Second
 )
 
-// isolationTracker turns the BGP sessions of the node into the state that
-// the label BGPIsolatedLabel reports: isolated when no session to any
-// neighbor has been Established for isolationDetect, back after one has
-// been Established for isolationRecover.
+// isolationTracker debounces changes to BGPIsolatedLabel.
 type isolationTracker struct {
 	isolated bool
 	since    time.Time
@@ -46,6 +50,10 @@ func (t *isolationTracker) observe(neighbors []string, peers map[string]BgpPeer,
 			break
 		}
 	}
+	return t.observeHealth(up, now)
+}
+
+func (t *isolationTracker) observeHealth(up bool, now time.Time) bool {
 	if up != t.isolated {
 		t.since = time.Time{}
 		return t.isolated
@@ -61,6 +69,66 @@ func (t *isolationTracker) observe(neighbors []string, peers map[string]BgpPeer,
 		t.isolated, t.since = !t.isolated, time.Time{}
 	}
 	return t.isolated
+}
+
+// handoffHealthy counts only distinct, configured receivers with a matching
+// BGP and single-hop BFD session. A local collector can survive a rack link
+// failure, and unrelated peers can remain up on a different network.
+func handoffHealthy(data []byte, local string, receivers, neighbors []string) bool {
+	if local == "" || len(receivers) < 3 {
+		return false
+	}
+	var sample struct {
+		BGP json.RawMessage
+		BFD []struct {
+			Peer, Local, VRF, Status string
+			Multihop                 bool
+		}
+	}
+	if err := json.Unmarshal(data, &sample); err != nil {
+		return false
+	}
+	peers, err := ParseBgpSummary(sample.BGP)
+	if err != nil {
+		return false
+	}
+	up := make(map[string]bool, len(receivers))
+	for _, s := range sample.BFD {
+		if !slices.Contains(receivers, s.Peer) {
+			continue
+		}
+		_, duplicate := up[s.Peer]
+		up[s.Peer] = !duplicate && s.Local == local && !s.Multihop && s.VRF == "default" && s.Status == "up"
+	}
+	count := 0
+	for peer, bfd := range up {
+		if bfd && slices.Contains(neighbors, peer) && peers[peer].Established {
+			count++
+		}
+	}
+	return count > len(receivers)/2
+}
+
+func (c *Controller) observeIsolation(now time.Time) bool {
+	gateways := strings.Split(os.Getenv("FABRIC_HANDOFF_GATEWAYS"), ",")
+	if i := slices.Index(gateways, c.config.NodeName); c.config.NodeName != "" && i >= 0 {
+		speakers := strings.Split(os.Getenv("FABRIC_HANDOFF_SPEAKERS"), ",")
+		receivers := strings.Split(os.Getenv("FABRIC_HANDOFF_RECEIVERS"), ",")
+		data, fresh := readSnapshotWithin(c.config.FrrDir, handoffPeersFile, handoffSnapshotAge)
+		healthy := fresh && len(speakers) == len(gateways) && len(receivers) == len(gateways) &&
+			handoffHealthy(data, speakers[i], receivers, c.neighbors)
+		return c.isolation.observeHealth(healthy, now)
+	}
+	var peers map[string]BgpPeer
+	known := false
+	if len(c.neighbors) != 0 {
+		if data, ok := readSnapshot(c.config.FrrDir, bgpSummaryFileName); ok {
+			if parsed, err := ParseBgpSummary(data); err == nil {
+				peers, known = parsed, true
+			}
+		}
+	}
+	return c.isolation.observe(c.neighbors, peers, known, now)
 }
 
 // checkIsolation keeps the label BGPIsolatedLabel of the node in step with
@@ -79,23 +147,14 @@ func (c *Controller) checkIsolation() {
 	if c.isolation == nil {
 		c.isolation = &isolationTracker{isolated: labeled}
 	}
-	var peers map[string]BgpPeer
-	known := false
-	if len(c.neighbors) != 0 {
-		if data, ok := readSnapshot(c.config.FrrDir, bgpSummaryFileName); ok {
-			if parsed, err := ParseBgpSummary(data); err == nil {
-				peers, known = parsed, true
-			}
-		}
-	}
-	isolated := c.isolation.observe(c.neighbors, peers, known, time.Now())
+	isolated := c.observeIsolation(time.Now())
 	var patch util.KVPatch
 	switch {
 	case isolated && !labeled:
-		klog.Warningf("node %s has no established BGP session, moving its external gateways away", node.Name)
+		klog.Warningf("node %s lost required BGP connectivity, moving its external gateways away", node.Name)
 		patch = util.KVPatch{util.BGPIsolatedLabel: "true"}
 	case !isolated && labeled:
-		klog.Infof("node %s has an established BGP session again, it takes external gateways again", node.Name)
+		klog.Infof("node %s regained required BGP connectivity and can take external gateways again", node.Name)
 		patch = util.KVPatch{util.BGPIsolatedLabel: nil}
 	default:
 		return

@@ -204,6 +204,9 @@ func TestEgressGatewayRefuses(t *testing.T) {
 		change func(*testing.T, *fixture)
 		reason string
 	}{
+		"reserved-transit": {func(t *testing.T, f *fixture) {
+			t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", f.external.Status.OVNName)
+		}, netv1.ReasonNotPermitted},
 		"address-outside": {func(_ *testing.T, f *fixture) { f.gateway.Spec.Addresses = []string{"198.51.100.1"} }, netv1.ReasonAddressInUse},
 		"address-gateway": {func(_ *testing.T, f *fixture) { f.gateway.Spec.Addresses = []string{"192.0.2.1"} }, netv1.ReasonAddressReserved},
 		"address-held": {func(t *testing.T, f *fixture) {

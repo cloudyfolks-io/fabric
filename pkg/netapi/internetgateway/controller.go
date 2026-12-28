@@ -71,6 +71,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	defer netapi.LockHandoffClaim(gateway.Namespace, gateway.Spec.ElasticIPRef.Name)()
 	p, err := r.plan(ctx, gateway)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -272,6 +273,8 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 			return pending("the router %s is not on the ExternalNetwork %s yet", router, carrier.Name), nil
 		}
 		leg = external.Status.OVNName
+	} else if err := netapi.CheckHandoffSNAT(ctx, r.deps.NB, router, address); err != nil {
+		return pending("%s", err), nil
 	}
 
 	served, err := r.forwardsElsewhere(eip, router)

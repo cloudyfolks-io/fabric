@@ -330,3 +330,19 @@ func TestSyncLeavesATransitSwitch(t *testing.T) {
 	require.NoError(t, Sync(nb, owner, "r1", outside4, []Rule{tcp(80, 80, pod4)}, nil))
 	assert.Equal(t, []string{"s1"}, onSwitches(t, nb, rows(t, nb, "r1")["portforward/ns/web/tcp"].UUID))
 }
+
+func TestHandoffPortForwardPlacement(t *testing.T) {
+	nb := newNB(t, "r1")
+	subnet(t, nb, "r1", "s1", "10.0.0.1/24")
+	rules := []Rule{tcp(443, 8443, pod4)}
+	require.NoError(t, Sync(nb, owner, "r1", outside4, rules, nil))
+	row := rows(t, nb, "r1")["portforward/ns/web/tcp"]
+	require.Equal(t, []string{"s1"}, onSwitches(t, nb, row.UUID))
+	require.NoError(t, SyncRouted(nb, owner, "r1", outside4, rules, nil))
+	require.Equal(t, row.UUID, rows(t, nb, "r1")["portforward/ns/web/tcp"].UUID)
+	require.Empty(t, onSwitches(t, nb, row.UUID))
+	require.NoError(t, SyncRouted(nb, owner, "r1", outside4, rules, nil))
+	require.Equal(t, 2, nb.writes)
+	require.NoError(t, Sync(nb, owner, "r1", outside4, rules, nil))
+	require.Equal(t, []string{"s1"}, onSwitches(t, nb, row.UUID))
+}

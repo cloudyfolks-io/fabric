@@ -23,6 +23,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/feature/portforward"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
@@ -728,23 +729,101 @@ func TestAGatewayOnTheAddressIsAUser(t *testing.T) {
 
 func TestHandoffFloatingAddress(t *testing.T) {
 	w := newWorld(t)
-	w.api.Handoff(t, w.network, w.extnet)
+	leg := w.api.Handoff(t, w.extnet)
 	w.pod("web", "10.0.1.5")
 	eip := w.eip("e", func(s *netv1.ElasticIPSpec) { s.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"} })
 	w.reconcile(eip)
 	requireCondition(t, eip, netv1.ConditionReady, netv1.ReasonPending)
 	require.Empty(t, w.nats(eip))
 
-	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.network, w.network+"-isolated", "00:00:5e:00:53:02", []string{"100.70.1.11/16"}))
+	netapitest.DynamicRouter(t, w.f.OVN, w.network)
+	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.network, w.network+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
 	w.reconcile(eip)
 	requireReady(t, eip)
 	want := w.nat("10.0.1.5", "192.0.2.10", "web")
-	want.LogicalMAC, want.LogicalPort, want.ExternalNetwork = "", "", "isolated"
+	want.LogicalMAC, want.LogicalPort, want.ExternalNetwork = "", "", leg
 	require.Equal(t, []netapi.NAT{want}, w.nats(eip))
 	require.Equal(t, w.extnet, eip.Status.ExternalNetwork)
 
-	w.routerPort(w.network, "old-"+w.extnet)
+	t.Setenv("FABRIC_HANDOFF_NEXT_HOP", "100.65.0.2")
 	w.reconcile(eip)
 	requireCondition(t, eip, netv1.ConditionReady, netv1.ReasonPending)
-	require.Equal(t, []netapi.NAT{want}, w.nats(eip), "never bind back to the stale old port")
+	require.Equal(t, []netapi.NAT{want}, w.nats(eip), "do not bind back to the address pool")
+}
+
+func TestHandoffPortForwardSNAT(t *testing.T) {
+	for _, test := range []string{"same router", "move listener", "different owner", "other router", "floating IP", "other VIP router"} {
+		t.Run(test, func(t *testing.T) {
+			w := newWorld(t)
+			leg := w.api.Handoff(t, w.extnet)
+			nb := w.f.OVN
+			w.f.Deps.Program = program.New(nb, w.f.Deps.Config)
+			netapitest.DynamicRouter(t, nb, w.network)
+			require.NoError(t, nb.CreateLogicalRouterPort(w.network, w.network+"-"+leg, "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
+			require.NoError(t, nb.CreateBareLogicalSwitch(w.record))
+			require.NoError(t, nb.CreateLogicalPatchPort(w.record, w.network, w.record+"-"+w.network, w.network+"-"+w.record, "10.0.1.1/24", ""))
+			w.pod("web", "10.0.1.5")
+			eip := w.eip("forward", func(s *netv1.ElasticIPSpec) {
+				s.PortForwards = []netv1.PortForward{{Protocol: netv1.ProtocolTCP, Port: 2222, TargetPort: 22, Target: netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"}}}
+			})
+			const ip = "192.0.2.10"
+			if test == "move listener" || test == "different owner" {
+				require.NoError(t, nb.CreateLogicalRouter("previous"))
+				previousOwner := w.owner(eip)
+				if test == "different owner" {
+					previousOwner.UID = "another-uid"
+				}
+				rule := portforward.Rule{Protocol: netv1.ProtocolTCP, Port: 2222, TargetPort: 22, Backend: netip.MustParseAddr("10.2.1.11")}
+				retired := rule
+				retired.Port = 3333
+				require.NoError(t, portforward.SyncRouted(nb, previousOwner, "previous", netip.MustParseAddr(ip), []portforward.Rule{rule, retired}, nil))
+			}
+			owner := w.network
+			if test == "other router" || test == "other VIP router" {
+				owner = "other"
+				require.NoError(t, nb.CreateLogicalRouter(owner))
+				require.NoError(t, nb.CreateLogicalRouterPort(owner, owner+"-"+leg, "00:00:5e:00:53:03", []string{"100.65.1.12/16"}))
+			}
+			port, err := nb.GetLogicalRouterPort(owner+"-"+leg, false)
+			require.NoError(t, err)
+			switch test {
+			case "other VIP router":
+				require.NoError(t, nb.CreateLoadBalancer("other-lb", "tcp"))
+				require.NoError(t, nb.LoadBalancerAddVip("other-lb", ip+":443", "10.0.2.1:443"))
+				require.NoError(t, nb.LogicalRouterUpdateLoadBalancers(owner, "insert", "other-lb"))
+			case "floating IP":
+				require.NoError(t, nb.AddNat(owner, ovnnb.NATTypeDNATAndSNAT, ip, "10.0.1.10", "", "", port.UUID, nil))
+			default:
+				require.NoError(t, nb.AddNat(owner, ovnnb.NATTypeSNAT, ip, "10.0.0.0/16", "", "", port.UUID, nil))
+			}
+			before, err := nb.ListNats(owner, "", "", nil)
+			require.NoError(t, err)
+			w.reconcile(eip)
+			after, err := nb.ListNats(owner, "", "", nil)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			lr, err := nb.GetLogicalRouter(w.network, false)
+			require.NoError(t, err)
+			if test == "move listener" || test == "different owner" {
+				previous, err := nb.GetLogicalRouter("previous", false)
+				require.NoError(t, err)
+				require.Equal(t, test == "move listener", len(previous.LoadBalancer) == 0)
+			}
+			if test != "same router" && test != "move listener" {
+				requireCondition(t, eip, netv1.ConditionAccepted, netv1.ReasonConflict)
+				require.Empty(t, lr.LoadBalancer)
+				return
+			}
+			requireReady(t, eip)
+			lbs, err := nb.ListLoadBalancers(nil)
+			require.NoError(t, err)
+			require.Len(t, lbs, 1)
+			require.Equal(t, map[string]string{ip + ":2222": "10.0.1.5:22"}, lbs[0].Vips)
+			require.Equal(t, w.owner(eip).Value(netapi.WriterPortForward), lbs[0].ExternalIDs[netapi.OwnerKey])
+			require.Equal(t, []string{lbs[0].UUID}, lr.LoadBalancer)
+			sw, err := nb.GetLogicalSwitch(w.record, false)
+			require.NoError(t, err)
+			require.Empty(t, sw.LoadBalancer)
+		})
+	}
 }

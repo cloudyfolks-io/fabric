@@ -23,6 +23,7 @@ import (
 	coordination "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/rest"
 
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/collector"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
 )
@@ -30,12 +31,14 @@ import (
 // The Lease annotation and these exact immutable inputs must agree on every
 // renewal. A stale pod or an interrupted rollout cannot reactivate an old plan.
 type Config struct {
-	Edge          edge.Config `json:"edge"`
-	Uplink        string      `json:"uplink"`
-	Gateways      []string    `json:"gateways"`
-	Northbound    string      `json:"northbound"`
-	Southbound    string      `json:"southbound"`
-	RequiredPorts []string    `json:"requiredPorts"`
+	Collector     collector.Config `json:"collector"`
+	ControlVLAN   int              `json:"controlVLAN"`
+	Edge          edge.Config      `json:"edge"`
+	Uplink        string           `json:"uplink"`
+	Gateways      []string         `json:"gateways"`
+	Northbound    string           `json:"northbound"`
+	Southbound    string           `json:"southbound"`
+	RequiredPorts []string         `json:"requiredPorts"`
 }
 
 var validPort = regexp.MustCompile("^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,252}$")
@@ -66,7 +69,11 @@ func readConfig(raw []byte) (Config, error) {
 			return c, errors.New("invalid required port")
 		}
 	}
-	return c, c.Edge.Validate()
+	c.Edge.ControlVLAN = c.ControlVLAN
+	if err := c.Edge.Validate(); err != nil {
+		return c, err
+	}
+	return c, c.Collector.Validate(c.Edge.TransitCIDR, len(c.Gateways))
 }
 
 func digest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
@@ -187,7 +194,8 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lock gateway: %w", err)
 	}
-	u := uplink{nic: c.Uplink, bridge: "br-" + c.Edge.Provider, dc: strconv.Itoa(c.Edge.DCVLAN), transit: strconv.Itoa(c.Edge.TransitVLAN)}
+	u := uplink{nic: c.Uplink, bridge: "br-" + c.Edge.Provider, dc: strconv.Itoa(c.Edge.DCVLAN),
+		transit: strconv.Itoa(c.Edge.TransitVLAN), control: strconv.Itoa(c.ControlVLAN)}
 	if err = u.close(ctx); err != nil {
 		return fmt.Errorf("close before attaching filters: %w", err)
 	}
@@ -206,9 +214,17 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	e.identity = os.Getenv("NODE_NAME") + "-" + u.nic + "-" + rand.Text()
 	log.Printf("armed closed gateway %s", e.identity)
 	var previous string
+	failures := 0
 	for ctx.Err() == nil {
+		priorWrite := e.written
 		attempt, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
 		err = c.renew(attempt, e, u, f, nb, sb)
+		if errors.Is(err, edge.ErrProjectionChanged) && attempt.Err() == nil {
+			// A normal withdrawal can land between the two reads. Start
+			// over under the same deadline, with no extension to the
+			// previous kernel permit until verification succeeds.
+			err = c.renew(attempt, e, u, f, nb, sb)
+		}
 		cancel()
 		status := "forwarding"
 		if err != nil {
@@ -224,27 +240,117 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 			log.Print(status)
 			previous = status
 		}
+		// If we can write the Lease but repeatedly fail to install or
+		// acknowledge the flows, leave enough time for a healthy standby
+		// to take over. Pre-election failures already stop all writes.
+		delay := 400 * time.Millisecond
+		if err == nil || errors.Is(err, errStandby) {
+			failures = 0
+		} else if e.written != "" && priorWrite != e.written {
+			failures++
+			if failures >= 3 {
+				delay = reservation + time.Duration(4+len(c.Gateways))*time.Second
+				failures = 0
+			}
+		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(400 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 	return nil
 }
 
+func (c Config) advertisements(ctx context.Context, index int) (map[string]edge.Advertisement, error) {
+	paths, err := c.Collector.Read(ctx, filepath.Join("/run/fabric-handoff-frr", c.Collector.Receivers[index]), index)
+	if err != nil {
+		return nil, fmt.Errorf("read BGP collector: %w", err)
+	}
+	routes := make(map[string]edge.Advertisement, len(paths))
+	for ip, path := range paths {
+		i := slices.Index(c.Collector.Speakers, path.Peer)
+		if i >= 0 && !slices.Contains(c.Collector.Speakers, path.NextHop) && !slices.Contains(c.Collector.Receivers, path.NextHop) {
+			routes[ip] = edge.Advertisement{NextHop: path.NextHop, Chassis: c.Edge.Chassis[i]}
+		}
+	}
+	return routes, nil
+}
+
 func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter, nb, sb string) error {
+	started, err := e.now()
+	if err != nil {
+		return err
+	}
 	state, err := u.state(ctx)
 	if err != nil {
 		return err
 	}
-	if err = c.eligible(ctx, sb, state.chassis); err != nil {
+	index := slices.Index(c.Gateways, os.Getenv("NODE_NAME"))
+	if index < 0 || state.chassis != c.Edge.Chassis[index] {
+		return errors.New("unexpected local chassis for gateway node")
+	}
+	owners, err := c.eligible(ctx, sb, state.chassis)
+	if err != nil {
 		return err
 	}
-	if err = c.Edge.Verify(ctx, nb); err != nil {
+	standby := owners[c.Edge.Name+"-dc"] != state.chassis
+	if standby {
+		if err = e.standbyReady(ctx, index); err != nil {
+			return err
+		}
+	}
+	// Take the writer revision before reserving the Lease. A suspended
+	// process must never re-read it to retry a write with an old grant.
+	snapshot, err := c.Edge.Snapshot(ctx, nb)
+	if err != nil {
 		return fmt.Errorf("edge verification: %w", err)
+	}
+	routes, err := c.advertisements(ctx, index)
+	if err != nil {
+		return err
 	}
 	cutoff, err := e.acquire(ctx)
 	if err != nil {
+		return err
+	}
+	// A paused gateway cannot turn a stale BGP or OVN read into a fresh
+	// permit by only contacting the API server after it resumes.
+	cutoff = min(cutoff, started+permit)
+	if err = before(e.now, cutoff); err != nil {
+		return err
+	}
+	if standby {
+		// Taking control of the election grants no forwarding rights. Wait
+		// for a fresh iteration with the DC redirect bound to this chassis.
+		if err = snapshot.Promote(ctx, nb, e.writer, state.chassis); err != nil {
+			return fmt.Errorf("promote healthy gateway: %w", err)
+		}
+		return errStandby
+	}
+	if _, err = snapshot.Sync(ctx, nb, e.writer, routes, owners); err != nil {
+		return fmt.Errorf("synchronize BGP routes: %w", err)
+	}
+	// NAT updates, withdrawals and redirect failover are independent of
+	// our writer lock. Recheck all three sources before extending the gate.
+	owners, err = c.eligible(ctx, sb, state.chassis)
+	if err != nil {
+		return err
+	}
+	if owners[c.Edge.Name+"-dc"] != state.chassis {
+		return errStandby
+	}
+	routes, err = c.advertisements(ctx, index)
+	if err != nil {
+		return err
+	}
+	seq, err := snapshot.Check(ctx, nb, e.writer, routes, owners)
+	if err != nil {
+		return fmt.Errorf("verify BGP routes: %w", err)
+	}
+	if err = applied(ctx, sb, state.chassis, seq); err != nil {
+		return err
+	}
+	if err = before(e.now, cutoff); err != nil {
 		return err
 	}
 	if err = f.Set(cutoff); err != nil {

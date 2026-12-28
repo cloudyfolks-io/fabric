@@ -230,8 +230,10 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 			return err
 		}
 		if handoff != "" {
-			// A handoff keeps the address pool but leaves through one
-			// centralized transit port, even after BGP has been disabled.
+			defer netapi.LockHandoffClaim(eip.Namespace, eip.Name)()
+			forwards.transit = handoff
+			// The BGP next hop is the gateway chassis. Centralize both
+			// directions of the translation on its transit port.
 			for i := range nats {
 				nats[i].ExternalNetwork = handoff
 				nats[i].LogicalPort, nats[i].LogicalMAC = "", ""
@@ -251,6 +253,18 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 	}
 	if !dry {
 		eip.Status.LegacyFIP = nil
+	}
+	if forwards.transit != "" {
+		// Check after retiring our own former floating IP translation.
+		// No listeners may be installed over a foreign NAT.
+		for address, rules := range forwards.rules {
+			if len(rules) == 0 {
+				continue
+			}
+			if err := netapi.CheckHandoffListener(ctx, r.deps.NB, forwards.router, forwards.transit, address.String(), owner); err != nil {
+				return err
+			}
+		}
 	}
 	if !dry && len(forwards.rules) != 0 {
 		if err := r.applyForwards(owner, forwards, external); err != nil {

@@ -637,6 +637,45 @@ func TestApplyScopesNATToTheGatewayPort(t *testing.T) {
 	require.Equal(t, gatewayPort, *after.nats[1].GatewayPort)
 }
 
+func TestHandoffMigratesNATOnExistingTransitPort(t *testing.T) {
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "public-transit")
+	var gateway string
+	p, nb, _ := newProgrammer(t, WithGatewayPort(func(name, external string) (string, error) {
+		require.Equal(t, router, name)
+		require.Equal(t, "public-transit", external)
+		return gateway, nil
+	}))
+	require.NoError(t, nb.CreateLogicalRouterPort(router, router+"-public-transit", "00:00:5e:00:53:02", []string{"100.65.1.11/16"}))
+	port, err := nb.GetLogicalRouterPort(router+"-public-transit", false)
+	require.NoError(t, err)
+	want := fip("10.0.0.5")
+	require.NoError(t, nb.AddNat(router, want.Type, want.ExternalIP, want.LogicalIP, want.LogicalMAC, want.LogicalPort, "", map[string]string{"stateless": "true", "other": "keep"}))
+	// Only the owner may repair a stateless rule. The migration must
+	// continue to reject unowned rows with unknown options.
+	existing, err := nb.GetNat(router, want.Type, want.ExternalIP, want.LogicalIP, false)
+	require.NoError(t, err)
+	existing.ExternalIDs = eip.ExternalIDs(netapi.WriterProgram)
+	require.NoError(t, nb.UpdateNat(existing, &existing.ExternalIDs))
+	before := read(t, nb)
+	want.LogicalPort, want.LogicalMAC, want.ExternalNetwork = "", "", "public-transit"
+	require.Error(t, p.Apply(ctx, eip, []netapi.NAT{want}, nil))
+	require.Equal(t, before, read(t, nb))
+	require.NoError(t, nb.CreateLogicalRouterPort(router, router+"-services", "00:00:5e:00:53:03", []string{"100.66.1.11/16"}))
+	other, err := nb.GetLogicalRouterPort(router+"-services", false)
+	require.NoError(t, err)
+	gateway = other.UUID
+	require.Error(t, p.Apply(ctx, eip, []netapi.NAT{want}, nil), "an attached service port is not a public gateway")
+	gateway = port.UUID
+	require.NoError(t, p.Apply(ctx, eip, []netapi.NAT{want}, nil))
+	got := read(t, nb)
+	require.Len(t, got.nats, 1)
+	require.Equal(t, before.nats[0].UUID, got.nats[0].UUID)
+	require.Equal(t, &gateway, got.nats[0].GatewayPort)
+	require.Nil(t, got.nats[0].LogicalPort)
+	require.Nil(t, got.nats[0].ExternalMAC)
+	require.Equal(t, map[string]string{"other": "keep"}, got.nats[0].Options)
+}
+
 type monitors []ovnsb.ServiceMonitor
 
 func (m monitors) ListServiceMonitors() ([]ovnsb.ServiceMonitor, error) { return m, nil }

@@ -1,8 +1,8 @@
 // Package portforward sends single ports of an address of a router to backends.
 //
 // Each owner has at most one load balancer per protocol. It holds the ports of every address
-// family of the owner. It is on the router, and on the internal switches of the router: without
-// that, a client of the Network gets no answer from the address.
+// family of the owner. Ordinary forwards also reach the internal switches for
+// hairpin traffic. A routed handoff advertises the VIP on the router alone.
 package portforward
 
 import (
@@ -48,6 +48,16 @@ var protocols = []ovnnb.LoadBalancerProtocol{ovnnb.LoadBalancerProtocolTCP, ovnn
 // protocol stays as the row of the owner, so that its connections are not cut, and the ports
 // of the other address family move with it until the call for that family.
 func Sync(nb ovs.NbClient, owner netapi.Owner, router string, external netip.Addr, rules []Rule, replaces []string) error {
+	return syncForwards(nb, owner, router, external, rules, replaces, false)
+}
+
+// SyncRouted keeps the VIP exclusively on the verified gateway router. The
+// same transaction also removes any previous internal switch attachments.
+func SyncRouted(nb ovs.NbClient, owner netapi.Owner, router string, external netip.Addr, rules []Rule, replaces []string) error {
+	return syncForwards(nb, owner, router, external, rules, replaces, true)
+}
+
+func syncForwards(nb ovs.NbClient, owner netapi.Owner, router string, external netip.Addr, rules []Rule, replaces []string, routerOnly bool) error {
 	db, ok := nb.(database)
 	if !ok {
 		return fmt.Errorf("port forwards need a northbound client with transactions, got %T", nb)
@@ -124,9 +134,12 @@ func Sync(nb ovs.NbClient, owner netapi.Owner, router string, external netip.Add
 		}
 	}
 
-	switches, err := internalSwitches(db, target)
-	if err != nil {
-		return err
+	var switches map[string]bool
+	if !routerOnly {
+		switches, err = internalSwitches(db, target)
+		if err != nil {
+			return err
+		}
 	}
 	wireOps, err := wire(db, target.Name, switches, attach, detach)
 	if err != nil {

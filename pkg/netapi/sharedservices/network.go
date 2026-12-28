@@ -106,7 +106,7 @@ func (r *networkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if n.Status.OVNName != "" && known {
 		// Handoff NATs must always name an existing gateway port. The
 		// services leg can be independent of Vpc.extraExternalSubnets.
-		_, handoff := route.For(n.Status.OVNName)
+		handoff := route.Enabled()
 		if !handoff || cfg.DryRun {
 			if err := r.program(ctx, n, nats); err != nil {
 				return result, fmt.Errorf("program the NAT rows of Network %s: %w", req, err)

@@ -34,3 +34,19 @@ func TestReloadScriptSnapshotsBgpStateOnlyWhenBgpdIsUp(t *testing.T) {
 		t.Errorf("expected the snapshot files the agent reads:\n%s", reloadScript)
 	}
 }
+
+func TestHandoffSnapshot(t *testing.T) {
+	for _, part := range []string{
+		handoffPeersFile,
+		`case ",$FABRIC_HANDOFF_GATEWAYS," in`,
+		`*",$NODE_NAME,"*)`,
+		"timeout 2 vtysh -d bgpd -c 'show bgp summary json'",
+		"timeout 2 vtysh -d bfdd -c 'show bfd peers json'",
+		`mv "$HANDOFF.tmp" "$HANDOFF"`,
+		`rm -f "$HANDOFF"`,
+	} {
+		if !strings.Contains(reloadScript, part) {
+			t.Errorf("missing handoff snapshot step %q", part)
+		}
+	}
+}

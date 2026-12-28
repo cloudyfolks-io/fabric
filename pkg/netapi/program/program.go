@@ -371,7 +371,7 @@ func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Ow
 		}
 		return port.UUID, nil
 	}
-	_, handoff := route.For(router.Name)
+	handoff := route.IsTransit(external)
 	if p.gatewayPort == nil {
 		if handoff {
 			return "", fmt.Errorf("handoff router %s requires a gateway port resolver", router.Name)
@@ -379,8 +379,14 @@ func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Ow
 		return "", nil
 	}
 	id, err := p.gatewayPort(router.Name, external)
-	if err == nil && handoff && (id == "" || !slices.Contains(router.Ports, id)) {
-		return "", fmt.Errorf("missing handoff gateway port on %s", router.Name)
+	if err == nil && handoff {
+		port, err := p.db.GetLogicalRouterPort(router.Name+"-"+external, false)
+		if err != nil {
+			return "", err
+		}
+		if id == "" || id != port.UUID || !slices.Contains(router.Ports, id) {
+			return "", fmt.Errorf("missing handoff gateway port on %s", router.Name)
+		}
 	}
 	return id, err
 }
@@ -510,7 +516,7 @@ func updateNAT(c *change, row ovnnb.NAT, o netapi.Owner, want netapi.NAT, gatewa
 			fields = append(fields, &row.ExternalMAC)
 		}
 	}
-	if target, ok := route.For(want.Router); ok && want.ExternalNetwork == target.Transit && row.Options["stateless"] == "true" {
+	if route.IsTransit(want.ExternalNetwork) && row.Options["stateless"] == "true" {
 		row.Options = maps.Clone(row.Options)
 		delete(row.Options, "stateless")
 		fields = append(fields, &row.Options)

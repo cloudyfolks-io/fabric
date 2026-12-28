@@ -14,15 +14,45 @@ func equalSet(a, b []string) bool {
 	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
-// Validate the existing VPC end of the binding without mutating its routes,
-// NAT or gateway election order. Only the edge policy may pick a DC next hop.
-func (c Config) checkBinding(s snapshot, b Binding) error {
-	if c.PreviousSwitch != "" {
-		prior := b.Router + "-" + c.PreviousSwitch
-		if old, err := s.named(lrp, prior); err != nil || old != nil {
-			return fmt.Errorf("legacy router port %s still present or ambiguous", prior)
+// Fabric exports NAT and LB routes from tenant-facing LRPs. The VRF has to
+// be unique and redistribute local routes only, including after failover.
+func (s snapshot) exports(vpc row, vip bool) bool {
+	const vrfID = "options:dynamic-routing-vrf-id"
+	const vrfName = "options:dynamic-routing-vrf-name"
+	id, err := strconv.ParseUint(vpc.one(vrfID), 10, 32)
+	if err != nil || id == 0 || id >= 253 && id <= 255 || strconv.FormatUint(id, 10) != vpc.one(vrfID) ||
+		vpc.one("options:dynamic-routing") != "true" || vpc.one("options:dynamic-routing-redistribute-local-only") != "true" {
+		return false
+	}
+	name := func(r row) string {
+		if n := r.one(vrfName); n != "" {
+			return n
+		}
+		return "ovnvrf" + r.one(vrfID)
+	}
+	for uid, other := range s[router] {
+		if uid != vpc.one("_uuid") && other.one("options:dynamic-routing") == "true" &&
+			(other.one(vrfID) == vpc.one(vrfID) || name(other) == name(vpc)) {
+			return false
 		}
 	}
+	kind := "nat"
+	if vip {
+		kind = "lb"
+	}
+	for _, ref := range vpc["ports"] {
+		port := s[lrp][ref]
+		if port.one("enabled") != "false" && len(port["gateway_chassis"])+len(port["ha_chassis_group"])+len(port["peer"]) == 0 &&
+			slices.Contains(strings.Split(port.one("options:dynamic-routing-redistribute"), ","), kind) {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate the existing VPC end of the binding without mutating its routes,
+// NAT or gateway election order. Only the edge policy may pick a DC next hop.
+func (c Config) checkBinding(s snapshot, b binding) error {
 	vpc, err := s.named(router, b.Router)
 	if err != nil {
 		return err
@@ -34,7 +64,7 @@ func (c Config) checkBinding(s snapshot, b Binding) error {
 	if vpc == nil || port == nil || vpc.one("enabled") == "false" || port.one("enabled") == "false" ||
 		!s.attachedOnly(vpc, "ports", port.one("_uuid")) || port.one("mac") != b.MAC ||
 		port.one("networks") != c.transitNetwork(b.NextHop) || len(port["peer"]) != 0 ||
-		len(port["ha_chassis_group"]) != 0 || vpc.one("options:dynamic-routing") == "true" ||
+		len(port["ha_chassis_group"]) != 0 || !s.exports(vpc, b.LoadBalancer) || b.PortForward && !s.exports(vpc, true) ||
 		port.one("options:dynamic-routing") == "true" || port.one("options:dynamic-routing-redistribute") != "" {
 		return fmt.Errorf("missing or unsafe VPC transit port %s on %s", b.Port, b.Router)
 	}
@@ -78,6 +108,7 @@ func (c Config) checkBinding(s snapshot, b Binding) error {
 		}
 		address := n.one("logical_ip")
 		if b.LoadBalancer || address == "" || seen[address] || !s.attachedOnly(vpc, "nat", id) ||
+			b.PortForward && (n.one("type") != "snat" || !compatibleOwner(n, "program/InternetGateway")) ||
 			n.one("gateway_port") != port.one("_uuid") || len(n["logical_port"])+len(n["external_mac"]) != 0 ||
 			n.one("options:stateless") == "true" || (n.one("type") != "dnat_and_snat" && n.one("type") != "snat") {
 			return fmt.Errorf("wrong NAT owner or gateway for %s", b.IP)
@@ -100,9 +131,27 @@ func (s snapshot) attachedOnly(vpc row, col, id string) bool {
 	return true
 }
 
+// Legacy OvnSnatRule and OvnDnatRule have no public API owner metadata.
+// A migrated address can be shared only by the two intended writers.
+func compatibleOwner(r row, kind string) bool {
+	// Legacy Service LBs record owners per frontend. Even a router-only
+	// Service row is not a dedicated OvnDnatRule during conversion.
+	for key := range r {
+		if strings.HasPrefix(key, "external_ids:fabric.cloudyfolks.io/vip-owner/") {
+			return false
+		}
+	}
+	const key = "external_ids:network.cloudyfolks.io/owner"
+	if _, ok := r[key]; !ok {
+		return true
+	}
+	parts := strings.Split(r.one(key), "/")
+	return len(parts) == 5 && parts[0]+"/"+parts[1] == kind && parts[3] != ""
+}
+
 // Only direct router listeners are supported. Group and shared switch
 // attachments do not establish an exclusive outside-to-inside owner.
-func (s snapshot) listeners(vpc row, b Binding) error {
+func (s snapshot) listeners(vpc row, b binding) error {
 	seen := map[string]bool{}
 	for id, balancer := range s[lb] {
 		for key := range balancer {
@@ -115,7 +164,16 @@ func (s snapshot) listeners(vpc row, b Binding) error {
 				proto = "tcp"
 			}
 			listener := proto + "/" + vip
-			if !b.LoadBalancer || seen[listener] || !s.attachedOnly(vpc, "load_balancer", id) {
+			if b.PortForward && !compatibleOwner(balancer, "portforward/ElasticIP") {
+				return fmt.Errorf("foreign port-forward owner for %s", listener)
+			}
+			if vip != b.IP || b.PortForward {
+				addr, err := netip.ParseAddrPort(vip)
+				if err != nil || addr.Port() == 0 || addr.String() != vip {
+					return fmt.Errorf("invalid port on %s", listener)
+				}
+			}
+			if !(b.LoadBalancer || b.PortForward) || seen[listener] || !s.attachedOnly(vpc, "load_balancer", id) {
 				return fmt.Errorf("unexpected or shared public VIP %s", listener)
 			}
 			for _, table := range []string{ls, lbGroup} {
@@ -128,7 +186,7 @@ func (s snapshot) listeners(vpc row, b Binding) error {
 			seen[listener] = true
 		}
 	}
-	if b.LoadBalancer && len(seen) == 0 {
+	if (b.LoadBalancer || b.PortForward) && len(seen) == 0 {
 		return fmt.Errorf("missing listener for %s", b.IP)
 	}
 	return nil
@@ -137,10 +195,6 @@ func (s snapshot) listeners(vpc row, b Binding) error {
 // Check the complete switch port set, including the UUIDs of any ports
 // outside the router/localnet types read by the query.
 func (c Config) transit(s snapshot, sw row) (wire string, peers map[string]string, err error) {
-	want := map[string]bool{}
-	for _, b := range c.Bindings {
-		want[b.Port] = true
-	}
 	if sw == nil || sw.one(ownerID) != "" || len(sw["load_balancer"])+len(sw["load_balancer_group"])+len(sw["forwarding_groups"]) != 0 {
 		return "", nil, fmt.Errorf("missing or shared transit switch %s", c.TransitSwitch)
 	}
@@ -167,13 +221,13 @@ func (c Config) transit(s snapshot, sw row) (wire string, peers map[string]strin
 			continue
 		}
 		port := p.one("options:router-port")
-		if p.one("type") != "router" || !want[port] || peers[port] != "" || p.one("addresses") != "router" ||
+		if p.one("type") != "router" || !identifier.MatchString(port) || peers[port] != "" || p.one("addresses") != "router" ||
 			p.one("options:arp_proxy") != "" || len(p["tag"])+len(p["tag_request"]) != 0 {
 			return "", nil, fmt.Errorf("unauthorized transit peer %s", name)
 		}
 		peers[port] = name
 	}
-	if wire == "" || len(peers) != len(want) {
+	if wire == "" {
 		return "", nil, errors.New("incomplete transit membership")
 	}
 
@@ -183,13 +237,13 @@ func (c Config) transit(s snapshot, sw row) (wire string, peers map[string]strin
 		name, port := p.one("name"), p.one("options:router-port")
 		if p.one("type") == "localnet" && p.one("options:network_name") == c.Provider {
 			for _, tag := range []string{p.one("tag"), p.one("tag_request")} {
-				if tag == strconv.Itoa(c.TransitVLAN) && name != wire ||
+				if tag == strconv.Itoa(c.ControlVLAN) || tag == strconv.Itoa(c.TransitVLAN) && name != wire ||
 					tag == strconv.Itoa(c.DCVLAN) && p.one(ownerID) != c.Name {
 					return "", nil, fmt.Errorf("shared carrier on %s", name)
 				}
 			}
 		}
-		if want[port] && name != peers[port] || (port == c.Name+"-dc" || port == c.Name+"-transit") && p.one(ownerID) != c.Name {
+		if peers[port] != "" && name != peers[port] || (port == c.Name+"-dc" || port == c.Name+"-transit") && p.one(ownerID) != c.Name {
 			return "", nil, fmt.Errorf("unexpected router peer %s", name)
 		}
 	}

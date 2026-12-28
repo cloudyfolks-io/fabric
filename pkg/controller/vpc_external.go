@@ -12,7 +12,6 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -166,7 +165,7 @@ func (c *Controller) externalGatewayChassises(vpcName, subnet string) ([]string,
 			klog.Infof("node %s has the gateway hold %q, lowering its gateway priority for vpc %s", gwNode.Name, gwNode.Labels[util.GatewayHoldLabel], vpcName)
 		}
 		if gwNode.Labels[util.BGPIsolatedLabel] == "true" {
-			klog.Warningf("node %s has no established BGP session, lowering its gateway priority for vpc %s", gwNode.Name, vpcName)
+			klog.Warningf("node %s is isolated from its BGP peers, lowering its gateway priority for vpc %s", gwNode.Name, vpcName)
 			held = true
 		}
 		candidates = append(candidates, gatewayCandidate{chassis: chassis.Name, uplinkDown: uplinkDown || held})
@@ -463,8 +462,8 @@ func (c *Controller) natGatewayPort(vpcName, externalSubnet string) (string, err
 		klog.Errorf("failed to get vpc %s, %v", vpcName, err)
 		return "", err
 	}
-	if target, ok := route.For(vpc.Name); ok {
-		return c.handoffNATPort(vpc, externalSubnet, target)
+	if err := handoffPolicy().checkVpc(vpc); err != nil {
+		return "", err
 	}
 	routing := vpc.Spec.DynamicRouting
 	if !routing.IsEnabled() || routing.ExternalSubnet == "" {

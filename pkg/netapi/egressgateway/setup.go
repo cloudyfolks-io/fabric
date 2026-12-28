@@ -22,6 +22,7 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/feature/egress"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
@@ -208,6 +209,11 @@ func (r *reconciler) plan(ctx context.Context, g *netv1.EgressGateway) (plan, er
 		}
 	}
 	p := plan{pool: external.Status.OVNName, port: carrier.Status.OVNName, via: via.Status.OVNName}
+	// A standalone router lacks a Vpc VRF and cannot originate a trusted
+	// path. Refuse before IPAM claims or either router leg can be created.
+	if route.Reserved(p.port) || route.Reserved(p.via) {
+		return refusal(netv1.ReasonNotPermitted, "handoff requires a dynamic egress VPC with a CGNAT port and BGP exports")
+	}
 	i := slices.IndexFunc(carrier.Spec.Gateways, func(v string) bool {
 		a, err := netip.ParseAddr(v)
 		return err == nil && a.Is4()
