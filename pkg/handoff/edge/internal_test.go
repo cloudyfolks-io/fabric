@@ -33,7 +33,7 @@ func TestServiceOnInternalSwitches(t *testing.T) {
 		s[lb]["a0"][key] = []string{uid + "|hm|" + backend}
 		return s
 	}
-	claim := &claims.Owner{Identity: "ns/rlr-frontend/" + uid, Router: "vpc-a", Listeners: map[string]bool{"tcp/" + vip: true}}
+	claim := &claims.Owner{Identity: "ns/rlr-frontend/" + uid, Router: "vpc-a", Listeners: map[string]int32{"tcp/" + vip: 443}}
 	evaluate := func(t *testing.T, s snapshot, authority *claims.Owner) []binding {
 		t.Helper()
 		p, sw, _, err := c.inspect(s)
@@ -53,6 +53,18 @@ func TestServiceOnInternalSwitches(t *testing.T) {
 	if got := evaluate(t, s, claim); !slices.Equal(got, []binding{bindings[1], bindings[0]}) {
 		t.Fatal(got)
 	}
+	detached := setup(t)
+	delete(detached[ls]["lan"], "load_balancer")
+	for _, authority := range []*claims.Owner{nil, claim} {
+		if got := evaluate(t, detached, authority); !slices.Equal(got, bindings[1:]) {
+			t.Fatalf("detached Service accepted: %v", got)
+		}
+	}
+	changed := *claim
+	changed.Listeners = map[string]int32{"tcp/" + vip: 9443}
+	if got := evaluate(t, s, &changed); !slices.Equal(got, bindings[1:]) {
+		t.Fatal("stale backend port accepted")
+	}
 	addLAN(s)
 	s[lb]["a0"]["vips:"+vip] = []string{backend + ",10.1.0.10:443"}
 	s[lb]["a0"][key] = []string{uid + "|hm|10.1.0.10:443," + backend}
@@ -61,7 +73,7 @@ func TestServiceOnInternalSwitches(t *testing.T) {
 	s[lb]["a0"]["vips:"+second] = []string{backend}
 	s[lb]["a0"][otherKey] = []string{uid + "||" + backend}
 	pair := *claim
-	pair.Listeners = map[string]bool{"tcp/" + vip: true, "tcp/" + second: true}
+	pair.Listeners = map[string]int32{"tcp/" + vip: 443, "tcp/" + second: 443}
 	if err := c.checkBinding(s, bindings[0], &pair); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +126,7 @@ func TestServiceOnInternalSwitches(t *testing.T) {
 			}
 		})
 	}
-	for _, back := range []string{"", "10.0.0.1:443", "10.0.0.255:443", "10.0.0.0:80", "10.0.0.11:0", "10.0.0.11:443,10.0.0.11:443", "10.0.0.11:443,192.0.2.1:443", "203.0.113.1:443"} {
+	for _, back := range []string{"", "10.0.0.11:8443", "10.0.0.11:443,10.0.0.12:8443", "10.0.0.1:443", "10.0.0.255:443", "10.0.0.0:80", "10.0.0.11:0", "10.0.0.11:443,10.0.0.11:443", "10.0.0.11:443,192.0.2.1:443", "203.0.113.1:443"} {
 		s := setup(t)
 		s[lb]["a0"]["vips:"+vip] = []string{back}
 		s[lb]["a0"][key] = []string{uid + "|hm|" + back}

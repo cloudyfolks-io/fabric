@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const (
@@ -39,7 +40,7 @@ func ReservedElsewhere(svc *corev1.Service) bool {
 type Owner struct {
 	Identity  string
 	Router    string
-	Listeners map[string]bool
+	Listeners map[string]int32
 }
 
 func Addresses(svc *corev1.Service) map[string]bool {
@@ -103,16 +104,17 @@ func generated(svc *corev1.Service, ip string) *Owner {
 		len(s.Ports) == 0 {
 		return nil
 	}
-	owner := &Owner{Identity: svc.Namespace + "/" + svc.Name + "/" + string(svc.UID), Router: a[router], Listeners: map[string]bool{}}
+	owner := &Owner{Identity: svc.Namespace + "/" + svc.Name + "/" + string(svc.UID), Router: a[router], Listeners: map[string]int32{}}
 	for _, p := range s.Ports {
-		if p.Port < 1 || p.Port > 65535 || !slices.Contains([]corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP, corev1.ProtocolSCTP}, p.Protocol) {
+		if p.Port < 1 || p.Port > 65535 || p.TargetPort.Type != intstr.Int || p.TargetPort.IntVal < 1 || p.TargetPort.IntVal > 65535 ||
+			!slices.Contains([]corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolUDP, corev1.ProtocolSCTP}, p.Protocol) {
 			return nil
 		}
 		key := strings.ToLower(string(p.Protocol)) + "/" + ip + ":" + strconv.Itoa(int(p.Port))
-		if owner.Listeners[key] {
+		if owner.Listeners[key] != 0 {
 			return nil
 		}
-		owner.Listeners[key] = true
+		owner.Listeners[key] = p.TargetPort.IntVal
 	}
 	return owner
 }
