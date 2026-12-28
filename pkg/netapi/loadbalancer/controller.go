@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
@@ -259,13 +260,22 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 		return ctrl.Result{}, err
 	}
 	problem = cmp.Or(front.Conflict, problem)
-	network, switches, err := r.place(ctx, router)
+	_, selected := route.For(router)
+	routedVIP := selected && front.ExternalNetwork != ""
+	network, switches, err := r.place(ctx, router, routedVIP)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	rows, err := rowsOf(served, front.Addresses, resolved, router, switches)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if routedVIP && len(rows) != 0 {
+		// Check the public carrier before installing a VIP the edge can route.
+		// Empty plans must still withdraw previously programmed listeners.
+		if err := r.announce(ctx, network, front, dry); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if err := r.deps.Program.Apply(ctx, ownerOf(lb), nil, rows); err != nil {
 		if refusal, ok := errors.AsType[*netapi.Refusal](err); ok {
@@ -285,7 +295,7 @@ func (r *reconciler) program(ctx context.Context, lb *netv1.LoadBalancer, dry bo
 	}
 	lb.Status.Listeners = listenerStatus(served, front.Addresses, resolved, health)
 
-	if front.ExternalNetwork != "" && network != nil {
+	if !routedVIP && front.ExternalNetwork != "" && network != nil {
 		if err := r.announce(ctx, network, front, dry); err != nil {
 			return result, err
 		}
@@ -327,7 +337,7 @@ func (r *reconciler) resolve(ctx context.Context, lb *netv1.LoadBalancer, router
 
 // place returns the Network of the router and the switches of its Subnets. A balancer is
 // on the switches too, so that pods of the Network reach the address.
-func (r *reconciler) place(ctx context.Context, router string) (*netv1.Network, []string, error) {
+func (r *reconciler) place(ctx context.Context, router string, routedVIP bool) (*netv1.Network, []string, error) {
 	if router == "" {
 		return nil, nil, nil
 	}
@@ -340,6 +350,11 @@ func (r *reconciler) place(ctx context.Context, router string) (*netv1.Network, 
 		return nil, nil, &pending{netv1.ReasonPending, "no Network has the router " + router}
 	}
 	network := &networks.Items[i]
+	if routedVIP {
+		// The edge only accepts a public VIP on the approved router.
+		// Program.Apply also removes existing switch attachments.
+		return network, nil, nil
+	}
 	var switches []string
 	for _, ref := range network.Status.Subnets {
 		subnet := &netv1.Subnet{}
@@ -450,6 +465,7 @@ func (r *reconciler) announce(ctx context.Context, network *netv1.Network, front
 	if err := r.client.Get(ctx, client.ObjectKey{Name: front.ExternalNetwork}, carrier); err != nil {
 		return err
 	}
+	pool := carrier
 	if ref := carrier.Spec.BGPTransitRef; carrier.Spec.Announce == netv1.AnnounceBGP && ref != nil {
 		carrier = &netv1.ExternalNetwork{}
 		if err := r.client.Get(ctx, client.ObjectKey{Name: ref.Name}, carrier); err != nil {
@@ -458,6 +474,15 @@ func (r *reconciler) announce(ctx context.Context, network *netv1.Network, front
 			}
 			return &pending{netv1.ReasonPending, "there is no transit ExternalNetwork " + ref.Name}
 		}
+	}
+	handoff, err := netapi.PublicHandoff(r.deps.NB, network.Status.OVNName, pool, carrier)
+	if err != nil {
+		return &pending{netv1.ReasonPending, err.Error()}
+	}
+	if handoff != "" {
+		// The dedicated edge alone publishes this VIP on the DC link.
+		// Enabling router GARP on the internal transit would be incorrect.
+		return nil
 	}
 	if !slices.ContainsFunc(network.Status.ExternalAddresses, func(a netv1.ExternalAddress) bool {
 		return a.ExternalNetwork == carrier.Name

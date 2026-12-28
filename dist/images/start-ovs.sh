@@ -140,6 +140,26 @@ function restore_provider_bridge_flows() {
   done
 }
 
+# OVSDB may persist an active handoff across a reboot. The kernel filters
+# do not survive, so close the DC VLAN before starting the datapath. The
+# gateway agent can add it again only with both filters and a new permit.
+function close_handoff_uplinks() {
+  local ports port value dc
+  ports=$(ovs-vsctl --no-wait --data=bare --no-heading --columns=_uuid find Port 'external_ids:fabric-handoff-dc!=""')
+  for port in $ports; do
+    value=$(ovs-vsctl --no-wait get Port "$port" external_ids:fabric-handoff-dc)
+    if [[ ! $value =~ ^\"([1-9][0-9]{0,3})\"$ ]] || (( BASH_REMATCH[1] >= 4095 )); then
+      echo "invalid DC handoff VLAN '$value' on $port" >&2
+      return 1
+    fi
+    dc=${BASH_REMATCH[1]}
+    # An empty trunk set admits every VLAN. Keep VLAN 0 even on drift.
+    ovs-vsctl --no-wait --timeout=5 wait-until Port "$port" external_ids:fabric-handoff-dc="$dc" \
+      -- add Port "$port" trunks 0 -- remove Port "$port" trunks "$dc"
+  done
+}
+
+close_handoff_uplinks
 handle_underlay_bridges
 
 # Start vswitchd. restart will automatically set/unset flow-restore-wait which is not what we want

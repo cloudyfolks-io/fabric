@@ -2380,6 +2380,9 @@ func ippoolHasAvailableIPFamily(ippool *fabricv1.IPPool, subnetProtocol, ipFamil
 }
 
 func (c *Controller) acquireAddress(pod *v1.Pod, podNet *fabricNet) (string, string, string, *fabricv1.Subnet, error) {
+	if err := c.checkHandoffAttachment(podNet.Subnet, ""); err != nil {
+		return "", "", "", podNet.Subnet, err
+	}
 	podName := c.getNameByPod(pod)
 	key := cache.NewObjectName(pod.Namespace, podName).String()
 	portName := ovs.PodNameToPortName(podName, pod.Namespace, podNet.ProviderName)
@@ -3051,6 +3054,11 @@ func (c *Controller) getNsAvailableSubnets(pod *v1.Pod, podNet *fabricNet) ([]*f
 		if err != nil {
 			klog.Errorf("failed to get subnet %v", err)
 			return nil, err
+		}
+		// Static IP and namespace pool selection can fall back to another
+		// subnet after checking the original network.
+		if err := c.checkHandoffAttachment(subnet, ""); err != nil {
+			continue
 		}
 
 		result = append(result, &fabricNet{

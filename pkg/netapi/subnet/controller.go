@@ -27,6 +27,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/feature/rangepolicy"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/internal"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
@@ -98,6 +99,9 @@ func (r *reconciler) program(ctx context.Context, cfg netapi.Config, subnet *net
 		return ctrl.Result{}, err
 	}
 	name := netapi.OVNName(subnet, subnet.Status.OVNName, netv1.RecordName)
+	if route.Reserved(name) {
+		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonNotPermitted, Message: "Subnet cannot own handoff switch " + name}
+	}
 	existing, err := r.record(ctx, name)
 	if err != nil {
 		return ctrl.Result{}, err

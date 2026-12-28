@@ -1,0 +1,49 @@
+suite: Gateway handoff
+templates:
+  - handoff/handoff.yaml
+tests:
+  - it: creates no handoff resources by default
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders the closed preparation and its Job
+    values: [values/handoff.yaml]
+    asserts:
+      - hasDocuments:
+          count: 7
+      - isKind:
+          of: Job
+        documentIndex: 6
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[1].matchFields[0].values
+          value: [worker-b]
+        documentIndex: 5
+      - equal:
+          path: rules[0].verbs
+          value: [get, update]
+        documentIndex: 3
+  - it: omits the provisioning Job during forwarding
+    values: [values/handoff.yaml]
+    set:
+      handoff.phase: active
+    asserts:
+      - hasDocuments:
+          count: 6
+      - matchRegex:
+          path: metadata.annotations["fabric.cloudyfolks.io/handoff-generation"]
+          pattern: "^active-[0-9a-f]{64}$"
+        documentIndex: 0
+  - it: rejects offloaded paths
+    values: [values/handoff.yaml]
+    set:
+      features.enableHardwareOffload: true
+    asserts:
+      - failedTemplate:
+          errorMessage: handoff requires kernel OVS without hardware offload
+  - it: rejects overlapping VLANs
+    values: [values/handoff.yaml]
+    set:
+      handoff.edge.dcVLAN: 31
+    asserts:
+      - failedTemplate:
+          errorMessage: handoff requires explicit bindings, disjoint switches and VLANs

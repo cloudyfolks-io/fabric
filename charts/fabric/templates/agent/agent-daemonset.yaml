@@ -162,6 +162,16 @@ spec:
               - SYS_PTRACE
               - SYS_NICE
         env:
+          {{- if .Values.handoff.enabled }}
+          - name: FABRIC_HANDOFF_PROVIDER
+            value: {{ .Values.handoff.edge.provider | quote }}
+          - name: FABRIC_HANDOFF_TRANSIT_VLAN
+            value: {{ .Values.handoff.edge.transitVLAN | quote }}
+          - name: FABRIC_HANDOFF_DC_VLAN
+            value: {{ .Values.handoff.edge.dcVLAN | quote }}
+          - name: FABRIC_HANDOFF_GATEWAYS
+            value: {{ join "," .Values.handoff.gateways | quote }}
+          {{- end }}
           - name: ENABLE_SSL
             value: "{{ .Values.networking.enableSsl }}"
           - name: POD_IP

@@ -259,12 +259,19 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 		}
 	}
 	// Without the port a NAT would be bound to another way out of the router.
-	port, err := r.deps.NB.GetLogicalRouterPort(router+"-"+carrier.Status.OVNName, true)
+	leg, err := netapi.PublicHandoff(r.deps.NB, router, external, carrier)
 	if err != nil {
-		return plan{}, err
+		return pending("%s", err), nil
 	}
-	if port == nil {
-		return pending("the router %s is not on the ExternalNetwork %s yet", router, carrier.Name), nil
+	if leg == "" {
+		port, err := r.deps.NB.GetLogicalRouterPort(router+"-"+carrier.Status.OVNName, true)
+		if err != nil {
+			return plan{}, err
+		}
+		if port == nil {
+			return pending("the router %s is not on the ExternalNetwork %s yet", router, carrier.Name), nil
+		}
+		leg = external.Status.OVNName
 	}
 
 	served, err := r.forwardsElsewhere(eip, router)
@@ -278,7 +285,7 @@ func (r *reconciler) plan(ctx context.Context, gateway *netv1.InternetGateway) (
 	p := plan{address: address, left: left}
 	for _, cidr := range cidrs {
 		p.nats = append(p.nats, netapi.NAT{
-			Router: router, Type: ovnnb.NATTypeSNAT, ExternalIP: address, LogicalIP: cidr, ExternalNetwork: external.Status.OVNName,
+			Router: router, Type: ovnnb.NATTypeSNAT, ExternalIP: address, LogicalIP: cidr, ExternalNetwork: leg,
 		})
 	}
 	// Other gateways have every range of the Network, so nothing leaves by this address.

@@ -7,7 +7,7 @@ FROM $BASE_IMAGE:$BASE_TAG AS setcap
 COPY --chmod=0755 *.sh kubectl-ko /fabric/
 COPY --chmod=0644 01-fabric.conflist /fabric/01-fabric.conflist
 
-COPY --chmod=0755 fabric fabric-cmd fabric-daemon fabric-controller /fabric/
+COPY --chmod=0755 fabric fabric-cmd fabric-handoff fabric-daemon fabric-controller /fabric/
 RUN ln -s /fabric/fabric-cmd /fabric/fabric-monitor && \
     ln -s /fabric/fabric-cmd /fabric/fabric-webhook && \
     ln -s /fabric/fabric-cmd /fabric/fabric-leader-checker && \

@@ -18,6 +18,7 @@ import (
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/netapitest"
+	"github.com/cloudyfolks-io/fabric/pkg/netapi/program"
 )
 
 const (
@@ -386,6 +387,7 @@ func TestProgrammerRefusal(t *testing.T) {
 // That address is its claim, so a later refusal takes the rows and leaves it.
 func TestInternalFrontendKeepsItsAddress(t *testing.T) {
 	e := newEnv(t)
+	t.Setenv("FABRIC_HANDOFF_ROUTERS", e.router)
 	e.setTargets(80, e.backends("10.0.1.10"))
 	refuse := atomic.Bool{}
 	e.internal = func(ctx context.Context, c client.Client, _ *netapi.Deps, lb *netv1.LoadBalancer) ([]string, string, error) {
@@ -410,6 +412,7 @@ func TestInternalFrontendKeepsItsAddress(t *testing.T) {
 	rows, _ := e.rows(lb)
 	require.Len(t, rows, 1)
 	require.Equal(t, "10.0.1.200:80", rows[0].VIP)
+	require.Equal(t, []string{e.ls}, rows[0].Switches)
 	require.Empty(t, e.f.Router.AnnouncedBy(netip.MustParseAddr("10.0.1.200")), "a private address is not announced")
 
 	refuse.Store(true)
@@ -654,4 +657,43 @@ func TestPodChurnAndSlowBalancers(t *testing.T) {
 	subnet := &netv1.Subnet{ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: "s"}}
 	e.updateStatus(t, subnet, func() { subnet.Status.Addresses = []netv1.AddressUsage{{Family: "IPv4", Used: 3}} })
 	require.Never(t, func() bool { return program.applies.Load() != before }, time.Second, publicTick)
+}
+
+func TestHandoffVIP(t *testing.T) {
+	e := newEnv(t)
+	e.api.Handoff(t, e.router, e.extName)
+	require.NoError(t, e.f.OVN.CreateLogicalRouter(e.router))
+	require.NoError(t, e.f.OVN.CreateLogicalRouterPort(e.router, e.router+"-isolated", "00:00:5e:00:53:02", []string{"100.70.1.11/16"}))
+	backends := e.backends("10.0.1.10")
+	e.setTargets(80, backends)
+	e.f.Deps.Program = program.New(e.f.OVN, e.f.Deps.Config)
+	lb := e.create(t, "l")
+	ctx := context.Background()
+	// Seed the previous placement to exercise removal of an existing
+	// switch attachment using the real northbound programmer.
+	initial := netapi.LB{Router: e.router, Switches: []string{e.ls}, Protocol: "TCP", VIP: "192.0.2.10:80", Backends: backends.Backends}
+	require.NoError(t, e.f.Deps.Program.Apply(ctx, ownerOf(lb), nil, []netapi.LB{initial}))
+	ls, err := e.f.OVN.GetLogicalSwitch(e.ls, false)
+	require.NoError(t, err)
+	require.Len(t, ls.LoadBalancer, 1)
+	e.run(t)
+	e.ready(t, lb)
+	rows, err := e.f.OVN.ListLoadBalancers(nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "10.0.1.10:8080", rows[0].Vips[initial.VIP])
+	require.Len(t, rows[0].HealthCheck, 1)
+	ls, err = e.f.OVN.GetLogicalSwitch(e.ls, false)
+	require.NoError(t, err)
+	require.Empty(t, ls.LoadBalancer)
+	router, err := e.f.OVN.GetLogicalRouter(e.router, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{rows[0].UUID}, router.LoadBalancer)
+	require.Empty(t, router.Nat)
+	require.Empty(t, e.f.Router.AnnouncedBy(netip.MustParseAddr("192.0.2.10")), "only the outside edge may announce")
+	require.NoError(t, e.api.Client.Delete(ctx, lb))
+	require.Eventually(t, func() bool {
+		rows, err := e.f.OVN.ListLoadBalancers(nil)
+		return err == nil && len(rows) == 0
+	}, publicWait, publicTick)
 }

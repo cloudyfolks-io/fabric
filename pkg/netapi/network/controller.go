@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
 	"github.com/cloudyfolks-io/fabric/pkg/feature/alloc"
 	"github.com/cloudyfolks-io/fabric/pkg/feature/rangepolicy"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -84,6 +86,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	name := netapi.OVNName(network, network.Status.OVNName, netv1.NetworkRecordName)
+	if name != "" && name == os.Getenv("FABRIC_HANDOFF_EDGE_ROUTER") {
+		return refuse(netv1.ReasonConflict, "router name is reserved for gateway handoff")
+	}
 	if name == util.DefaultVpc {
 		return refuse(netv1.ReasonConflict, name+" is the router of the cluster")
 	}
@@ -140,7 +145,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	switches, err := r.switches(ctx)
+	target, handoff := route.For(name)
+	switches, transit, err := r.switches(ctx, target.Transit)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -152,7 +158,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		spec: spec, current: record.Spec, wanted: external.wanted,
 		detach: external.detach, switches: switches, parts: parts,
 	}
-	usesBGP := slices.ContainsFunc(external.wanted, func(c carrier) bool { return c.bgp })
+	if handoff {
+		in.handoff(target, transit, &external)
+	}
+	usesBGP := slices.ContainsFunc(in.wanted, func(c carrier) bool { return c.bgp })
 	in.vrf, err = r.vrfID(ctx, network, record, cfg, usesBGP)
 	if refusal, ok := errors.AsType[*problem](err); ok {
 		return refuse(refusal.Reason, refusal.Message)
@@ -161,13 +170,16 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	wanted := planRouter(in)
+	if !handoff && slices.ContainsFunc(wanted.ExtraExternalSubnets, route.Reserved) {
+		return refuse(netv1.ReasonConflict, "a reserved handoff switch cannot be attached to this router")
+	}
 
 	network.Status.OVNName = name
 	// A dry run pins no new VRF id.
 	if !cfg.DryRun || in.vrf == recordedVRF(record) {
 		network.Status.VRFID = int32(in.vrf) // #nosec G115 -- the range ends at 9999
 	}
-	network.Status.Egress = egressMode(network.Spec, parts)
+	network.Status.Egress = egressMode(network.Spec, in.parts)
 	network.Status.DedicatedSources = external.dedicated
 	if network.Status.Subnets, err = r.subnets(ctx, network); err != nil {
 		return ctrl.Result{}, err
@@ -213,6 +225,15 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		missing, err := r.observe(ctx, network, applied)
 		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if handoff {
+			// A transit Subnet can change without an ExternalNetwork event.
+			result.RequeueAfter = refusedRequeue
+			if len(in.wanted) != 0 {
+				if err := netapi.HandoffReady(r.deps.NB, name, target); err != nil {
+					missing = err.Error()
+				}
+			}
 		}
 		if pending := external.pending; pending != nil {
 			missing = pending.Message
@@ -370,6 +391,7 @@ func (r *reconciler) external(ctx context.Context, network *netv1.Network, recor
 	}
 	out := externalPlan{dedicated: used.dedicated}
 
+	_, handoff := route.For(record)
 	refs := len(network.Spec.ExternalNetworkRefs) != 0
 	names := used.externalNetworks
 	if refs {
@@ -388,7 +410,7 @@ func (r *reconciler) external(ctx context.Context, network *netv1.Network, recor
 			out.wanted = append(out.wanted, c)
 		case refusal.Reason == netv1.ReasonPending:
 			out.pending = refusal
-		case refs:
+		case refs || handoff:
 			out.invalid = refusal
 		}
 	}
@@ -435,20 +457,31 @@ func (r *reconciler) carrier(ctx context.Context, network *netv1.Network, byName
 	if port.Status.OVNName == "" {
 		return carrier{}, &problem{Reason: netv1.ReasonPending, Message: fmt.Sprintf("the ExternalNetwork %s is not programmed yet", port.Name)}, nil
 	}
+	if route.Reserved(port.Status.OVNName) {
+		return carrier{}, &problem{Reason: netv1.ReasonNotPermitted, Message: "the switch " + port.Status.OVNName + " is reserved for gateway handoff"}, nil
+	}
+	if target, selected := route.For(network.Status.OVNName); selected && !netapi.HandoffPool(target, n, port) {
+		return carrier{}, &problem{Reason: netv1.ReasonConflict, Message: "the pool " + n.Name + " does not use the authorized BGP transit"}, nil
+	}
 	return carrier{record: port.Status.OVNName, gateways: port.Spec.Gateways, bgp: bgp}, nil, nil
 }
 
 // switches are the ranges of the Subnet records.
-func (r *reconciler) switches(ctx context.Context) (map[string]string, error) {
+func (r *reconciler) switches(ctx context.Context, transit string) (map[string]string, *fabricv1.Subnet, error) {
 	var list fabricv1.SubnetList
 	if err := r.client.List(ctx, &list); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var handoff *fabricv1.Subnet
 	out := make(map[string]string, len(list.Items))
-	for _, s := range list.Items {
+	for i := range list.Items {
+		s := &list.Items[i]
 		out[s.Name] = s.Spec.CIDRBlock
+		if s.Name == transit {
+			handoff = s
+		}
 	}
-	return out, nil
+	return out, handoff, nil
 }
 
 // vrfID returns the VRF of the router, or 0 when it needs none. A value in the status

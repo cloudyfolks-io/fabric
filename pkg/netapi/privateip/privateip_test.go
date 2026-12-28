@@ -407,3 +407,16 @@ func TestPortVIPsOfAConvertedPrivateIP(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, got)
 }
+
+func TestHandoffRejectsVirtualPorts(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", e.pool)
+	e.run()
+	pip := e.create(pod("web"))
+	e.api.Eventually(t, pip, func() bool {
+		c := meta.FindStatusCondition(pip.Status.Conditions, netv1.ConditionAccepted)
+		return c != nil && c.Status == metav1.ConditionFalse && c.Reason == netv1.ReasonNotPermitted
+	})
+	require.Empty(t, pip.Status.Addresses)
+	require.Empty(t, e.virtualPorts())
+}

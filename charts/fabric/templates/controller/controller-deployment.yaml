@@ -189,6 +189,30 @@ spec:
                 - NET_BIND_SERVICE
                 - NET_RAW
           env:
+            {{- if .Values.handoff.enabled }}
+            - name: FABRIC_HANDOFF_PROVIDER
+              value: {{ .Values.handoff.edge.provider | quote }}
+            - name: FABRIC_HANDOFF_TRANSIT_VLAN
+              value: {{ .Values.handoff.edge.transitVLAN | quote }}
+            - name: FABRIC_HANDOFF_DC_VLAN
+              value: {{ .Values.handoff.edge.dcVLAN | quote }}
+            - name: FABRIC_HANDOFF_TRANSIT_SWITCH
+              value: {{ .Values.handoff.edge.transitSwitch | quote }}
+            - name: FABRIC_HANDOFF_DC_SWITCH
+              value: {{ default (printf "%s-dc" .Values.handoff.edge.name) .Values.handoff.edge.dcSwitch | quote }}
+            - name: FABRIC_HANDOFF_EDGE_ROUTER
+              value: {{ .Values.handoff.edge.name | quote }}
+            - name: FABRIC_HANDOFF_PREVIOUS_SWITCH
+              value: {{ .Values.handoff.previousSwitch | quote }}
+            - name: FABRIC_HANDOFF_NEXT_HOP
+              value: {{ first (splitList "/" (.Values.handoff.edge.transitCIDR | default "")) | quote }}
+            - name: FABRIC_HANDOFF_ROUTERS
+              {{- $routers := list }}
+              {{- range .Values.handoff.edge.bindings }}
+              {{- $routers = append $routers .router }}
+              {{- end }}
+              value: {{ join "," (uniq $routers) | quote }}
+            {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"
             - name: KUBE_OVN_TLS_ROTATION_INTERVAL

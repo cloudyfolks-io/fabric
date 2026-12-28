@@ -1186,3 +1186,19 @@ performance:
 # -- Array of extra Kubernetes manifests to deploy. Each item can use Helm (Go) templating.
 # @section -- Extra objects
 extraObjects: []
+
+# -- Operator-managed, fenced IPv4 public handoff. See docs/gateway-handoff.md.
+# @section -- Opt-in/out Features
+# @default -- "{}"
+handoff:
+  enabled: false
+  phase: closed
+  image: {}
+  gateways: []
+  uplink: ""
+  northbound: ""
+  southbound: ""
+  previousSwitch: ""
+  poolSubnets: []
+  requiredPorts: []
+  edge: {}

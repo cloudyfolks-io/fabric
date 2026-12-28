@@ -1248,6 +1248,15 @@ false
 </td>
 			<td>Enable underlay to overlay interconnections</td>
 		</tr>
+		<tr>
+			<td>handoff</td>
+			<td>object</td>
+			<td><pre lang="">
+"{}"
+</pre>
+</td>
+			<td>Operator-managed, fenced IPv4 public handoff. See docs/gateway-handoff.md.</td>
+		</tr>
 	</tbody>
 </table>
 <h3>FRR agent configuration</h3>

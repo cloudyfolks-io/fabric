@@ -437,3 +437,14 @@ func TestDryRun(t *testing.T) {
 	require.Empty(t, v.Labels)
 	require.Empty(t, same.Finalizers)
 }
+
+func TestHandoffRejectsExternalSwitch(t *testing.T) {
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "isolated")
+	api := start(t)
+	en := external("isolated", "handoff-pn", "100.70.0.0/16", "100.70.0.1", 173)
+	api.Create(t, netapitest.ProviderNetwork("handoff-pn"), en)
+	api.Eventually(t, en, reason(en, netv1.ConditionAccepted, netv1.ReasonNotPermitted))
+	require.Empty(t, en.Status.OVNName)
+	require.True(t, gone(api, subnet(en.Name)))
+	require.True(t, gone(api, vlan(en.Name)))
+}

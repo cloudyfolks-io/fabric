@@ -16,6 +16,7 @@ import (
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi/providernetwork"
 )
@@ -33,6 +34,9 @@ func (r *reconciler) sync(ctx context.Context, en *netv1.ExternalNetwork, dryRun
 		return err
 	}
 	name := recordName(en)
+	if route.Reserved(name) {
+		return refuse(netv1.ReasonNotPermitted, "ExternalNetwork cannot own handoff switch %s", name)
+	}
 	owner := netapi.Owner{Kind: kind, Name: en.Name, UID: en.UID}
 	current, err := r.subnet(ctx, name)
 	if err != nil {

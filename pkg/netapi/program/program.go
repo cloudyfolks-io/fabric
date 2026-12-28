@@ -23,6 +23,7 @@ import (
 	"k8s.io/klog/v2"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	ovsclient "github.com/cloudyfolks-io/fabric/pkg/ovsdb/client"
@@ -370,10 +371,18 @@ func (p *programmer) natGatewayPort(router *ovnnb.LogicalRouter, owner netapi.Ow
 		}
 		return port.UUID, nil
 	}
+	_, handoff := route.For(router.Name)
 	if p.gatewayPort == nil {
+		if handoff {
+			return "", fmt.Errorf("handoff router %s requires a gateway port resolver", router.Name)
+		}
 		return "", nil
 	}
-	return p.gatewayPort(router.Name, external)
+	id, err := p.gatewayPort(router.Name, external)
+	if err == nil && handoff && (id == "" || !slices.Contains(router.Ports, id)) {
+		return "", fmt.Errorf("missing handoff gateway port on %s", router.Name)
+	}
+	return id, err
 }
 
 // Resolve each saved tuple even on withdrawal. Silently skipping a policy
@@ -500,6 +509,11 @@ func updateNAT(c *change, row ovnnb.NAT, o netapi.Owner, want netapi.NAT, gatewa
 			row.ExternalMAC = mac
 			fields = append(fields, &row.ExternalMAC)
 		}
+	}
+	if target, ok := route.For(want.Router); ok && want.ExternalNetwork == target.Transit && row.Options["stateless"] == "true" {
+		row.Options = maps.Clone(row.Options)
+		delete(row.Options, "stateless")
+		fields = append(fields, &row.Options)
 	}
 	// A router that does not need a gateway port yet keeps the one of the row.
 	if gatewayPort != "" && !equalString(row.GatewayPort, &gatewayPort) {

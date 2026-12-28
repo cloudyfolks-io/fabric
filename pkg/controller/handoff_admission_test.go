@@ -1,0 +1,126 @@
+package controller
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/util"
+)
+
+func handoffAdmissionFixture(t *testing.T) (*Controller, *fabricv1.Subnet) {
+	t.Helper()
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "public")
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "transit")
+	t.Setenv("FABRIC_HANDOFF_DC_SWITCH", "carrier")
+	t.Setenv("FABRIC_HANDOFF_EDGE_ROUTER", "outside")
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_VLAN", "31")
+	t.Setenv("FABRIC_HANDOFF_DC_VLAN", "101")
+	t.Setenv("FABRIC_HANDOFF_ROUTERS", "vpc-a,vpc-b")
+	s := &fabricv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "transit"},
+		Spec: fabricv1.SubnetSpec{
+			Provider: util.OvnProvider, Vpc: util.DefaultVpc, Vlan: "inside", CIDRBlock: "100.70.0.0/16", Gateway: "100.70.0.1",
+		},
+	}
+	f, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Subnets: []*fabricv1.Subnet{s, {ObjectMeta: metav1.ObjectMeta{Name: "workload"}}},
+		Vlans: []*fabricv1.Vlan{
+			{ObjectMeta: metav1.ObjectMeta{Name: "inside"}, Spec: fabricv1.VlanSpec{ID: 31, Provider: "public"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "dc"}, Spec: fabricv1.VlanSpec{ID: 101, Provider: "public"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "other"}, Spec: fabricv1.VlanSpec{ID: 31, Provider: "private"}},
+		},
+		ProviderNetworks: []*fabricv1.ProviderNetwork{
+			{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Status: fabricv1.ProviderNetworkStatus{Vlans: []string{"inside", "dc"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "private"}, Status: fabricv1.ProviderNetworkStatus{Vlans: []string{"other"}}},
+		},
+		Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{
+			Name: "test", Annotations: map[string]string{util.LogicalSwitchAnnotation: "transit,workload"},
+		}}},
+	})
+	require.NoError(t, err)
+	return f.fakeController, s
+}
+
+func TestHandoffAdmissionVlanAndSubnet(t *testing.T) {
+	c, transit := handoffAdmissionFixture(t)
+	require.NoError(t, c.validateSubnetVlan(transit))
+	dc, err := c.vlansLister.Get("dc")
+	require.NoError(t, err)
+	require.ErrorContains(t, c.checkVlanConflict(dc), "reserved")
+
+	for _, modify := range []func(*fabricv1.Subnet){
+		func(s *fabricv1.Subnet) { s.Name = "other" },
+		func(s *fabricv1.Subnet) { s.Spec.Vlan = "other" },
+		func(s *fabricv1.Subnet) { s.Spec.Vlan = "dc" },
+		func(s *fabricv1.Subnet) { s.Spec.U2OInterconnection = true },
+		func(s *fabricv1.Subnet) { s.Spec.LogicalGateway = true },
+		func(s *fabricv1.Subnet) { s.Spec.Namespaces = []string{"tenant"} },
+		func(s *fabricv1.Subnet) { s.Spec.Vips = []string{"100.70.0.2"} },
+	} {
+		s := transit.DeepCopy()
+		modify(s)
+		require.Error(t, c.validateSubnetVlan(s))
+		require.Error(t, c.reconcileVlan(s)) // no OVN mutation expected
+	}
+	other := transit.DeepCopy()
+	other.Name, other.Spec.Vlan = "other", "other"
+	require.NoError(t, c.validateSubnetVlan(other))
+	require.NoError(t, c.checkHandoffAttachment(other, ""))
+	for _, name := range []string{"carrier", "transit"} {
+		s := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		require.Error(t, c.validateSubnetVlan(s))
+		require.Error(t, c.handleDeleteLogicalSwitch(name))
+	}
+	// The old localnet might still refer to the public provider.
+	require.NoError(t, c.setLocalnetTag("other", 31))
+	require.NoError(t, c.setLocalnetTag("other", 101))
+	require.NoError(t, c.setLocalnetTag("transit", 20))
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "")
+	require.NoError(t, c.checkVlanConflict(dc))
+	require.NoError(t, c.checkHandoffAttachment(transit, ""))
+}
+
+func TestHandoffAdmissionPorts(t *testing.T) {
+	c, transit := handoffAdmissionFixture(t)
+	require.NoError(t, c.checkHandoffAttachment(transit, "vpc-a"))
+	require.Error(t, c.handleAddVpcExternalSubnet("vpc", "transit"))
+	require.Error(t, c.handleAddVpcExternalSubnet("vpc-a-2", "transit"))
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test"}}
+	for _, kind := range []providerType{providerTypeOriginal, providerTypeIPAM} {
+		_, _, _, _, err := c.acquireAddress(pod, &fabricNet{Type: kind, Subnet: transit})
+		require.ErrorContains(t, err, "reserved")
+	}
+	candidates, err := c.getNsAvailableSubnets(pod, &fabricNet{Subnet: &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "workload"}}})
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.Equal(t, "workload", candidates[0].Subnet.Name)
+
+	h := handoffPolicy()
+	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc-a"}}
+	vpc.Spec.ExtraExternalSubnets = []string{"transit"}
+	require.NoError(t, h.checkVpc(vpc))
+	vpc.Spec.ExtraExternalSubnets = []string{"carrier"}
+	require.Error(t, h.checkVpc(vpc))
+	vpc.Spec.ExtraExternalSubnets = nil
+	vpc.Spec.VpcPeerings = []*fabricv1.VpcPeering{{RemoteVpc: "outside"}}
+	require.Error(t, h.checkVpc(vpc))
+	vpc.Spec.VpcPeerings = nil
+	vpc.Name = "outside"
+	require.Error(t, h.checkVpc(vpc))
+	require.Error(t, c.handleDelVpc(vpc))
+}
+
+func TestHandoffAdmissionUpgrade(t *testing.T) {
+	c, transit := handoffAdmissionFixture(t)
+	c.config.EnableLb = true
+	s, err := c.formatSubnet(transit)
+	require.NoError(t, err)
+	require.True(t, s.Spec.Transit)
+	require.True(t, s.Spec.DisableGatewayCheck)
+	require.False(t, *s.Spec.EnableLb)
+	require.NoError(t, c.validateSubnetVlan(s))
+}

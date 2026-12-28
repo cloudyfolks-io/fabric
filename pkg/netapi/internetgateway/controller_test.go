@@ -611,3 +611,16 @@ func TestRefusedOnANetworkThatLeavesThroughAPeering(t *testing.T) {
 	_, ok := w.f.Program.Of(owner(g))
 	require.False(t, ok)
 }
+
+func TestHandoffSNAT(t *testing.T) {
+	w := newWorld(t)
+	w.api.Handoff(t, w.router, w.external)
+	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.router, w.router+"-isolated", "00:00:5e:00:53:02", []string{"100.70.1.11/16"}))
+	w.network("10.1.0.0/16")
+	w.elasticIP("nat", "192.0.2.10")
+	g := w.gateway("main", "nat")
+	w.ready(g)
+	want := w.snat("192.0.2.10", "10.1.0.0/16")
+	want.ExternalNetwork = "isolated"
+	w.rows(g, want)
+}

@@ -3,6 +3,7 @@
 .DS_Store
 dist/images/fabric
 dist/images/fabric-cmd
+dist/images/fabric-handoff
 dist/images/fabric-daemon
 dist/images/fabric-controller
 dist/images/fabric-pinger

@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
@@ -95,6 +96,9 @@ func (r *reconciler) apply(ctx context.Context, pip *netv1.PrivateIP) (ctrl.Resu
 	if pool == "" {
 		netapi.NotReady(status, generation, netv1.ReasonPending, "the Subnet is not ready")
 		return ctrl.Result{}, nil
+	}
+	if route.Reserved(pool) {
+		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonNotPermitted, Message: "PrivateIP cannot use handoff switch " + pool}
 	}
 	if a := pip.Spec.Address; a != "" && !inside(a, subnet.Spec.CIDRs) {
 		return ctrl.Result{}, &netapi.Refusal{Reason: netv1.ReasonInvalid, Message: a + " is not in the Subnet"}

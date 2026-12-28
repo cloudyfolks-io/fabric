@@ -12,6 +12,7 @@ import (
 	"k8s.io/klog/v2"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
@@ -339,6 +340,9 @@ func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
 		klog.Error(err)
 		return err
 	}
+	if err := c.checkHandoffAttachment(cachedSubnet, key); err != nil {
+		return err
+	}
 	lrpName := fmt.Sprintf("%s-%s", key, subnet)
 	vpc, err := c.config.FabricClient.FabricV1().Vpcs().Get(context.Background(), key, metav1.GetOptions{})
 	if err != nil {
@@ -458,6 +462,9 @@ func (c *Controller) natGatewayPort(vpcName, externalSubnet string) (string, err
 	if err != nil {
 		klog.Errorf("failed to get vpc %s, %v", vpcName, err)
 		return "", err
+	}
+	if target, ok := route.For(vpc.Name); ok {
+		return c.handoffNATPort(vpc, externalSubnet, target)
 	}
 	routing := vpc.Spec.DynamicRouting
 	if !routing.IsEnabled() || routing.ExternalSubnet == "" {

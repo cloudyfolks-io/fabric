@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 	"github.com/cloudyfolks-io/fabric/pkg/ovs"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
@@ -77,6 +78,11 @@ func (r routerPorts) DeleteRouter(router string, owner netapi.Owner) error {
 }
 
 func (r routerPorts) AttachExternal(router, externalNetwork string) (string, []netip.Addr, error) {
+	// Only the VPC engine may create approved transit ports. Neither
+	// shared services nor a standalone gateway can claim either switch.
+	if route.Reserved(externalNetwork) {
+		return "", nil, fmt.Errorf("switch %s is reserved for gateway handoff", externalNetwork)
+	}
 	defer r.engine.Lock(router)()
 	port := router + "-" + externalNetwork
 	lrp, err := r.nb.GetLogicalRouterPort(port, true)

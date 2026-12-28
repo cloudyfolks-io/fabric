@@ -210,3 +210,14 @@ func TestAttachExternalMakesThePortOfTheVpcRecordWithoutAMark(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, lrp.ExternalIDs, util.RouterPortKey)
 }
+
+func TestHandoffRejectsGenericPorts(t *testing.T) {
+	ports, _, e := newPorts(t)
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "isolated")
+	t.Setenv("FABRIC_HANDOFF_DC_SWITCH", "outside")
+	for _, sw := range []string{"isolated", "outside"} {
+		_, _, err := ports.AttachExternal("vpc", sw)
+		require.ErrorContains(t, err, "reserved")
+	}
+	require.Empty(t, e.claimed)
+}

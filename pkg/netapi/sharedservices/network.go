@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	netv1 "github.com/cloudyfolks-io/fabric/api/network/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/netapi"
 )
 
@@ -103,13 +104,23 @@ func (r *networkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// While a network of a leg is unknown, the rows that exist stay as they are.
 	nats, known := natRows(n, legs, externals)
 	if n.Status.OVNName != "" && known {
-		if err := r.program(ctx, n, nats); err != nil {
-			return result, fmt.Errorf("program the NAT rows of Network %s: %w", req, err)
+		// Handoff NATs must always name an existing gateway port. The
+		// services leg can be independent of Vpc.extraExternalSubnets.
+		_, handoff := route.For(n.Status.OVNName)
+		if !handoff || cfg.DryRun {
+			if err := r.program(ctx, n, nats); err != nil {
+				return result, fmt.Errorf("program the NAT rows of Network %s: %w", req, err)
+			}
 		}
 		if !cfg.DryRun {
 			for _, a := range legs {
 				if _, _, err := r.deps.Router.AttachExternal(n.Status.OVNName, externals[a.ExternalNetwork].Status.OVNName); err != nil {
 					return result, fmt.Errorf("attach router %s to %s: %w", n.Status.OVNName, a.ExternalNetwork, err)
+				}
+			}
+			if handoff {
+				if err := r.program(ctx, n, nats); err != nil {
+					return result, fmt.Errorf("program the NAT rows of Network %s: %w", req, err)
 				}
 			}
 		}

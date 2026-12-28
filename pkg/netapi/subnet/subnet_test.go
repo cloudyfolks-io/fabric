@@ -681,3 +681,11 @@ func TestNotDefaultKeepsTheBindingOfTheRecord(t *testing.T) {
 
 // nextSecond makes the next object younger: creation times are whole seconds.
 func nextSecond() { time.Sleep(1100 * time.Millisecond) }
+
+func TestHandoffRejectsTenantSwitch(t *testing.T) {
+	h := start(t)
+	s := netapitest.Subnet(h.ns, "inside", "n", "10.0.1.0/24")
+	t.Setenv("FABRIC_HANDOFF_DC_SWITCH", netv1.RecordName(h.ns, "inside"))
+	h.Create(t, s)
+	h.refused(t, s, netv1.ReasonNotPermitted)
+}

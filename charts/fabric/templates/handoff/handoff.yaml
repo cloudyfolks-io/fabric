@@ -1,0 +1,173 @@
+{{- if and (include "fabric.renderDataPlane" .) .Values.handoff.enabled -}}
+{{- $h := .Values.handoff -}}
+{{- $e := deepCopy $h.edge -}}
+{{- $img := include "fabric.imageSpec" (dict "root" . "image" $h.image) | fromYaml -}}
+{{- if or .Values.features.enableHardwareOffload .Values.ovsOvn.dpdkHybrid.enabled }}{{ fail "handoff requires kernel OVS without hardware offload" }}{{ end -}}
+{{- if not (has $h.phase (list "closed" "prepare" "active" "remove")) }}{{ fail "invalid handoff phase" }}{{ end -}}
+{{- if or (lt (len $h.gateways) 3) (ne (len $h.gateways) (len (uniq $h.gateways))) (ne (len $h.gateways) (len ($e.chassis | default list))) }}{{ fail "handoff needs three or more distinct gateway nodes and matching chassis" }}{{ end -}}
+{{- if or (not $e.bindings) (not $e.transitCIDR) (not $e.provider) (not $e.name) (not $e.transitSwitch) (not $h.previousSwitch) (eq $e.transitSwitch $h.previousSwitch) (not $e.dcVLAN) (not $e.transitVLAN) (eq (int $e.dcVLAN) (int $e.transitVLAN)) }}{{ fail "handoff requires explicit bindings, disjoint switches and VLANs" }}{{ end -}}
+{{- if and .Values.networking.enableSsl (or (not (hasPrefix "ssl:" $h.northbound)) (not (hasPrefix "ssl:" $h.southbound))) }}{{ fail "handoff must use SSL endpoints when OVN TLS is enabled" }}{{ end -}}
+{{- $_ := set $e "previousSwitch" $h.previousSwitch -}}
+{{- $data := mustToJson (dict "uplink" (required "handoff.uplink required" $h.uplink) "edge" $e "requiredPorts" $h.requiredPorts "gateways" $h.gateways "northbound" $h.northbound "southbound" $h.southbound) -}}
+{{- $hash := sha256sum $data -}}
+{{- $gen := printf "%s-%s" $h.phase $hash -}}
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: fabric-handoff
+  namespace: {{ .Values.namespace }}
+  annotations:
+    fabric.cloudyfolks.io/handoff-generation: {{ $gen | quote }}
+# The holder and renewal fields belong to the gateway clients.
+spec: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fabric-handoff-{{ $hash | trunc 16 }}
+  namespace: {{ .Values.namespace }}
+immutable: true
+data:
+  config.json: {{ $data | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fabric-handoff
+  namespace: {{ .Values.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fabric-handoff
+  namespace: {{ .Values.namespace }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["fabric-handoff"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fabric-handoff
+  namespace: {{ .Values.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fabric-handoff
+subjects:
+  - kind: ServiceAccount
+    name: fabric-handoff
+    namespace: {{ .Values.namespace }}
+{{- $actions := list "run" }}
+{{- if has $h.phase (list "prepare" "remove") }}{{ $actions = append $actions $h.phase }}{{ end }}
+{{- range $action := $actions }}
+{{- $run := eq $action "run" }}
+---
+{{- if $run }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fabric-handoff
+  namespace: {{ $.Values.namespace }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fabric-handoff
+{{- else }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fabric-handoff-{{ $action }}-{{ $hash | trunc 16 }}
+  namespace: {{ $.Values.namespace }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+{{- end }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ ternary "fabric-handoff" "fabric-handoff-maintenance" $run }}
+    spec:
+      serviceAccountName: fabric-handoff
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- if not $run }}
+      restartPolicy: Never
+      {{- end }}
+      {{- with $.Values.global.registry.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      tolerations:
+        - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              {{- range $node := $h.gateways }}
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values: [{{ $node | quote }}]
+              {{- end }}
+      containers:
+        - name: handoff
+          image: {{ $img.prefix }}{{ $img.repository }}:{{ $img.tag }}
+          imagePullPolicy: {{ $img.pullPolicy }}
+          command: ["/fabric/fabric-handoff", "--action={{ $action }}"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OVN_NB_ADDR
+              value: {{ required "handoff.northbound required" $h.northbound | quote }}
+            - name: OVN_SB_ADDR
+              value: {{ required "handoff.southbound required" $h.southbound | quote }}
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              {{- if $run }}
+              add: ["NET_ADMIN", "BPF", "DAC_OVERRIDE"]
+              {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/fabric-handoff
+              readOnly: true
+            {{- if $run }}
+            - name: ovs
+              mountPath: /var/run/openvswitch
+            {{- end }}
+            {{- if $.Values.networking.enableSsl }}
+            - name: tls
+              mountPath: /var/run/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: fabric-handoff-{{ $hash | trunc 16 }}
+        {{- if $run }}
+        - name: ovs
+          hostPath:
+            path: /run/openvswitch
+            type: Directory
+        {{- end }}
+        {{- if $.Values.networking.enableSsl }}
+        - name: tls
+          secret:
+            secretName: fabric-tls
+        {{- end }}
+{{- end }}
+{{- end }}

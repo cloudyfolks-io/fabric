@@ -1,0 +1,104 @@
+// Package handoff coordinates the single public uplink of an isolated OVN edge.
+package handoff
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	coordination "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+const (
+	leaseName     = "fabric-handoff"
+	generationKey = "fabric.cloudyfolks.io/handoff-generation"
+	permit        = 3 * time.Second
+	reservation   = 6 * time.Second
+)
+
+var errStandby = errors.New("waiting for exclusive ownership")
+
+type leaseClient interface {
+	Get(context.Context, string, metav1.GetOptions) (*coordination.Lease, error)
+	Update(context.Context, *coordination.Lease, metav1.UpdateOptions) (*coordination.Lease, error)
+}
+
+// Only the Lease's UID and resourceVersion count. Wall times are for operators.
+// Even an empty or recreated Lease must be observed unchanged for a full
+// reservation before the first write. Each process has a fresh identity and
+// compares the response to its last successful write before taking the fast
+// renewal path. No contender releases a reservation early, even on shutdown.
+type elector struct {
+	client               leaseClient
+	now                  func() (time.Duration, error)
+	identity, generation string
+	uid                  types.UID
+	observed, written    string
+	since                time.Duration
+}
+
+func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
+	l, err := e.client.Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("read handoff lease: %w", err)
+	}
+	if l.UID == "" || l.ResourceVersion == "" || l.DeletionTimestamp != nil || locked(l) || e.generation == "" || l.Annotations[generationKey] != e.generation {
+		return 0, errors.New("missing, retiring or mismatched handoff lease")
+	}
+	now, err := e.now()
+	if err != nil {
+		return 0, err
+	}
+	if e.uid != l.UID || e.observed != l.ResourceVersion || now < e.since {
+		e.uid, e.observed, e.since, e.written = l.UID, l.ResourceVersion, now, ""
+	}
+	renewed := e.written == l.ResourceVersion && l.Spec.HolderIdentity != nil && *l.Spec.HolderIdentity == e.identity
+	if !renewed && now-e.since < reservation {
+		return 0, errStandby
+	}
+	spec := &l.Spec
+	seconds := int32(reservation / time.Second)
+	stamp := metav1.NewMicroTime(time.Now())
+	if !renewed {
+		spec.AcquireTime = &stamp
+		var transitions int32
+		if spec.LeaseTransitions != nil {
+			transitions = *spec.LeaseTransitions
+		}
+		transitions++
+		spec.LeaseTransitions = &transitions
+	}
+	spec.HolderIdentity = &e.identity
+	spec.LeaseDurationSeconds = &seconds
+	spec.RenewTime = &stamp
+	// Start the local deadline BEFORE the compare-and-swap. A delayed ACK,
+	// retransmit or descheduled process must consume the permit, never extend it.
+	cutoff := now + permit
+	out, err := e.client.Update(ctx, l, metav1.UpdateOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("reserve handoff: %w", err)
+	}
+	if out.UID != e.uid || out.ResourceVersion == "" || out.ResourceVersion == e.observed || out.DeletionTimestamp != nil || locked(out) ||
+		out.Annotations[generationKey] != e.generation || out.Spec.HolderIdentity == nil || *out.Spec.HolderIdentity != e.identity {
+		return 0, errors.New("lease update was not confirmed")
+	}
+	e.observed, e.written = out.ResourceVersion, out.ResourceVersion
+	if err := before(e.now, cutoff); err != nil {
+		return 0, err
+	}
+	return cutoff, nil
+}
+
+func before(clock func() (time.Duration, error), deadline time.Duration) error {
+	now, err := clock()
+	if err != nil {
+		return err
+	}
+	if now >= deadline {
+		return errors.New("gateway permit expired")
+	}
+	return nil
+}

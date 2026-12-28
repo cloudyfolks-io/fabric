@@ -7,6 +7,7 @@ read those pages.
 
 The fabric-specific documentation is in this directory:
 
+- [gateway-handoff.md](gateway-handoff.md) covers the optional isolated IPv4 edge and gateway fencing.
 - [dynamic-routing.md](dynamic-routing.md): how the `fabric-frr` agent
   advertises VPC routes over BGP
 - [kamaji-deployment.md](kamaji-deployment.md): `ovn-central` in a

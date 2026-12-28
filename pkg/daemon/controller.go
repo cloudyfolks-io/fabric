@@ -49,6 +49,7 @@ type Controller struct {
 	// providerNetworkMutex serializes both queues: setup, teardown and the
 	// shared ovn mappings must not interleave.
 	providerNetworkMutex sync.Mutex
+	handoff              *providerHandoff
 
 	vlansLister fabriclister.VlanLister
 	vlansSynced cache.InformerSynced
@@ -112,6 +113,10 @@ func NewController(config *Configuration,
 	podInformerFactory, nodeInformerFactory, caSecretInformerFactory informers.SharedInformerFactory,
 	fabricInformerFactory fabricinformer.SharedInformerFactory,
 ) (*Controller, error) {
+	handoff, err := readProviderHandoff(config.NodeName)
+	if err != nil {
+		return nil, err
+	}
 	if err := fabricv1.AddToScheme(scheme.Scheme); err != nil {
 		return nil, fmt.Errorf("failed to register fabric API types for event recording: %w", err)
 	}
@@ -128,7 +133,8 @@ func NewController(config *Configuration,
 	caSecretInformer := caSecretInformerFactory.Core().V1().Secrets()
 
 	controller := &Controller{
-		config: config,
+		config:  config,
+		handoff: handoff,
 
 		providerNetworksLister:          providerNetworkInformer.Lister(),
 		providerNetworksSynced:          providerNetworkInformer.Informer().HasSynced,
@@ -395,6 +401,12 @@ func (c *Controller) handleAddOrUpdateProviderNetwork(key string) error {
 	c.providerNetworkMutex.Lock()
 	defer c.providerNetworkMutex.Unlock()
 
+	if c.handoff.matches(key) {
+		if err := closeHandoffUplinks(); err != nil {
+			return err
+		}
+	}
+
 	klog.V(3).Infof("handle update provider network %s", key)
 	node, err := c.nodesLister.Get(c.config.NodeName)
 	if err != nil {
@@ -509,9 +521,26 @@ func (c *Controller) initProviderNetwork(pn *fabricv1.ProviderNetwork, node *v1.
 
 	vlans.Add("0")
 
+	if c.handoff.matches(pn.Name) {
+		if err := c.handoff.checkProvider(pn, nic, vlans.Has(c.handoff.dc)); err != nil {
+			return err
+		}
+	}
+
 	if pn.Spec.AutoCreateVlanSubinterfaces && strings.Contains(nic, ".") {
 		parts := strings.SplitN(nic, ".", 2)
 		parentIf := parts[0]
+		if c.handoff != nil {
+			if id, err := strconv.Atoi(parts[1]); err == nil && c.handoff.reserved(id) {
+				parent, err := c.providerNetworksLister.Get(c.handoff.provider)
+				if err != nil {
+					return fmt.Errorf("checking handoff parent interface: %w", err)
+				}
+				if parentIf == providerNetworkNic(parent, node.Name) || parentIf == util.ExternalBridgeName(parent.Name) {
+					return fmt.Errorf("cannot create host interface %s on a reserved handoff VLAN", nic)
+				}
+			}
+		}
 		if !util.CheckInterfaceExists(nic) {
 			klog.Infof("Auto-create enabled: creating default VLAN subinterface %s on %s", nic, parentIf)
 			if err := c.createVlanSubinterfaces([]string{nic}, parentIf, pn.Name); err != nil {
@@ -611,6 +640,12 @@ func (c *Controller) handleDeleteProviderNetwork(pn *fabricv1.ProviderNetwork) e
 	if err == nil && current.UID != pn.UID {
 		klog.Infof("provider network %s has been created again, skip the delete of the old one", pn.Name)
 		return nil
+	}
+
+	if c.handoff.matches(pn.Name) {
+		if err := closeHandoffUplinks(); err != nil {
+			return err
+		}
 	}
 
 	if err := c.ovsCleanProviderNetwork(pn.Name, providerNetworkNic(pn, c.config.NodeName), pn.Spec.VlanInterfaces); err != nil {

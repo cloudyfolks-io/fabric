@@ -725,3 +725,26 @@ func TestAGatewayOnTheAddressIsAUser(t *testing.T) {
 	w.reconcile(eip)
 	require.Equal(t, []netv1.KindName{{Kind: "InternetGateway", Name: "gw"}}, eip.Status.UsedBy)
 }
+
+func TestHandoffFloatingAddress(t *testing.T) {
+	w := newWorld(t)
+	w.api.Handoff(t, w.network, w.extnet)
+	w.pod("web", "10.0.1.5")
+	eip := w.eip("e", func(s *netv1.ElasticIPSpec) { s.Target = &netv1.WorkloadRef{Kind: netv1.WorkloadPod, Name: "web"} })
+	w.reconcile(eip)
+	requireCondition(t, eip, netv1.ConditionReady, netv1.ReasonPending)
+	require.Empty(t, w.nats(eip))
+
+	require.NoError(t, w.f.OVN.CreateLogicalRouterPort(w.network, w.network+"-isolated", "00:00:5e:00:53:02", []string{"100.70.1.11/16"}))
+	w.reconcile(eip)
+	requireReady(t, eip)
+	want := w.nat("10.0.1.5", "192.0.2.10", "web")
+	want.LogicalMAC, want.LogicalPort, want.ExternalNetwork = "", "", "isolated"
+	require.Equal(t, []netapi.NAT{want}, w.nats(eip))
+	require.Equal(t, w.extnet, eip.Status.ExternalNetwork)
+
+	w.routerPort(w.network, "old-"+w.extnet)
+	w.reconcile(eip)
+	requireCondition(t, eip, netv1.ConditionReady, netv1.ReasonPending)
+	require.Equal(t, []netapi.NAT{want}, w.nats(eip), "never bind back to the stale old port")
+}

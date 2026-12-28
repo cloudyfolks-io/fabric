@@ -528,3 +528,19 @@ func TestRestorer(t *testing.T) {
 func engineACL() []fabricv1.ACL {
 	return []fabricv1.ACL{{Direction: "to-lport", Priority: 2000, Match: liveMatch, Action: "drop"}}
 }
+
+func TestHandoffWaitsForServicesPort(t *testing.T) {
+	e := newEnv(t)
+	ext := e.shared("services-handoff")
+	n := e.network("handoff")
+	t.Setenv("FABRIC_HANDOFF_ROUTERS", n.Status.OVNName)
+	e.f.Router.Fail(context.DeadlineExceeded)
+	e.run()
+	identity := e.identity(n)
+	require.Never(t, func() bool {
+		_, found := e.f.Program.Of(e.owner(n))
+		return found
+	}, 250*time.Millisecond, 10*time.Millisecond)
+	e.f.Router.Fail(nil)
+	e.programmed(n, identity, ext.Status.OVNName)
+}

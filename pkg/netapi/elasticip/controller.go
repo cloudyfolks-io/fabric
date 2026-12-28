@@ -225,8 +225,17 @@ func (r *reconciler) program(ctx context.Context, eip *netv1.ElasticIP, users []
 		problem, nats, forwards = err, nil, forwarding{}
 	}
 	if router := cmp.Or(forwards.router, routerOf(nats)); router != "" {
-		if err := r.routerReady(ctx, router, network); err != nil {
+		handoff, err := r.routerReady(ctx, router, network)
+		if err != nil {
 			return err
+		}
+		if handoff != "" {
+			// A handoff keeps the address pool but leaves through one
+			// centralized transit port, even after BGP has been disabled.
+			for i := range nats {
+				nats[i].ExternalNetwork = handoff
+				nats[i].LogicalPort, nats[i].LogicalMAC = "", ""
+			}
 		}
 	}
 
@@ -443,22 +452,29 @@ func (r *reconciler) taken(ctx context.Context, eip *netv1.ElasticIP, endpoints 
 
 // routerReady waits for the port of the router on the network that carries the address.
 // The Network controller attaches it.
-func (r *reconciler) routerReady(ctx context.Context, router string, network *netv1.ExternalNetwork) error {
+func (r *reconciler) routerReady(ctx context.Context, router string, network *netv1.ExternalNetwork) (string, error) {
 	carrier := network
 	if network.Spec.Announce == netv1.AnnounceBGP && network.Spec.BGPTransitRef != nil {
 		carrier = &netv1.ExternalNetwork{}
 		if err := r.client.Get(ctx, types.NamespacedName{Name: network.Spec.BGPTransitRef.Name}, carrier); err != nil {
-			return notFound(err, "there is no transit ExternalNetwork "+network.Spec.BGPTransitRef.Name)
+			return "", notFound(err, "there is no transit ExternalNetwork "+network.Spec.BGPTransitRef.Name)
 		}
+	}
+	handoff, err := netapi.PublicHandoff(r.deps.NB, router, network, carrier)
+	if err != nil {
+		return "", pending("%s", err)
+	}
+	if handoff != "" {
+		return handoff, nil
 	}
 	port, err := r.deps.NB.GetLogicalRouterPort(router+"-"+carrier.Status.OVNName, true)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if port == nil {
-		return pending("waiting for the router port on %s", carrier.Name)
+		return "", pending("waiting for the router port on %s", carrier.Name)
 	}
-	return nil
+	return "", nil
 }
 
 // finalize removes the rows and gives the address back once nothing uses it.
