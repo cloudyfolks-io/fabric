@@ -43,6 +43,14 @@ func TestUplinkGuard(t *testing.T) {
 	}
 }
 
+func (c Config) reachable(local string, ids, ports map[string]string, peers [][2]string, links string) (map[string]string, error) {
+	up, err := c.connected(local, ids, peers, links)
+	if err != nil {
+		return nil, err
+	}
+	return c.redirects(ports, up)
+}
+
 func TestGatewayConnectivity(t *testing.T) {
 	var c Config
 	c.Edge.Chassis = []string{"a", "b", "c"}

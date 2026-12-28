@@ -46,6 +46,9 @@ func (c Config) installedPlan(s snapshot, sw row) (plan, error) {
 	}
 	wire := port.one(wireKey)
 	saved := projection{writer: port.one(writerKey), revision: port.one(revisionKey), preferred: port.one(preferredKey)}
+	if c.Service != nil && (json.Unmarshal([]byte(port.one(serviceKey)), &saved.service) != nil || !saved.service.valid(c)) {
+		return plan{}, errors.New("invalid or missing handoff service projection")
+	}
 	if sw == nil || sw.one(ownerID) != "" || !identifier.MatchString(wire) ||
 		!slices.Contains(c.Chassis, saved.preferred) || !identifier.MatchString(saved.writer) || !identifier.MatchString(saved.revision) ||
 		json.Unmarshal([]byte(port.one(bindingsKey)), &saved.bindings) != nil {
@@ -94,7 +97,7 @@ func (c Config) inspectGraph(s snapshot, sw row, p plan) (plan, row, bool, error
 	// A second reference would keep an owned child alive after teardown.
 	// Refuse a partial deletion even with an otherwise intact parent.
 	for _, parent := range s[router] {
-		if parent.one("name") == c.Name {
+		if parent.one(ownerID) == c.Name {
 			continue
 		}
 		for column, table := range map[string]string{"ports": lrp, "static_routes": route, "policies": policy} {
@@ -106,7 +109,7 @@ func (c Config) inspectGraph(s snapshot, sw row, p plan) (plan, row, bool, error
 		}
 	}
 	for _, parent := range s[ls] {
-		if parent.one("name") == c.dc() {
+		if parent.one(ownerID) == c.Name {
 			continue
 		}
 		for _, id := range parent["ports"] {
@@ -149,7 +152,7 @@ func (c Config) Prepare(ctx context.Context, db string) error {
 	if err != nil {
 		return err
 	}
-	if installed && (p.writer != "prepare" || p.preferred != c.Chassis[0] || len(p.bindings) > 0) {
+	if installed && (p.writer != "prepare" || p.preferred != c.Chassis[0] || len(p.bindings) > 0 || p.service.Owner != "") {
 		// Maintenance also begins with a fresh, empty projection.
 		current := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
 		if _, err := current.apply(ctx, db, projection{writer: "prepare", revision: rand.Text(), preferred: c.Chassis[0]}); err != nil {
@@ -182,6 +185,10 @@ func (c Config) Prepare(ctx context.Context, db string) error {
 func (c Config) Snapshot(ctx context.Context, db string) (*Snapshot, error) {
 	c.Chassis = slices.Clone(c.Chassis)
 	c.Pools = slices.Clone(c.Pools)
+	if c.Service != nil {
+		svc := *c.Service
+		c.Service = &svc
+	}
 	s, err := c.read(ctx, db)
 	if err != nil {
 		return nil, err
@@ -193,7 +200,9 @@ func (c Config) Snapshot(ctx context.Context, db string) (*Snapshot, error) {
 	if !installed {
 		return nil, errors.New("edge has not been prepared")
 	}
-	return &Snapshot{cfg: c, state: s, sw: sw, plan: p}, nil
+	view := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
+	view.serviceOwner = view.verifiedServiceOwner()
+	return view, nil
 }
 
 // Verify is read-only. A healthy graph can have zero eligible addresses.
@@ -218,17 +227,25 @@ func (c Config) Remove(ctx context.Context, db string) error {
 	if installed {
 		// All children are strongly referenced from their parent. Drop only
 		// the inspected UUIDs. Never delete or recreate a tenant switch.
-		lr, _ := s.named(router, c.Name)
-		dc, _ := s.named(ls, c.dc())
 		port, _ := s.named(lsp, c.TransitSwitch+"-"+c.Name)
 		args = append(args, guard(ls, sw, "ports", "acls")...)
 		args = append(args, revisionGuard(port)...)
-		args = append(args, guard(router, lr, ownerID, "ports", "static_routes", "policies", "nat")...)
-		args = append(args, guard(ls, dc, ownerID, "ports", "acls")...)
 		args = append(args, "--", "remove", ls, sw.one("_uuid"), "ports", port.one("_uuid"),
-			"--", "remove", ls, sw.one("_uuid"), "acls", strings.Join(sw["acls"], ","),
-			"--", "destroy", ls, dc.one("_uuid"),
-			"--", "destroy", router, lr.one("_uuid"))
+			"--", "remove", ls, sw.one("_uuid"), "acls", strings.Join(sw["acls"], ","))
+		// inspectWithdrawal matched every owned root and child against the
+		// exact plan and excluded references from outside the owned graph.
+		for _, table := range []string{ls, router} {
+			columns := []string{ownerID, "ports", "acls"}
+			if table == router {
+				columns = []string{ownerID, "ports", "static_routes", "policies", "nat"}
+			}
+			for id, parent := range s[table] {
+				if parent.one(ownerID) == c.Name {
+					args = append(args, guard(table, parent, columns...)...)
+					args = append(args, "--", "destroy", table, id)
+				}
+			}
+		}
 	}
 	args = append(args, "--", "sync")
 	if _, err := nb(ctx, db, args...); err != nil {

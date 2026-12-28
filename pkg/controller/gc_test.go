@@ -20,6 +20,48 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
 
+func TestHandoffGCListenerPorts(t *testing.T) {
+	const owner = "public-edge"
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "public")
+	t.Setenv("FABRIC_HANDOFF_EDGE_ROUTER", owner)
+	fc := newFakeController(t)
+	mock := fc.mockOvnClient.EXPECT()
+	port := func(name, edge, part string) ovnnb.LogicalSwitchPort {
+		return ovnnb.LogicalSwitchPort{
+			Name:        name,
+			ExternalIDs: map[string]string{"fabric_handoff": edge, "fabric_handoff_part": part},
+			Options:     map[string]string{"requested-chassis": "gw1"},
+		}
+	}
+	listener := port("fabric-vip-192-0-2-2-1", owner, "h17")
+	ports := []ovnnb.LogicalSwitchPort{
+		listener,
+		port("fabric-vip-192-0-2-2-2", "other-edge", "h24"),
+		port("fabric-vip-192-0-2-2-3", owner, ""),
+		port("fabric-vip-192-0-2-2-4", owner, "h01"),
+		{Name: "stray"},
+	}
+	mock.ListNormalLogicalSwitchPorts(false, nil).Return(ports, nil).Times(2)
+	lastNoPodLSP.Clear()
+	t.Cleanup(func() { lastNoPodLSP.Clear() })
+	require.NoError(t, fc.fakeController.markAndCleanLSP())
+	require.False(t, lastNoPodLSP.Has(listener.Name))
+	for _, orphan := range ports[1:] {
+		require.True(t, lastNoPodLSP.Has(orphan.Name))
+		mock.DeleteLogicalSwitchPort(orphan.Name).Return(nil)
+	}
+	require.NoError(t, fc.fakeController.markAndCleanLSP())
+	require.False(t, lastNoPodLSP.Has(listener.Name))
+
+	// With the operator disabled, the same metadata grants no exemption.
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "")
+	mock.ListNormalLogicalSwitchPorts(false, nil).Return(ports[:1], nil).Times(2)
+	require.NoError(t, fc.fakeController.markAndCleanLSP())
+	require.True(t, lastNoPodLSP.Has(listener.Name))
+	mock.DeleteLogicalSwitchPort(listener.Name).Return(nil)
+	require.NoError(t, fc.fakeController.markAndCleanLSP())
+}
+
 func newLogicalRouterPort(lrName, lrpName, mac string, networks []string) *ovnnb.LogicalRouterPort {
 	return &ovnnb.LogicalRouterPort{
 		Name:     lrpName,

@@ -53,7 +53,8 @@ ovs-ctl restart --no-ovs-vswitchd --system-id=random
 
 # A kernel TC fence cannot protect a DPDK uplink, even after a reboot.
 handoff_ports=$(ovs-vsctl --no-wait --data=bare --no-heading --columns=_uuid find Port 'external_ids:fabric-handoff-dc!=""')
-if [[ -n "$handoff_ports" ]]; then
+handoff_services=$(ovs-vsctl --no-wait --data=bare --no-heading --columns=_uuid find Interface 'external_ids:fabric-handoff-service!=""')
+if [[ -n "$handoff_ports" || -n "$handoff_services" ]]; then
     echo "refusing DPDK startup with a gateway handoff configured" >&2
     exit 1
 fi

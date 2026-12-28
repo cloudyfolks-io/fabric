@@ -209,6 +209,7 @@ func TestRoundtrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("isolated service", func(t *testing.T) { serviceRoundtrip(t, db) })
 }
 
 func syncAfterLoss(t *testing.T, db string, v *Snapshot) *Snapshot {
@@ -307,6 +308,11 @@ func TestOVNRead(t *testing.T) {
 // Match the localnet and router patch shape written by both Fabric versions.
 func fixture(t *testing.T, c Config, bindings []binding) snapshot {
 	t.Helper()
+	return fixtureWithService(t, c, bindings, serviceBinding{})
+}
+
+func fixtureWithService(t *testing.T, c Config, bindings []binding, service serviceBinding) snapshot {
+	t.Helper()
 	s := snapshot{}
 	for _, q := range c.queries() {
 		s[q.table] = map[string]row{}
@@ -342,7 +348,7 @@ func fixture(t *testing.T, c Config, bindings []binding) snapshot {
 	if err != nil || installed {
 		t.Fatalf("unexpected initial state: %v, %v", installed, err)
 	}
-	p = c.build(p.wire, projection{bindings: bindings, writer: "active", revision: "revision"})
+	p = c.build(p.wire, projection{bindings: bindings, service: service, writer: "active", revision: "revision"})
 	// Resolve named references as the OVSDB transaction would.
 	for _, obj := range p.parts {
 		r := row{}
@@ -576,11 +582,12 @@ func TestOwnershipIntersection(t *testing.T) {
 		t.Fatalf("expected sorted owners, got %v", got)
 	}
 	for name, invalid := range map[string]Advertisement{
-		"wrong VPC":         {b.NextHop, "gw2"},
-		"absent LRP":        {"100.70.1.13", "gw1"},
-		"external next hop": {"10.0.10.10", "gw1"},
-		"old chassis":       {a.NextHop, "gw2"},
-		"missing chassis":   {a.NextHop, ""},
+		"wrong VPC":             {NextHop: b.NextHop, Chassis: "gw2"},
+		"absent LRP":            {NextHop: "100.70.1.13", Chassis: "gw1"},
+		"external next hop":     {NextHop: "10.0.10.10", Chassis: "gw1"},
+		"old chassis":           {NextHop: a.NextHop, Chassis: "gw2"},
+		"missing chassis":       {NextHop: a.NextHop},
+		"misclassified service": {NextHop: a.NextHop, Chassis: "gw1", Service: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			routes, owners := advertisements()
@@ -595,11 +602,11 @@ func TestOwnershipIntersection(t *testing.T) {
 		t.Fatal("missing SB owner accepted")
 	}
 	owners[a.Port] = "guest"
-	routes[a.IP] = Advertisement{a.NextHop, "guest"}
+	routes[a.IP] = Advertisement{NextHop: a.NextHop, Chassis: "guest"}
 	if got := v.project(routes, owners); !slices.Equal(got, []binding{b}) {
 		t.Fatal("unauthorized peer accepted")
 	}
-	routes[a.IP] = Advertisement{a.NextHop, "gw3"}
+	routes[a.IP] = Advertisement{NextHop: a.NextHop, Chassis: "gw3"}
 	owners[a.Port] = "gw3"
 	if got := v.project(routes, owners); !slices.Equal(got, []binding{b, a}) {
 		t.Fatal("valid owner failover rejected")

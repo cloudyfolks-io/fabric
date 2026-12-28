@@ -41,15 +41,22 @@ func TestHandoffChart(t *testing.T) {
 		t.Fatal(err)
 	}
 	const chart = "../../charts/fabric"
-	for _, phase := range []string{"prepare", "active", "closed", "remove"} {
+	for _, phase := range []string{"prepare", "active", "closed", "remove", "active-service"} {
 		t.Run(phase, func(t *testing.T) {
-			raw, err := exec.CommandContext(t.Context(), "helm", "template", "fabric", chart, "-f", chart+"/tests/values/handoff.yaml", "--set", "namespace=default", "--set", "handoff.phase="+phase, "--set", "global.registry.imagePullSecrets[0]=example", "--show-only", "templates/handoff/handoff.yaml", "--show-only", "templates/handoff/collector.yaml").Output()
+			service := phase == "active-service"
+			args := []string{"template", "fabric", chart, "-f", chart + "/tests/values/handoff.yaml"}
+			if service {
+				phase = "active"
+				args = append(args, "-f", chart+"/tests/values/handoff-service.yaml", "--set", "handoff.edge.service.namespace=default")
+			}
+			args = append(args, "--set", "namespace=default", "--set", "handoff.phase="+phase, "--set", "global.registry.imagePullSecrets[0]=example", "--show-only", "templates/handoff/handoff.yaml", "--show-only", "templates/handoff/collector.yaml")
+			raw, err := exec.CommandContext(t.Context(), "helm", args...).Output()
 			if err != nil {
 				t.Fatal(err)
 			}
 			reader := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
 			var config, generation string
-			receivers := 0
+			receivers, observers := 0, 0
 			for {
 				obj := &unstructured.Unstructured{}
 				if err := reader.Decode(obj); errors.Is(err, io.EOF) {
@@ -91,6 +98,12 @@ func TestHandoffChart(t *testing.T) {
 						t.Fatalf("unexpected receiver socket path %q", receiver)
 					}
 				case "Lease":
+					if obj.GetName() != leaseName {
+						observers++
+					}
+					if generation != "" && generation != obj.GetAnnotations()[generationKey] {
+						t.Fatal("generation mismatch between Lease objects")
+					}
 					generation = obj.GetAnnotations()[generationKey]
 				}
 				if err != nil {
@@ -100,6 +113,15 @@ func TestHandoffChart(t *testing.T) {
 			plan, err := readConfig([]byte(config))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if service != (plan.Edge.Service != nil) || service && observers != 3 || !service && observers != 0 {
+				t.Fatal("wrong Service observation plan")
+			}
+			if service {
+				reserved := strings.Replace(config, "svc-edge", "fhvAAAAAAAAAAAA", 1)
+				if _, err := readConfig([]byte(reserved)); err == nil {
+					t.Fatal("admitted a reserved listener interface")
+				}
 			}
 			if plan.Northbound != "ssl:192.0.2.90:6641" || plan.Southbound != "ssl:192.0.2.90:6642" ||
 				!slices.Equal(plan.Gateways, []string{"worker-a", "worker-b", "worker-c"}) {

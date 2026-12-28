@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -28,6 +29,10 @@ import (
 )
 
 var lastNoPodLSP = strset.New()
+
+// Listener veths are normal LSPs without Pod or IP records. The edge
+// stamps each graph row with its owner and a canonical part ID.
+var handoffPartID = regexp.MustCompile(`^h(0|[1-9][0-9]*)$`)
 
 func (c *Controller) gc() error {
 	if c.config.GCInterval == 0 {
@@ -479,10 +484,14 @@ func (c *Controller) markAndCleanLSP() error {
 		return err
 	}
 
+	edge := handoffPolicy().edge
 	noPodLSP := strset.New()
 	lspMap := strset.NewWithSize(len(lsps))
 	for _, lsp := range lsps {
 		lspMap.Add(lsp.Name)
+		if edge != "" && lsp.ExternalIDs["fabric_handoff"] == edge && handoffPartID.MatchString(lsp.ExternalIDs["fabric_handoff_part"]) {
+			continue
+		}
 		if ipMap.Has(lsp.Name) {
 			continue
 		}

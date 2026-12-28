@@ -354,6 +354,9 @@ func (c *Controller) desiredInput() (RenderInput, string, error) {
 		return RenderInput{}, "", err
 	}
 	input := BuildRenderInput(conf, c.config.NodeName, routerID, vpcs)
+	if slices.Contains(strings.Split(os.Getenv("FABRIC_HANDOFF_GATEWAYS"), ","), c.config.NodeName) {
+		input.ServiceVIP = os.Getenv("FABRIC_HANDOFF_SERVICE_IP")
+	}
 	input.AdvertiseFilter = mergeAdvertiseEntries(input.AdvertiseFilter, hostRoutes)
 	if err = ValidateRenderInput(input); err != nil {
 		return RenderInput{}, "", fmt.Errorf("invalid configuration from bgp-conf %s: %w", conf.Name, err)

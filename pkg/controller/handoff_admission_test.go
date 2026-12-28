@@ -146,6 +146,46 @@ func TestHandoffAdmissionPorts(t *testing.T) {
 	require.Error(t, c.handleDelVpc(vpc))
 }
 
+func TestHandoffServiceAdmission(t *testing.T) {
+	c, transit := handoffAdmissionFixture(t)
+	t.Setenv("FABRIC_HANDOFF_EDGE_ROUTER", "public-edge")
+	h := handoffPolicy()
+	for _, name := range []string{"public-edge-ingress", "public-edge-vip-link", "public-edge-vip-1", "public-edge-vip-63"} {
+		s := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		require.Error(t, c.validateSubnetVlan(s))
+		require.Error(t, c.handleDeleteLogicalSwitch(name))
+		require.Error(t, c.checkHandoffAttachment(s, ""))
+		require.Error(t, c.checkHandoffAttachment(s, "vpc-a"))
+		vpc := handoffVPC()
+		vpc.Spec.ExtraExternalSubnets = append(vpc.Spec.ExtraExternalSubnets, name)
+		require.ErrorContains(t, h.checkVpc(vpc), name)
+		vpc = handoffVPC()
+		vpc.Name = name
+		require.ErrorContains(t, h.checkVpc(vpc), name)
+		require.Error(t, c.handleDelVpc(vpc))
+	}
+	vpc := handoffVPC()
+	vpc.Status.Router = "public-edge-ingress"
+	require.Error(t, h.checkVpc(vpc))
+	vpc = handoffVPC()
+	vpc.Spec.VpcPeerings = []*fabricv1.VpcPeering{{RemoteVpc: "public-edge-ingress"}}
+	require.Error(t, h.checkVpc(vpc))
+	vpc = handoffVPC()
+	vpc.Spec.ExtraExternalSubnets = nil
+	vpc.Spec.DynamicRouting.ExternalSubnet = "public-edge-vip-1"
+	require.Error(t, h.checkVpc(vpc))
+	require.NoError(t, h.checkVpc(handoffVPC()))
+	require.NoError(t, c.checkHandoffAttachment(transit, "vpc-a"))
+	s := &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "public-edge-vip-web"}}
+	require.NoError(t, c.validateSubnetVlan(s))
+	s.Spec.Vpc = "public-edge-ingress"
+	require.Error(t, c.validateSubnetVlan(s))
+	t.Setenv("FABRIC_HANDOFF_PROVIDER", "")
+	s.Name = "public-edge-vip-1"
+	require.NoError(t, c.validateSubnetVlan(s))
+	require.NoError(t, handoffPolicy().checkVpc(vpc))
+}
+
 func TestHandoffAdmissionUpgrade(t *testing.T) {
 	c, transit := handoffAdmissionFixture(t)
 	c.config.EnableLb = true

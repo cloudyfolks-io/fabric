@@ -73,6 +73,11 @@ func readConfig(raw []byte) (Config, error) {
 	if err := c.Edge.Validate(); err != nil {
 		return c, err
 	}
+	if svc := c.Edge.Service; svc != nil {
+		if fence.IsServiceIncarnation(svc.Interface) || svc.Interface == c.Uplink || svc.Device == c.Uplink || svc.Lease != "kubevip-"+svc.Name {
+			return c, errors.New("need separate signal and service devices and exact kube-vip Lease")
+		}
+	}
 	return c, c.Collector.Validate(c.Edge.TransitCIDR, len(c.Gateways))
 }
 
@@ -109,6 +114,9 @@ func Run(ctx context.Context, action, config, namespace, nb, sb string) error {
 	}
 	api.ContentType = "application/json"
 	api.Timeout = 2 * time.Second
+	if c.Edge.Service != nil {
+		api.QPS, api.Burst = 60, 100
+	}
 	client, err := coordination.NewForConfig(api)
 	if err != nil {
 		return err
@@ -122,7 +130,13 @@ func Run(ctx context.Context, action, config, namespace, nb, sb string) error {
 		}
 		return maintain(ctx, leases, action+"-"+generation, reservation, func() error { return work(ctx, nb) })
 	case "run":
-		return c.serve(ctx, &elector{client: leases, generation: "active-" + generation, now: fence.Now}, nb, sb)
+		e := &elector{client: leases, generation: "active-" + generation, now: fence.Now}
+		if c.Edge.Service != nil {
+			if e.service, err = c.authority(api); err != nil {
+				return err
+			}
+		}
+		return c.serve(ctx, e, nb, sb)
 	default:
 		return fmt.Errorf("unknown handoff action %q", action)
 	}
@@ -212,6 +226,13 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 		}
 	}()
 	e.identity = os.Getenv("NODE_NAME") + "-" + u.nic + "-" + rand.Text()
+	if e.service != nil {
+		stop, err := c.startListener(ctx, e)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	log.Printf("armed closed gateway %s", e.identity)
 	var previous string
 	failures := 0
@@ -269,6 +290,12 @@ func (c Config) advertisements(ctx context.Context, index int) (map[string]edge.
 	routes := make(map[string]edge.Advertisement, len(paths))
 	for ip, path := range paths {
 		i := slices.Index(c.Collector.Speakers, path.Peer)
+		if svc := c.Edge.Service; svc != nil && ip == svc.IP {
+			if i >= 0 && path.NextHop == path.Peer {
+				routes[ip] = edge.Advertisement{NextHop: path.NextHop, Chassis: c.Edge.Chassis[i], Service: true}
+			}
+			continue
+		}
 		if i >= 0 && !slices.Contains(c.Collector.Speakers, path.NextHop) && !slices.Contains(c.Collector.Receivers, path.NextHop) {
 			routes[ip] = edge.Advertisement{NextHop: path.NextHop, Chassis: c.Edge.Chassis[i]}
 		}
@@ -289,7 +316,8 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	if index < 0 || state.chassis != c.Edge.Chassis[index] {
 		return errors.New("unexpected local chassis for gateway node")
 	}
-	owners, err := c.eligible(ctx, sb, state.chassis)
+	listeners := make(map[string]bool)
+	owners, err := c.eligible(ctx, sb, state.chassis, listeners)
 	if err != nil {
 		return err
 	}
@@ -327,12 +355,16 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 		}
 		return errStandby
 	}
+	var round *serviceRound
+	if e.service != nil {
+		round = c.selectService(ctx, e, routes, listeners)
+	}
 	if _, err = snapshot.Sync(ctx, nb, e.writer, routes, owners); err != nil {
 		return fmt.Errorf("synchronize BGP routes: %w", err)
 	}
 	// NAT updates, withdrawals and redirect failover are independent of
 	// our writer lock. Recheck all three sources before extending the gate.
-	owners, err = c.eligible(ctx, sb, state.chassis)
+	owners, err = c.eligible(ctx, sb, state.chassis, listeners)
 	if err != nil {
 		return err
 	}
@@ -342,6 +374,9 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	routes, err = c.advertisements(ctx, index)
 	if err != nil {
 		return err
+	}
+	if e.service != nil && !c.recheckService(ctx, e, round, routes, listeners) {
+		round = nil
 	}
 	seq, err := snapshot.Check(ctx, nb, e.writer, routes, owners)
 	if err != nil {
@@ -362,6 +397,18 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	if !state.tagged {
 		if _, err = ovs(ctx, state.guard...); err != nil {
 			return fmt.Errorf("admit DC trunk: %w", err)
+		}
+	}
+	if round != nil && snapshot.ServiceOwner() == c.Edge.Chassis[round.Index] {
+		// The writer must also see the selected chassis acknowledge this
+		// exact projection. Its own local controller is insufficient.
+		check, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		if err = applied(check, sb, c.Edge.Chassis[round.Index], seq); err == nil {
+			err = e.issue(check, round, seq, cutoff)
+		}
+		if err != nil {
+			log.Printf("service permit withheld: %v", err)
 		}
 	}
 	return before(e.now, cutoff)

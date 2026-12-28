@@ -69,6 +69,7 @@ type RenderInput struct {
 	Bfd             BfdTimers
 	Vpcs            []VpcAdvertisement
 	HostTables      []uint32
+	ServiceVIP      string
 }
 
 func BuildRenderInput(conf *fabricv1.BgpConf, nodeName, routerID string, vpcs []VpcAdvertisement) RenderInput {
@@ -182,6 +183,12 @@ func ValidateRenderInput(input RenderInput) error {
 	vpcTables := make(map[uint32]string, len(input.Vpcs))
 	for _, vpc := range input.Vpcs {
 		vpcTables[vpc.TableID] = vpc.VpcName
+	}
+	if input.ServiceVIP != "" {
+		ip, err := netip.ParseAddr(input.ServiceVIP)
+		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || !slices.Contains(input.HostTables, 198) {
+			return errors.New("handoff requires a registered IPv4 Service and host table 198")
+		}
 	}
 	for _, table := range input.HostTables {
 		if table == 0 || table > util.MaxTableDirectID {
@@ -297,6 +304,12 @@ func Render(input RenderInput) string {
 		renderBfdProfile(&b, input.Bfd)
 	}
 
+	// Table 198 is solely a kube-vip signal. A generic outbound pool
+	// filter would also allow another public host route to displace a VPC.
+	if input.ServiceVIP != "" {
+		fmt.Fprintf(&b, "ip prefix-list FABRIC-VIP seq 5 permit %s/32\n", input.ServiceVIP)
+		b.WriteString("route-map FABRIC-VIP permit 10\n match ip address prefix-list FABRIC-VIP\nexit\n!\n")
+	}
 	fmt.Fprintf(&b, "router bgp %d\n", input.LocalASN)
 	if input.RouterID != "" {
 		fmt.Fprintf(&b, " bgp router-id %s\n", input.RouterID)
@@ -337,6 +350,10 @@ func Render(input RenderInput) string {
 	hostTables := slices.Clone(input.HostTables)
 	slices.Sort(hostTables)
 	for _, table := range slices.Compact(hostTables) {
+		if table == 198 && input.ServiceVIP != "" {
+			b.WriteString("  redistribute table-direct 198 route-map FABRIC-VIP\n")
+			continue
+		}
 		fmt.Fprintf(&b, "  redistribute table-direct %d\n", table)
 	}
 	b.WriteString(" exit-address-family\n")

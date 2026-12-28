@@ -17,14 +17,18 @@ import (
 // peer, not the gateway currently hosting the edge itself.
 type Advertisement struct {
 	NextHop, Chassis string
+	// Service is set only by the independent Service election verifier.
+	// Its next hop identifies a speaker, never a forwarding destination.
+	Service bool
 }
 
 // Snapshot contains a consistent northbound read and its validated graph.
 type Snapshot struct {
-	cfg   Config
-	state snapshot
-	sw    row
-	plan  plan
+	cfg          Config
+	state        snapshot
+	sw           row
+	plan         plan
+	serviceOwner string
 }
 
 // project intersects BGP, live chassisredirect bindings, the CGNAT transit
@@ -72,6 +76,9 @@ func (v *Snapshot) project(routes map[string]Advertisement, owners map[string]st
 	var active []binding
 	for _, ip := range slices.Sorted(maps.Keys(routes)) {
 		ad := routes[ip]
+		if ad.Service || c.Service != nil && ip == c.Service.IP {
+			continue
+		}
 		b, ok := byHop[ad.NextHop]
 		if !ok || hops[b.NextHop] != 1 || macs[b.MAC] != 1 || routers[b.Router] != 1 ||
 			!slices.Contains(c.Chassis, ad.Chassis) || owners[b.Port] != ad.Chassis {
@@ -108,6 +115,7 @@ var ErrProjectionChanged = errors.New("tenant ownership or advertised routes cha
 // Check takes a fresh NB snapshot after Sync, including on a no-op. Compare
 // it with newly observed BGP and SB ownership before granting any permit.
 func (v *Snapshot) Check(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+	v.serviceOwner = ""
 	if writer == "" {
 		return 0, errors.New("missing lease writer identity")
 	}
@@ -118,20 +126,24 @@ func (v *Snapshot) Check(ctx context.Context, db, writer string, routes map[stri
 	if current.plan.writer != writerID(writer) || current.plan.preferred != v.plan.preferred {
 		return 0, errors.New("edge writer or gateway preference changed after synchronization")
 	}
-	if !slices.Equal(current.plan.bindings, current.project(routes, owners)) {
+	if !slices.Equal(current.plan.bindings, current.project(routes, owners)) || current.plan.service != current.projectService(routes, owners) {
 		return 0, ErrProjectionChanged
 	}
-	return current.barrier()
+	return v.confirm(current)
 }
 
 // Promote changes OVN's preferred DC chassis under a new lease tenure.
 // A successful write grants no forwarding permission. Wait for the new SB
 // binding and a separately verified synchronization before opening the wire.
 func (v *Snapshot) Promote(ctx context.Context, db, writer, local string) error {
+	v.serviceOwner = ""
 	if writer == "" || !slices.Contains(v.cfg.Chassis, local) {
 		return errors.New("promotion requires a lease writer and a configured gateway")
 	}
 	next := v.plan.projection
+	// Promotion grants no service rights. A fresh election, SB binding
+	// and a separate Sync must first agree on the new DC chassis.
+	next.service = serviceBinding{}
 	next.preferred, next.writer, next.revision = local, writerID(writer), rand.Text()
 	_, err := v.apply(ctx, db, next)
 	return err
@@ -141,15 +153,17 @@ func (v *Snapshot) Promote(ctx context.Context, db, writer, local string) error 
 // tenure must use a fresh writer nonce even if the same chassis takes over.
 // A promotion always changes the revision, including when routes agree.
 func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+	v.serviceOwner = ""
 	if writer == "" {
 		return 0, errors.New("missing lease writer identity")
 	}
 	next := projection{
 		writer: writerID(writer), preferred: v.plan.preferred,
 		bindings: v.project(routes, owners),
+		service:  v.projectService(routes, owners),
 	}
-	if v.plan.writer == next.writer && slices.Equal(v.plan.bindings, next.bindings) {
-		return v.barrier()
+	if v.plan.writer == next.writer && v.plan.service == next.service && slices.Equal(v.plan.bindings, next.bindings) {
+		return v.confirm(v)
 	}
 	next.revision = rand.Text()
 	return v.apply(ctx, db, next)
@@ -169,9 +183,13 @@ func (v *Snapshot) updateArgs(next projection) []string {
 	args := append([]string{"--wait=sb"}, revisionGuard(attachment)...)
 	encoded := c.build(v.plan.wire, next)
 	args = append(args, "--", "set", lsp, attachment.one("_uuid"))
-	args = append(args, assignments(row{
+	fields := row{
 		revisionKey: {next.revision}, writerKey: {next.writer}, bindingsKey: encoded.attachment[bindingsKey], preferredKey: {encoded.preferred},
-	})...)
+	}
+	if c.Service != nil {
+		fields[serviceKey] = encoded.attachment[serviceKey]
+	}
+	args = append(args, assignments(fields)...)
 	if v.plan.preferred != encoded.preferred {
 		for _, obj := range encoded.parts[:encoded.dynamicStart] {
 			if obj.table != gateway {
@@ -184,25 +202,30 @@ func (v *Snapshot) updateArgs(next projection) []string {
 			}
 		}
 	}
-	if slices.Equal(v.plan.bindings, next.bindings) {
+	if slices.Equal(v.plan.bindings, next.bindings) && v.plan.service == next.service &&
+		(c.Service == nil || v.plan.preferred == encoded.preferred) {
 		return args
 	}
 
 	// All children in the replaced sets are private to the edge. Replacing
 	// their parent references garbage-collects the old rows atomically. Keep
 	// the router, both LRPs, gateway election, switches and patch ports alive.
-	lr, _ := s.named(router, c.Name)
 	proxy, _ := s.named(lsp, c.dc()+"-"+c.Name)
 	args = append(args, guard(ls, v.sw, "ports", "acls")...)
-	args = append(args, guard(router, lr, "ports", "policies", "static_routes")...)
 	args = append(args, "--", "remove", lsp, proxy.one("_uuid"), "options", "arp_proxy")
 	if value := encoded.proxy.one("options:arp_proxy"); value != "" {
 		args = append(args, "--", "set", lsp, proxy.one("_uuid"), "options:arp_proxy="+strconv.Quote(value))
 	}
 	for _, obj := range encoded.parts[encoded.dynamicStart:] {
 		if obj.table == router {
+			lr, _ := s.named(router, obj.fields.one("name"))
+			args = append(args, guard(router, lr, ownerID, "ports", "policies", "static_routes")...)
 			args = append(args, "--", "set", router, lr.one("_uuid"))
-			args = append(args, assignments(row{partID: obj.fields[partID], "static_routes": obj.fields["static_routes"], "policies": obj.fields["policies"]})...)
+			fields := row{partID: obj.fields[partID], "static_routes": obj.fields["static_routes"], "policies": obj.fields["policies"]}
+			if chassis := obj.fields.one("options:chassis"); chassis != "" {
+				fields["options:chassis"] = []string{chassis}
+			}
+			args = append(args, assignments(fields)...)
 			continue
 		}
 		args = append(args, "--", "--id=@"+obj.fields.one(partID), "create", obj.table)
@@ -220,8 +243,8 @@ func (v *Snapshot) apply(ctx context.Context, db string, next projection) (int64
 	if err != nil {
 		return 0, err
 	}
-	if updated.plan.revision != next.revision || updated.plan.writer != next.writer || updated.plan.preferred != next.preferred || !slices.Equal(updated.plan.bindings, next.bindings) {
+	if updated.plan.revision != next.revision || updated.plan.writer != next.writer || updated.plan.preferred != next.preferred || !slices.Equal(updated.plan.bindings, next.bindings) || updated.plan.service != next.service {
 		return 0, errors.New("handoff revision changed before verification")
 	}
-	return updated.barrier()
+	return v.confirm(updated)
 }

@@ -32,6 +32,7 @@ type leaseClient interface {
 // compares the response to its last successful write before taking the fast
 // renewal path. No contender releases a reservation early, even on shutdown.
 type elector struct {
+	service              *serviceAuthority
 	client               leaseClient
 	now                  func() (time.Duration, error)
 	identity, generation string
@@ -98,6 +99,13 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 	spec.HolderIdentity = &e.identity
 	spec.LeaseDurationSeconds = &seconds
 	spec.RenewTime = &stamp
+	// The next writer round invalidates the previous service challenge.
+	delete(l.Annotations, challengeKey)
+	delete(l.Annotations, grantKey)
+	if e.service != nil {
+		e.service.challenge = newChallenge()
+		l.Annotations[challengeKey] = e.service.challenge
+	}
 	// Start the local deadline BEFORE the compare-and-swap. A delayed ACK,
 	// retransmit or descheduled process must consume the permit, never extend it.
 	cutoff := now + permit

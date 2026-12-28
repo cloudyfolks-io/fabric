@@ -1,4 +1,4 @@
-// Package edge prepares and verifies an operator-owned, two-port OVN router.
+// Package edge prepares and verifies an operator-owned OVN handoff.
 // The VPC controllers retain ownership of their transit ports, routes and NAT.
 // Prepare and Remove require a fenced window. Only the lease holder may Sync.
 package edge
@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+
+	handoff "github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 )
 
 // Config describes one handoff. The first pool provides the default next hop.
@@ -27,6 +29,7 @@ type Config struct {
 	DCMAC         string   `json:"dcMAC"`
 	Chassis       []string `json:"chassis"`
 	Pools         []Pool   `json:"pools"`
+	Service       *Service `json:"service,omitempty"`
 }
 
 type Pool struct {
@@ -71,7 +74,8 @@ func usable(p netip.Prefix, ip netip.Addr) bool {
 
 func (c Config) Validate() error {
 	if c.Name == "wire" || !identifier.MatchString(c.Name) || !identifier.MatchString(c.Provider) ||
-		!identifier.MatchString(c.TransitSwitch) || !identifier.MatchString(c.dc()) || c.dc() == c.TransitSwitch {
+		!identifier.MatchString(c.TransitSwitch) || !identifier.MatchString(c.dc()) || c.dc() == c.TransitSwitch ||
+		handoff.EdgeName(c.Name, c.dc()) || handoff.EdgeName(c.Name, c.TransitSwitch) {
 		return errors.New("invalid or overlapping handoff names")
 	}
 	if c.TransitVLAN < 1 || c.TransitVLAN > 4094 || c.DCVLAN < 1 || c.DCVLAN > 4094 || c.TransitVLAN == c.DCVLAN {
@@ -111,7 +115,9 @@ func (c Config) Validate() error {
 		}
 		ranges = append(ranges, p)
 	}
-
+	if c.Service != nil {
+		return c.Service.validate(c, transit)
+	}
 	return nil
 }
 
@@ -123,6 +129,11 @@ func (c Config) validateBindings(bindings []binding) error {
 		return err
 	}
 	reserved := map[string]bool{}
+	if c.Service != nil {
+		// The reservation outlives withdrawal and conflicts. The service
+		// can never be reinterpreted as a VPC advertisement.
+		reserved[c.Service.IP] = true
+	}
 	ports := map[string]binding{}
 	byHop := map[string]string{}
 	byMAC := map[string]string{}

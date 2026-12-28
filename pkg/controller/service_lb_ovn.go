@@ -61,7 +61,7 @@ func isOvnLbSvc(svc *corev1.Service, defaultLoadBalancerClass bool) bool {
 		return false
 	}
 	if svc.Spec.LoadBalancerClass == nil {
-		return defaultLoadBalancerClass
+		return defaultLoadBalancerClass && handoffServiceIP(svc) == ""
 	}
 	return *svc.Spec.LoadBalancerClass == util.LoadBalancerClass
 }

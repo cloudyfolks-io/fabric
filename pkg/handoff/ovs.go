@@ -162,11 +162,17 @@ func applied(ctx context.Context, db, local string, seq int64) error {
 
 // Use one SB snapshot for all redirects, including the edge itself. A
 // missing or unreachable tenant port revokes just that port's publications.
-func (c Config) eligible(ctx context.Context, sb, local string) (map[string]string, error) {
-	data, err := southbound(ctx, sb, "--format=json",
+func (c Config) eligible(ctx context.Context, sb, local string, listeners map[string]bool) (map[string]string, error) {
+	args := []string{"--format=json",
 		"--columns=name,_uuid", "list", "Chassis",
-		"--", "--columns=logical_port,chassis", "find", "Port_Binding", "type=chassisredirect",
-		"--", "--columns=chassis_name,ip", "find", "Encap", "type=geneve")
+		"--", "--columns=logical_port,chassis", "find", "Port_Binding", "type=chassisredirect", "up=true",
+		"--", "--columns=chassis_name,ip", "find", "Encap", "type=geneve"}
+	if svc := c.Edge.Service; svc != nil {
+		for i := range c.Edge.Chassis {
+			args = append(args, "--", "--columns=logical_port,chassis", "find", "Port_Binding", "logical_port="+strconv.Quote(svc.Port(i)), `type=""`, "up=true")
+		}
+	}
+	data, err := southbound(ctx, sb, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +192,16 @@ func (c Config) eligible(ctx context.Context, sb, local string) (map[string]stri
 	if err = d.Decode(&peers); err != nil {
 		return nil, err
 	}
+	bindings := make(map[string]string)
+	if svc := c.Edge.Service; svc != nil {
+		for i, chassis := range c.Edge.Chassis {
+			binding, err := references(d, "logical_port", "chassis")
+			if err != nil {
+				return nil, err
+			}
+			bindings[chassis] = binding[svc.Port(i)]
+		}
+	}
 	if _, err = d.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing southbound data")
 	}
@@ -193,7 +209,17 @@ func (c Config) eligible(ctx context.Context, sb, local string) (map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	return c.reachable(local, ids, ports, peers.Data, links)
+	up, err := c.connected(local, ids, peers.Data, links)
+	if err != nil {
+		return nil, err
+	}
+	clear(listeners)
+	for ch, id := range bindings {
+		if id != "" && up[id] == ch {
+			listeners[ch] = true
+		}
+	}
+	return c.redirects(ports, up)
 }
 
 // Decode a named UUID or an empty optional reference from OVSDB JSON.
@@ -248,7 +274,7 @@ func (m *stringMap) UnmarshalJSON(raw []byte) error {
 
 // An absent standby cannot count towards quorum, even if a stale
 // Geneve tunnel still reports a forwarding BFD session.
-func (c Config) reachable(local string, ids, ports map[string]string, peers [][2]string, links string) (map[string]string, error) {
+func (c Config) connected(local string, ids map[string]string, peers [][2]string, links string) (map[string]string, error) {
 	var tunnels struct{ Data [][2]stringMap }
 	if err := json.Unmarshal([]byte(links), &tunnels); err != nil {
 		return nil, err
@@ -282,6 +308,10 @@ func (c Config) reachable(local string, ids, ports map[string]string, peers [][2
 	if len(up)*2 <= len(c.Edge.Chassis) {
 		return nil, errors.New("no BFD majority for handoff")
 	}
+	return up, nil
+}
+
+func (c Config) redirects(ports, up map[string]string) (map[string]string, error) {
 	owners := make(map[string]string)
 	for name, id := range ports {
 		if port, ok := strings.CutPrefix(name, "cr-"); ok && up[id] != "" {

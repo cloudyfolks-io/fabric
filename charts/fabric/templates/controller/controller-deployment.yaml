@@ -203,6 +203,16 @@ spec:
               value: {{ .Values.handoff.controlVLAN | quote }}
             - name: FABRIC_HANDOFF_NEXT_HOP
               value: {{ first (splitList "/" (.Values.handoff.edge.transitCIDR | default "")) | quote }}
+            {{- with .Values.handoff.edge.service }}
+            - name: FABRIC_HANDOFF_SERVICE_NAMESPACE
+              value: {{ .namespace | quote }}
+            - name: FABRIC_HANDOFF_SERVICE_NAME
+              value: {{ .name | quote }}
+            - name: FABRIC_HANDOFF_SERVICE_UID
+              value: {{ .uid | quote }}
+            - name: FABRIC_HANDOFF_SERVICE_IP
+              value: {{ .ip | quote }}
+            {{- end }}
             {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"

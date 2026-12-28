@@ -353,7 +353,7 @@ func serviceVIPs(svc *v1.Service, vpc string) []serviceVIP {
 	if svc == nil {
 		return nil
 	}
-	ips := getVipIps(svc)
+	ips := withoutHandoffIP(svc, getVipIps(svc))
 	vips := make([]serviceVIP, 0, len(svc.Spec.Ports)*len(ips))
 	for _, port := range svc.Spec.Ports {
 		for _, ip := range ips {

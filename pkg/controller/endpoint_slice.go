@@ -138,6 +138,12 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if svc.UID != cachedService.UID || svc.ResourceVersion != cachedService.ResourceVersion {
 		return fmt.Errorf("service %s changed before its endpoints could be applied", key)
 	}
+	handoffIP := handoffServiceIP(svc)
+	if handoffIP != "" {
+		if err := c.retireHandoffFrontends(svc, handoffIP); err != nil {
+			return err
+		}
+	}
 	endpointSlices = slices.DeleteFunc(endpointSlices, func(slice *discoveryv1.EndpointSlice) bool {
 		owner := metav1.GetControllerOf(slice)
 		return owner != nil && owner.APIVersion == "v1" && owner.Kind == "Service" && (owner.Name != svc.Name || owner.UID != svc.UID)
@@ -151,8 +157,8 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 		isPreferLocalBackend = false
 	)
 
-	annotationVips := serviceAnnotationVips(svc)
-	lbVips := getVipIps(svc)
+	annotationVips := withoutHandoffIP(svc, serviceAnnotationVips(svc))
+	lbVips := withoutHandoffIP(svc, getVipIps(svc))
 	if c.ovnLbSvcEnabled() && isOvnLbSvc(svc, c.config.DefaultLoadBalancerClass) {
 		annotationVips = splitAnnotationIPs(svc.Annotations[util.RouterLBRuleVipsAnnotation])
 		clusterIPs := util.ServiceClusterIPs(*svc)
@@ -171,7 +177,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 
 	if c.config.EnableLb && c.config.EnableOVNLBPreferLocal {
 		if svc.Spec.Type == v1.ServiceTypeLoadBalancer {
-			if svc.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal {
+			if svc.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal && (handoffIP == "" || len(withoutHandoffIP(svc, serviceIngressIPs(svc))) != 0) {
 				isPreferLocalBackend = true
 				externalVIPNode, serviceL2StatusReady, err = c.getServiceL2StatusNode(namespace, name)
 				if err != nil {
@@ -532,8 +538,9 @@ func (c *Controller) clearLoadBalancerVIPExternalTrafficLocal(svc *v1.Service, t
 		return nil
 	}
 
+	handoffIP := handoffServiceIP(svc)
 	for _, ingress := range svc.Status.LoadBalancer.Ingress {
-		if ingress.IP == "" {
+		if ingress.IP == "" || (handoffIP != "" && canonicalIP(ingress.IP) == handoffIP) {
 			continue
 		}
 		for _, port := range svc.Spec.Ports {

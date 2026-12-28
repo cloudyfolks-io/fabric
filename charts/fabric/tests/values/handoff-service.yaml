@@ -1,0 +1,12 @@
+# Overlay for handoff.yaml. Example only. The deployed UID must be pinned.
+handoff:
+  edge:
+    service:
+      name: public-ingress
+      namespace: ingress
+      uid: aabcdef0-1234-5678-abcd-000000000001
+      ip: 192.0.2.2
+      network: 100.90.0.0/24
+      lease: kubevip-public-ingress
+      interface: svc-edge
+      device: vip198
