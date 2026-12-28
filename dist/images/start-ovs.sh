@@ -159,7 +159,40 @@ function close_handoff_uplinks() {
   done
 }
 
+# A service system port survives a reboot in OVSDB, but its TC filters
+# disappear with the veth. Only the listener can reattach after arming.
+# Recheck both ownership markers and the one-interface port in the same
+# transaction. Refuse to start on drift instead of deleting a foreign port.
+function detach_handoff_services() {
+  local interfaces id values name uid iface kind
+  local -a fields
+  interfaces=$(ovs-vsctl --no-wait --data=bare --no-heading --columns=_uuid find Interface 'external_ids:fabric-handoff-service!=""')
+  for id in $interfaces; do
+    values=$(ovs-vsctl --no-wait get Interface "$id" name external_ids:fabric-handoff-service external_ids:iface-id type)
+    read -ra fields <<<"${values//$'\n'/ }"
+    if (( ${#fields[@]} != 4 )); then
+      echo "invalid service handoff interface $id" >&2
+      return 1
+    fi
+    name=${fields[0]//\"/}
+    uid=${fields[1]//\"/}
+    iface=${fields[2]//\"/}
+    kind=${fields[3]}
+    if [[ ! $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ||
+          ! $uid =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,252}$ ||
+          ! $iface =~ ^fabric-vip-([0-9]{1,3}-){4}[1-9][0-9]?$ ||
+          ( $kind != '""' && $kind != system ) ]]; then
+      echo "invalid service handoff identity on $id" >&2
+      return 1
+    fi
+    ovs-vsctl --no-wait --timeout=5 wait-until Interface "$id" "name=\"$name\"" "type=$kind" \
+      "external_ids:fabric-handoff-service=\"$uid\"" "external_ids:iface-id=\"$iface\"" \
+      -- wait-until Port "$name" "interfaces=$id" -- del-port br-int "$name"
+  done
+}
+
 close_handoff_uplinks
+detach_handoff_services
 handle_underlay_bridges
 
 # Start vswitchd. restart will automatically set/unset flow-restore-wait which is not what we want

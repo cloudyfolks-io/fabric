@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -86,7 +85,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	name := netapi.OVNName(network, network.Status.OVNName, netv1.NetworkRecordName)
-	if name != "" && name == os.Getenv("FABRIC_HANDOFF_EDGE_ROUTER") {
+	if route.Reserved(name) {
 		return refuse(netv1.ReasonConflict, "router name is reserved for gateway handoff")
 	}
 	if name == util.DefaultVpc {

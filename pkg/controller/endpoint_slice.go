@@ -150,6 +150,14 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 	if svc.UID != cachedService.UID || svc.ResourceVersion != cachedService.ResourceVersion {
 		return fmt.Errorf("service %s changed before its endpoints could be applied", key)
 	}
+	// A controller upgrade does not change the Service. Retire claims
+	// left by the old writer on the initial sync, including removed ports.
+	handoffIP := handoffServiceIP(svc)
+	if handoffIP != "" {
+		if err := c.releaseRecordedServiceAddresses(svc, []string{handoffIP}); err != nil {
+			return err
+		}
+	}
 	if err := c.retireRemovedServiceListeners(svc); err != nil {
 		return err
 	}
@@ -183,7 +191,7 @@ func (c *Controller) handleUpdateEndpointSlice(key string) error {
 
 	if c.config.EnableLb && c.config.EnableOVNLBPreferLocal {
 		if svc.Spec.Type == v1.ServiceTypeLoadBalancer {
-			if svc.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal {
+			if svc.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal && (handoffIP == "" || len(externalIPs) != 0) {
 				isPreferLocalBackend = true
 				externalVIPNode, serviceL2StatusReady, err = c.getServiceL2StatusNode(namespace, name)
 				if err != nil {

@@ -1,6 +1,12 @@
 {{- if and (include "fabric.renderDataPlane" .) .Values.handoff.enabled -}}
 {{- $h := .Values.handoff -}}
 {{- $e := deepCopy $h.edge -}}
+{{- $vip := $e.service -}}
+{{- if hasKey $e "service" -}}
+{{- if or (not $vip) (not $vip.ip) (not $vip.network) (not $vip.name) (not $vip.namespace) (not $vip.uid) (not $vip.device) (not $vip.interface) (ne ($vip.lease | default "") (printf "kubevip-%s" $vip.name)) (eq $vip.interface $vip.device) (eq $vip.interface $h.uplink) (eq $vip.device $h.uplink) -}}
+{{- fail "handoff requires a pinned Local Service, its kube-vip Lease and two dedicated interfaces" -}}
+{{- end -}}
+{{- end -}}
 {{- $img := include "fabric.imageSpec" (dict "root" . "image" $h.image) | fromYaml -}}
 {{- if or .Values.features.enableHardwareOffload .Values.ovsOvn.dpdkHybrid.enabled }}{{ fail "handoff requires kernel OVS without hardware offload" }}{{ end -}}
 {{- if not (has $h.phase (list "closed" "prepare" "active" "remove")) }}{{ fail "invalid handoff phase" }}{{ end -}}
@@ -52,7 +58,13 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    resourceNames: ["fabric-handoff"]
+    resourceNames:
+      - fabric-handoff
+      {{- if $vip }}
+      {{- range $index, $_ := $h.gateways }}
+      - fabric-handoff-observer-{{ $index }}
+      {{- end }}
+      {{- end }}
     verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -68,6 +80,73 @@ subjects:
   - kind: ServiceAccount
     name: fabric-handoff
     namespace: {{ .Values.namespace }}
+{{- if $vip }}
+{{- range $index, $_ := $h.gateways }}
+---
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: fabric-handoff-observer-{{ $index }}
+  namespace: {{ $.Values.namespace }}
+  annotations:
+    fabric.cloudyfolks.io/handoff-generation: {{ $gen | quote }}
+spec: {}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fabric-handoff-service
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fabric-handoff-service
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fabric-handoff-service
+subjects:
+  - kind: ServiceAccount
+    name: fabric-handoff
+    namespace: {{ .Values.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fabric-handoff-listener
+  namespace: {{ $vip.namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    resourceNames: [{{ $vip.name | quote }}]
+    verbs: ["get"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ $vip.lease | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fabric-handoff-listener
+  namespace: {{ $vip.namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fabric-handoff-listener
+subjects:
+  - kind: ServiceAccount
+    name: fabric-handoff
+    namespace: {{ .Values.namespace }}
+{{- end }}
 {{- $actions := list "run" }}
 {{- if has $h.phase (list "prepare" "remove") }}{{ $actions = append $actions $h.phase }}{{ end }}
 {{- range $action := $actions }}

@@ -14,8 +14,8 @@ import (
 // pairs. A second Subnet can refer to the same Vlan, and the same numeric
 // tag on an unrelated provider is still an ordinary tenant network.
 type handoffAdmission struct {
-	provider, edge, transit, dc string
-	nextHop                     string
+	provider, edge, transit string
+	nextHop                 string
 }
 
 func handoffPolicy() handoffAdmission {
@@ -23,17 +23,13 @@ func handoffPolicy() handoffAdmission {
 	if h.provider != "" {
 		h.edge = os.Getenv("FABRIC_HANDOFF_EDGE_ROUTER")
 		h.transit = os.Getenv("FABRIC_HANDOFF_TRANSIT_SWITCH")
-		h.dc = os.Getenv("FABRIC_HANDOFF_DC_SWITCH")
-		if h.dc == "" && h.edge != "" {
-			h.dc = h.edge + "-dc"
-		}
 		h.nextHop = os.Getenv("FABRIC_HANDOFF_NEXT_HOP")
 	}
 	return h
 }
 
 func (h handoffAdmission) switchReserved(name string) bool {
-	return name != "" && (name == h.dc || name == h.transit)
+	return h.provider != "" && route.Reserved(name)
 }
 
 func (h handoffAdmission) tagReserved(id int) bool {
@@ -41,25 +37,33 @@ func (h handoffAdmission) tagReserved(id int) bool {
 }
 
 func (h handoffAdmission) ownsRouter(name string) bool {
-	return name != "" && name == h.edge
+	// Fabric switches and routers share a name reservation.
+	return h.switchReserved(name)
 }
 
 func (h handoffAdmission) checkVpc(vpc *fabricv1.Vpc) error {
 	if h.provider == "" {
 		return nil
 	}
-	if h.ownsRouter(vpc.Name) || h.ownsRouter(vpc.Status.Router) {
-		return fmt.Errorf("router %s is reserved for the gateway handoff", h.edge)
+	for _, name := range []string{vpc.Name, vpc.Status.Router} {
+		if h.ownsRouter(name) {
+			return fmt.Errorf("router %s is reserved for the gateway handoff", name)
+		}
 	}
 	for _, peer := range vpc.Spec.VpcPeerings {
 		if peer != nil && h.ownsRouter(peer.RemoteVpc) {
 			return fmt.Errorf("peering to handoff router %s is forbidden", peer.RemoteVpc)
 		}
 	}
-	if slices.Contains(vpc.Spec.ExtraExternalSubnets, h.dc) {
-		return fmt.Errorf("VPC %s cannot attach to handoff switch %s", vpc.Name, h.dc)
+	for _, name := range vpc.Spec.ExtraExternalSubnets {
+		if route.Isolated(name) {
+			return fmt.Errorf("VPC %s cannot attach to handoff switch %s", vpc.Name, name)
+		}
 	}
 	d := vpc.Spec.DynamicRouting
+	if d.IsEnabled() && route.Isolated(d.ExternalSubnet) {
+		return fmt.Errorf("VPC %s cannot route through handoff switch %s", vpc.Name, d.ExternalSubnet)
+	}
 	if slices.Contains(vpc.Spec.ExtraExternalSubnets, h.transit) || d.IsEnabled() && d.ExternalSubnet == h.transit {
 		// FRR exports this table directly. Connected or static routes would
 		// expose internal destinations to the public edge.
@@ -89,7 +93,7 @@ func (h handoffAdmission) checkSubnet(s *fabricv1.Subnet, vlan *fabricv1.Vlan, c
 	if h.provider == "" {
 		return nil
 	}
-	if s.Name == h.dc || h.ownsRouter(s.Spec.Vpc) {
+	if route.Isolated(s.Name) || h.ownsRouter(s.Spec.Vpc) {
 		return fmt.Errorf("subnet %s conflicts with the isolated handoff edge", s.Name)
 	}
 	transit := false

@@ -25,10 +25,12 @@ const (
 	revisionKey  = "external_ids:fabric_handoff_revision"
 	writerKey    = "external_ids:fabric_handoff_writer"
 	preferredKey = "external_ids:fabric_handoff_preferred"
+	serviceKey   = "external_ids:fabric_handoff_service"
 )
 
 type projection struct {
 	bindings                    []binding
+	service                     serviceBinding
 	writer, revision, preferred string
 }
 
@@ -96,8 +98,13 @@ func (c Config) build(wire string, active projection) plan {
 	p.proxy = row{
 		"name": {dcSwitch + "-" + c.Name}, "type": {"router"}, "addresses": {"router"}, "options:router-port": {outer},
 	}
-	if len(ips) > 0 {
-		p.proxy["options:arp_proxy"] = []string{c.DCMAC + " " + strings.Join(ips, " ")}
+	// Keep the service out of the tenant source and transit hairpin set.
+	proxied := ips
+	if active.service.Owner != "" {
+		proxied = append(slices.Clone(ips), c.Service.IP)
+	}
+	if len(proxied) > 0 {
+		p.proxy["options:arp_proxy"] = []string{c.DCMAC + " " + strings.Join(proxied, " ")}
 	}
 	proxy := p.add(lsp, c.Name, p.proxy)
 	// Transit LSP names occur in the owned ACL matches. Store their
@@ -113,6 +120,10 @@ func (c Config) build(wire string, active projection) plan {
 		"name": {toEdge}, "type": {"router"}, "addresses": {"router"}, "options:router-port": {inner},
 		preferredKey: {active.preferred}, revisionKey: {active.revision}, writerKey: {active.writer}, bindingsKey: {string(bindings)},
 		wireKey: {wire}, planKey: {fmt.Sprintf("%x", sha256.Sum256(manifest))},
+	}
+	if c.Service != nil {
+		encoded, _ := json.Marshal(active.service)
+		p.attachment[serviceKey] = []string{string(encoded)}
 	}
 	p.transitPort = p.add(lsp, c.Name, p.attachment)
 
@@ -140,6 +151,13 @@ func (c Config) build(wire string, active projection) plan {
 
 	dcACL := addACL("1000", "!(arp || ip4)", "drop")
 	p.add(ls, c.Name, row{"name": {dcSwitch}, "ports": {uplink, proxy}, "acls": {dcACL}})
+	edgePorts := []string{inside, outside}
+	var ingressPorts []string
+	if c.Service != nil {
+		leg, ports := c.attachService(&p)
+		edgePorts = append(edgePorts, leg)
+		ingressPorts = ports
+	}
 	p.dynamicStart = len(p.parts)
 
 	// Physical inter-gateway traffic enters via the localnet. Validate the
@@ -173,9 +191,12 @@ func (c Config) build(wire string, active projection) plan {
 		group := "{" + strings.Join(ips, ", ") + "}"
 		addPolicy("2000", fmt.Sprintf("inport == %q && outport == %q && ip4.src == %s && ip4.dst == %s", inner, inner, group, group), "allow", "")
 	}
+	if c.Service != nil {
+		c.routeService(&p, ingressPorts, links, ips, addRoute, addPolicy)
+	}
 	addPolicy("1000", "ip", "drop", "")
 	allow("arp")
 	p.transitACLs = append(p.transitACLs, addACL("1000", "1", "drop"))
-	p.add(router, c.Name, row{"name": {c.Name}, "ports": {inside, outside}, "static_routes": routes, "policies": policies})
+	p.add(router, c.Name, row{"name": {c.Name}, "ports": edgePorts, "static_routes": routes, "policies": policies})
 	return p
 }

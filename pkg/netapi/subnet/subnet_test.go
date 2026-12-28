@@ -683,9 +683,14 @@ func TestNotDefaultKeepsTheBindingOfTheRecord(t *testing.T) {
 func nextSecond() { time.Sleep(1100 * time.Millisecond) }
 
 func TestHandoffRejectsTenantSwitch(t *testing.T) {
+	t.Setenv("FABRIC_HANDOFF_EDGE_ROUTER", "public-edge")
 	h := start(t)
 	s := netapitest.Subnet(h.ns, "inside", "n", "10.0.1.0/24")
 	t.Setenv("FABRIC_HANDOFF_DC_SWITCH", netv1.RecordName(h.ns, "inside"))
 	h.Create(t, s)
 	h.refused(t, s, netv1.ReasonNotPermitted)
+	listener := netapitest.Subnet(h.ns, "public-edge-vip-1", "n", "10.0.2.0/24")
+	listener.Annotations = map[string]string{netv1.AnnotationRecordName: listener.Name}
+	h.Create(t, listener)
+	h.refused(t, listener, netv1.ReasonNotPermitted)
 }

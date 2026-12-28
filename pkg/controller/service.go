@@ -358,7 +358,7 @@ func serviceVIPs(svc *v1.Service, vpc string) []serviceVIP {
 	if svc == nil {
 		return nil
 	}
-	return requestedServiceListeners(svc).vips(getVipIps(svc), vpc)
+	return requestedServiceListeners(svc).vips(withoutHandoffIP(svc, getVipIps(svc)), vpc)
 }
 
 func (l serviceListeners) vips(ips []string, vpc string) []serviceVIP {
@@ -470,6 +470,7 @@ func (c *Controller) serviceExternalTrafficIPs(svc *v1.Service) []string {
 // A class change can reach the endpoint worker before the old allocation
 // has been withdrawn. Never adopt those entries through the legacy path.
 func (c *Controller) nonNativeServiceIPs(svc *v1.Service, ips []string) []string {
+	ips = withoutHandoffIP(svc, ips)
 	if c.ovnLbSvcEnabled() && hasOvnLbSvcStatus(svc) {
 		assigned, _ := serviceAssignment(svc)
 		return slices.DeleteFunc(ips, func(ip string) bool { return containsServiceIP(assigned, ip) })

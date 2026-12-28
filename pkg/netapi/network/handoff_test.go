@@ -88,6 +88,16 @@ func TestHandoffAfterConversion(t *testing.T) {
 	require.Equal(t, []*fabricv1.StaticRoute{dst(defaultRouteV4, "100.96.0.2")}, peer.StaticRoutes)
 }
 
+func TestHandoffRejectsIngressRouter(t *testing.T) {
+	t.Setenv("FABRIC_HANDOFF_EDGE_ROUTER", "public-edge")
+	h := start(t)
+	n := netapitest.Network(h.ns, "n", "10.0.0.0/16")
+	n.Annotations = map[string]string{netv1.AnnotationRecordName: "public-edge-ingress"}
+	h.api.Create(t, n)
+	h.waitReason(t, n, netv1.ConditionAccepted, netv1.ReasonConflict)
+	require.Empty(t, n.Status.OVNName)
+}
+
 func TestHandoffNetwork(t *testing.T) {
 	h := start(t)
 	n := netapitest.Network(h.ns, "n", "10.0.0.0/16")

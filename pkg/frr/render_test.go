@@ -505,3 +505,31 @@ func TestPasswordReachesEveryPeerAndStaysOutOfStatus(t *testing.T) {
 		t.Errorf("the error carries the password: %v", err)
 	}
 }
+
+func TestRegisteredServiceHostRoute(t *testing.T) {
+	input := RenderInput{LocalASN: 65001, ServiceVIP: "192.0.2.2", HostTables: []uint32{198, 201},
+		Vpcs: []VpcAdvertisement{{VpcName: "tenant", TableID: 177, LrpIP: "100.65.1.131"}}}
+	if err := ValidateRenderInput(input); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Render(input)
+	for _, want := range []string{"ip prefix-list FABRIC-VIP seq 5 permit 192.0.2.2/32\n", "route-map FABRIC-VIP permit 10\n match ip address prefix-list FABRIC-VIP\nexit", "redistribute table-direct 198 route-map FABRIC-VIP\n", "redistribute table-direct 177 route-map KUBE-OVN-NH-tenant\n", "set ip next-hop 100.65.1.131\n", "redistribute table-direct 201\n"} {
+		if !strings.Contains(cfg, want) {
+			t.Fatalf("missing %q in %s", want, cfg)
+		}
+	}
+	if strings.Count(cfg, "redistribute table-direct 198") != 1 {
+		t.Fatal("unfiltered export")
+	}
+	for _, vip := range []string{"::1", "10.0.0.0/8", "192.0.2.2\nexit"} {
+		input.ServiceVIP = vip
+		if ValidateRenderInput(input) == nil {
+			t.Fatalf("accepted %q", vip)
+		}
+	}
+	input.ServiceVIP = "192.0.2.2"
+	input.HostTables = nil
+	if ValidateRenderInput(input) == nil {
+		t.Fatal("missing table 198")
+	}
+}

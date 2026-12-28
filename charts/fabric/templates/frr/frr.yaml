@@ -252,6 +252,10 @@ spec:
               value: {{ join "," .Values.handoff.collector.speakers | quote }}
             - name: FABRIC_HANDOFF_RECEIVERS
               value: {{ join "," .Values.handoff.collector.receivers | quote }}
+            {{- with .Values.handoff.edge.service }}
+            - name: FABRIC_HANDOFF_SERVICE_IP
+              value: {{ .ip | quote }}
+            {{- end }}
             {{- end }}
           securityContext:
             capabilities:

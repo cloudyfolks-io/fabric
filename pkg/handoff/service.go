@@ -1,0 +1,395 @@
+package handoff
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	leasev1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
+)
+
+const (
+	challengeKey  = "fabric.cloudyfolks.io/service-challenge"
+	reportKey     = "fabric.cloudyfolks.io/service-report"
+	grantKey      = "fabric.cloudyfolks.io/service-grant"
+	servicePermit = 2 * time.Second
+	reportBudget  = 700 * time.Millisecond
+)
+
+func newChallenge() string        { return rand.Text() }
+func reportName(index int) string { return leaseName + "-observer-" + strconv.Itoa(index) }
+
+type electionReader interface {
+	Read(context.Context) (signal.Election, error)
+}
+
+// Only the Lease writer may grant. The gateway agents (all in the same
+// infrastructure trust domain) never rely on a remote monotonic timestamp.
+// A request is unique to one successful Lease CAS. Each reply has a new
+// unpredictable nonce and a deadline kept only on the originating machine.
+type serviceAuthority struct {
+	reader     electionReader
+	challenge  string
+	last       signal.Election
+	drainUntil time.Duration
+}
+
+type serviceReport struct {
+	Challenge, Nonce string
+	Node             int
+	Speaker          int
+	Local            bool
+}
+
+type serviceRound struct {
+	signal.Election
+	Nonce string
+}
+
+type serviceGrant struct {
+	serviceRound
+	Sequence int64
+}
+
+func (c Config) authority(api *rest.Config) (*serviceAuthority, error) {
+	s := c.Edge.Service
+	reg := signal.Registration{Name: s.Name, Namespace: s.Namespace, UID: s.UID, Lease: s.Lease, IP: s.IP, Nodes: c.Gateways}
+	for i := range c.Gateways {
+		reg.Addresses = append(reg.Addresses, s.Address(i))
+	}
+	r, err := signal.New(api, reg)
+	if err != nil {
+		return nil, err
+	}
+	return &serviceAuthority{reader: r}, nil
+}
+
+func (c Config) candidate(routes map[string]edge.Advertisement) int {
+	ad := routes[c.Edge.Service.IP]
+	i := slices.Index(c.Edge.Chassis, ad.Chassis)
+	if !ad.Service || i < 0 || c.Collector.Speakers[i] != ad.NextHop {
+		return -1
+	}
+	return i
+}
+
+func (r serviceReport) valid(challenge string, index, owner int) bool {
+	return challenge != "" && r.Challenge == challenge && r.Nonce != "" && r.Node == index && r.Speaker == owner && r.Local == (owner == index)
+}
+
+// Wait only for this challenge. Even the current DC host must submit a
+// fresh local observation. Absence, conflicting tables and asymmetric BGP
+// views withdraw just the reserved /32. An old report cannot be replayed.
+func (e *elector) reports(ctx context.Context, n, owner int) string {
+	pending := make([]bool, n)
+	remaining := n
+	var nonce string
+	for remaining > 0 {
+		for i, done := range pending {
+			if done {
+				continue
+			}
+			l, err := e.client.Get(ctx, reportName(i), metav1.GetOptions{})
+			if err != nil || l.UID == "" || l.ResourceVersion == "" || l.DeletionTimestamp != nil || l.Annotations[generationKey] != e.generation {
+				return ""
+			}
+			var r serviceReport
+			if json.Unmarshal([]byte(l.Annotations[reportKey]), &r) != nil || r.Challenge != e.service.challenge {
+				continue
+			}
+			if !r.valid(e.service.challenge, i, owner) {
+				return ""
+			}
+			pending[i] = true
+			remaining--
+			if i == owner {
+				nonce = r.Nonce
+			}
+		}
+		if remaining > 0 {
+			select {
+			case <-ctx.Done():
+				return ""
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+	}
+	return nonce
+}
+
+func (c Config) selectService(ctx context.Context, e *elector, routes map[string]edge.Advertisement, listeners map[string]bool) *serviceRound {
+	ip := c.Edge.Service.IP
+	i := c.candidate(routes)
+	if i < 0 || !listeners[c.Edge.Chassis[i]] {
+		delete(routes, ip)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, reportBudget)
+	defer cancel()
+	term, err := e.service.reader.Read(ctx)
+	if err == nil && term.Index == i && term.UID != "" {
+		if nonce := e.reports(ctx, len(c.Gateways), i); nonce != "" {
+			return &serviceRound{Election: term, Nonce: nonce}
+		}
+	}
+	delete(routes, ip)
+	return nil
+}
+
+func (c Config) recheckService(ctx context.Context, e *elector, round *serviceRound, routes map[string]edge.Advertisement, listeners map[string]bool) bool {
+	if round != nil && c.candidate(routes) == round.Index && listeners[c.Edge.Chassis[round.Index]] {
+		ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		defer cancel()
+		if current, err := e.service.reader.Read(ctx); err == nil && current == round.Election {
+			return true
+		}
+	}
+	delete(routes, c.Edge.Service.IP)
+	return false
+}
+
+func validLease(l *leasev1.Lease, generation string) bool {
+	return l.UID != "" && l.ResourceVersion != "" && l.DeletionTimestamp == nil && !locked(l) &&
+		l.Annotations[generationKey] == generation && l.Spec.HolderIdentity != nil && *l.Spec.HolderIdentity != ""
+}
+
+// An agent can only arm from a report sent BEFORE this write. Draining
+// three seconds starting at the writer after collecting the report therefore
+// outlasts that report on the listener, even if the API reply is lost.
+// A different writer must already have observed six seconds of silence.
+func (e *elector) issue(ctx context.Context, round *serviceRound, seq int64, cutoff time.Duration) error {
+	s := e.service
+	now, err := e.now()
+	if err != nil {
+		return err
+	}
+	if now < s.drainUntil && s.last != round.Election {
+		return errors.New("draining prior service grant")
+	}
+	if seq <= 0 || round.Nonce == "" || s.challenge == "" || now >= cutoff {
+		return errors.New("incomplete or expired grant")
+	}
+	l, err := e.client.Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if !validLease(l, e.generation) || l.UID != e.uid || l.ResourceVersion != e.written ||
+		*l.Spec.HolderIdentity != e.identity || l.Annotations[challengeKey] != s.challenge {
+		return errors.New("service writer changed before grant")
+	}
+	raw, err := json.Marshal(serviceGrant{serviceRound: *round, Sequence: seq})
+	if err != nil {
+		return err
+	}
+	l.Annotations[grantKey] = string(raw)
+	if err = before(e.now, cutoff); err != nil {
+		return err
+	}
+	s.last, s.drainUntil = round.Election, now+permit
+	out, err := e.client.Update(ctx, l, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	if !validLease(out, e.generation) || out.UID != e.uid || out.ResourceVersion == e.written ||
+		*out.Spec.HolderIdentity != e.identity || out.Annotations[grantKey] != string(raw) || out.Annotations[challengeKey] != s.challenge {
+		return errors.New("unconfirmed service grant")
+	}
+	e.observed, e.written = out.ResourceVersion, out.ResourceVersion
+	return before(e.now, cutoff)
+}
+
+// The listener goroutine uses only immutable configuration and the
+// thread-safe API client. It cannot renew the DC Lease or write OVN.
+type listener struct {
+	cfg                           Config
+	client                        leaseClient
+	generation                    string
+	index                         int
+	filter                        *fence.Filter
+	challenge, uid, holder, nonce string
+	deadline                      time.Duration
+}
+
+func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
+	index := slices.Index(c.Gateways, os.Getenv("NODE_NAME"))
+	if index < 0 {
+		return nil, errors.New("unknown listener node")
+	}
+	worker, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for worker.Err() == nil {
+			// New identity, no old nonce or deadline. A replacement is
+			// never attached until the previous device is detached and a
+			// new, closed pair of filters has been installed.
+			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation}
+			if err := l.run(worker); err != nil && worker.Err() == nil {
+				log.Printf("service attachment closed, retrying: %v", err)
+			}
+			select {
+			case <-worker.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	return func() { cancel(); <-done }, nil
+}
+
+func (l *listener) run(ctx context.Context) (err error) {
+	if err = l.detach(ctx); err != nil {
+		return err
+	}
+	f, err := fence.NewService(l.cfg.Edge.Service.Interface)
+	if err != nil {
+		return fmt.Errorf("arm closed service port: %w", err)
+	}
+	l.filter = f
+	defer func() {
+		err = errors.Join(err, f.Close(), l.detach(context.WithoutCancel(ctx)))
+	}()
+	if err = l.attach(ctx); err != nil {
+		return err
+	}
+	var previous string
+	for ctx.Err() == nil {
+		round, stop := context.WithTimeout(ctx, 650*time.Millisecond)
+		err = l.step(round)
+		stop()
+		if err != nil {
+			l.nonce = ""
+			if closeErr := f.Set(0); closeErr != nil {
+				return errors.Join(err, closeErr)
+			}
+			if err.Error() != previous {
+				log.Printf("service closed: %v", err)
+				previous = err.Error()
+			}
+		} else if l.nonce != "" {
+			previous = ""
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func (l *listener) realized(ctx context.Context, seq int64) error {
+	c, s := l.cfg, l.cfg.Edge.Service
+	data, err := southbound(ctx, c.Southbound, "get", "Port_Binding", s.Port(l.index), "chassis", "up",
+		"--", "get", "Chassis", c.Edge.Chassis[l.index], "_uuid")
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(data)
+	if len(fields) != 3 || fields[0] != fields[2] || fields[1] != "true" {
+		return errors.New("wrong or down service binding")
+	}
+	if seq > 0 {
+		return applied(ctx, c.Southbound, c.Edge.Chassis[l.index], seq)
+	}
+	return nil
+}
+
+func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started time.Duration) error {
+	c, s := l.cfg, l.cfg.Edge.Service
+	l.challenge, l.nonce = lease.Annotations[challengeKey], ""
+	local, err := signal.Local(s.IP, s.Device)
+	if err != nil {
+		return err
+	}
+	routes, err := c.advertisements(ctx, l.index)
+	if err != nil {
+		return err
+	}
+	speaker := c.candidate(routes)
+	if local != (speaker == l.index) || speaker < 0 {
+		return fmt.Errorf("local table and BGP disagree or missing (node %d local %t speaker %d)", l.index, local, speaker)
+	}
+	if err = l.port(ctx); err != nil {
+		return err
+	}
+	if err = l.realized(ctx, 0); err != nil {
+		return err
+	}
+	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Node: l.index, Speaker: speaker, Local: local}
+	slot, err := l.client.Get(ctx, reportName(l.index), metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if slot.UID == "" || slot.ResourceVersion == "" || slot.DeletionTimestamp != nil || slot.Annotations[generationKey] != l.generation {
+		return errors.New("wrong gateway observation slot")
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	slot.Annotations[reportKey] = string(raw)
+	if _, err = l.client.Update(ctx, slot, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	if local {
+		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
+	} else {
+		return l.filter.Set(0)
+	}
+	return nil
+}
+
+func (l *listener) step(ctx context.Context) error {
+	started, err := fence.Now()
+	if err != nil {
+		return err
+	}
+	lease, err := l.client.Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if !validLease(lease, l.generation) || lease.Annotations[challengeKey] == "" {
+		return errors.New("no active handoff writer")
+	}
+	if lease.Annotations[challengeKey] != l.challenge {
+		return l.observe(ctx, lease, started)
+	}
+	if l.nonce == "" || lease.Annotations[grantKey] == "" {
+		return nil
+	}
+	var grant serviceGrant
+	err = json.Unmarshal([]byte(lease.Annotations[grantKey]), &grant)
+	if err != nil || grant.Index != l.index || grant.Nonce != l.nonce || grant.Sequence <= 0 ||
+		string(lease.UID) != l.uid || *lease.Spec.HolderIdentity != l.holder || grant.UID == "" {
+		return errors.New("mismatched service grant")
+	}
+	l.nonce = "" // at most one Set for this observation, including after a pause
+	if err = l.port(ctx); err != nil {
+		return err
+	}
+	if err = l.realized(ctx, grant.Sequence); err != nil {
+		return err
+	}
+	if ok, err := signal.Local(l.cfg.Edge.Service.IP, l.cfg.Edge.Service.Device); err != nil || !ok {
+		return errors.New("lost local service route before granting")
+	}
+	if err = before(fence.Now, l.deadline); err != nil {
+		return err
+	}
+	return l.filter.Set(l.deadline)
+}

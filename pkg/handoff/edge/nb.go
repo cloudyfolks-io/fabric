@@ -42,7 +42,7 @@ func (c Config) queries() []query {
 		ports    = "_uuid,name,type,enabled,addresses,options,tag,tag_request,parent_name,external_ids"
 		switches = "_uuid,name,ports,acls,load_balancer,load_balancer_group,forwarding_groups,other_config,external_ids"
 	)
-	return []query{
+	queries := []query{
 		{global, "_uuid,nb_cfg", ""},
 		{ls, switches, ""},
 		{lsp, ports, "type=localnet"},
@@ -57,6 +57,14 @@ func (c Config) queries() []query {
 		{policy, "_uuid,priority,match,action,nexthop,nexthops,options,external_ids", ownerID + "=" + c.Name},
 		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", ownerID + "=" + c.Name},
 	}
+	if c.Service != nil {
+		// Normal ports are omitted from the tenant query. Read the exact
+		// listener names even before preparation to refuse adoption.
+		for i := range c.Chassis {
+			queries = append(queries, query{lsp, ports + ",port_security,dhcpv4_options,dhcpv6_options,dynamic_addresses,ha_chassis_group", "name=" + c.Service.Port(i)})
+		}
+	}
+	return queries
 }
 
 // A map column is flattened to column:key entries. Singleton OVSDB sets

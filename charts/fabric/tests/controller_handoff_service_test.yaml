@@ -1,0 +1,45 @@
+suite: Controller ownership of the gateway handoff Service
+templates:
+  - controller/controller-deployment.yaml
+tests:
+  - it: leaves ordinary tenant handoffs alone
+    values: [values/handoff.yaml]
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FABRIC_HANDOFF_SERVICE_IP
+          any: true
+  - it: ignores the stored registration when the handoff is disabled
+    values: [values/handoff.yaml, values/handoff-service.yaml]
+    set:
+      handoff.enabled: false
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FABRIC_HANDOFF_SERVICE_UID
+          any: true
+  - it: pins only the registered Service and public IP
+    values: [values/handoff.yaml, values/handoff-service.yaml]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FABRIC_HANDOFF_SERVICE_NAMESPACE
+            value: ingress
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FABRIC_HANDOFF_SERVICE_NAME
+            value: public-ingress
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FABRIC_HANDOFF_SERVICE_UID
+            value: aabcdef0-1234-5678-abcd-000000000001
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: FABRIC_HANDOFF_SERVICE_IP
+            value: 192.0.2.2

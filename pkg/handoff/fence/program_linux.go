@@ -99,9 +99,18 @@ func classifier(fd, vlan int) []instruction {
 		metadata = 13
 		inline   = 15
 		check    = 21
+		lookup   = 26
 		next     = 36
 		drop     = 38
 	)
+	// A trunk only gates its configured VLAN. A dedicated veth gates all
+	// untagged frames and never permits a VLAN, including priority tag 0.
+	untagged := int16(next)
+	tagged := instruction{jne, 0, next, int32(vlan)} // #nosec G115 -- VLAN 1..4094 or internal service selector
+	if vlan == servicePort {
+		untagged = lookup
+		tagged = instruction{gotoPC, 0, drop, 0}
+	}
 	p := []instruction{
 		{load32, 0x12, data, 0},
 		{load32, 0x13, dataEnd, 0},
@@ -115,7 +124,7 @@ func classifier(fd, vlan int) []instruction {
 		{jeq, 5, inline, unix.ETH_P_8021Q},
 		{jeq, 5, inline, unix.ETH_P_8021AD},
 		{jeq, 5, inline, 0x9100},
-		{gotoPC, 0, next, 0},
+		{gotoPC, 0, untagged, 0},
 
 		metadata: {load32, 0x10, vlanTCI, 0},
 		{gotoPC, 0, check, 0},
@@ -133,10 +142,10 @@ func classifier(fd, vlan int) []instruction {
 		{jeq, 5, drop, unix.ETH_P_8021AD},
 		{jeq, 5, drop, 0x9100},
 		{unix.BPF_ALU64 | unix.BPF_AND, 0, 0, 4095},
-		{jne, 0, next, int32(vlan)}, // #nosec G115 -- New limits VLANs to 1..4094
+		tagged,
 
 		// r0 = bpf_map_lookup_elem(map, &zero)
-		{unix.BPF_ST | unix.BPF_MEM | unix.BPF_W, 10, -4, 0},
+		lookup: {unix.BPF_ST | unix.BPF_MEM | unix.BPF_W, 10, -4, 0},
 		{mov | unix.BPF_X, 0xa2, 0, 0},
 		{add, 2, 0, -4},
 		{unix.BPF_LD | unix.BPF_DW | unix.BPF_IMM, unix.BPF_PSEUDO_MAP_FD<<4 | 1, 0, int32(fd)}, // #nosec G115 -- kernel file descriptor

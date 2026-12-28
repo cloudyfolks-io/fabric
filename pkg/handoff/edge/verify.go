@@ -63,6 +63,7 @@ func (c Config) checkBinding(s snapshot, b binding) error {
 	}
 	if vpc == nil || port == nil || vpc.one("enabled") == "false" || port.one("enabled") == "false" ||
 		!s.attachedOnly(vpc, "ports", port.one("_uuid")) || port.one("mac") != b.MAC ||
+		c.Service != nil && vpc.one("options:dynamic-routing-vrf-id") == "198" ||
 		port.one("networks") != c.transitNetwork(b.NextHop) || len(port["peer"]) != 0 ||
 		len(port["ha_chassis_group"]) != 0 || !s.exports(vpc, b.LoadBalancer) || b.PortForward && !s.exports(vpc, true) ||
 		port.one("options:dynamic-routing") == "true" || port.one("options:dynamic-routing-redistribute") != "" {
@@ -243,7 +244,7 @@ func (c Config) transit(s snapshot, sw row) (wire string, peers map[string]strin
 				}
 			}
 		}
-		if peers[port] != "" && name != peers[port] || (port == c.Name+"-dc" || port == c.Name+"-transit") && p.one(ownerID) != c.Name {
+		if peers[port] != "" && name != peers[port] || (port == c.Name+"-dc" || port == c.Name+"-transit" || c.serviceRouterPort(port)) && p.one(ownerID) != c.Name {
 			return "", nil, fmt.Errorf("unexpected router peer %s", name)
 		}
 	}
@@ -252,7 +253,7 @@ func (c Config) transit(s snapshot, sw row) (wire string, peers map[string]strin
 			continue
 		}
 		for _, ref := range candidate["ports"] {
-			if slices.Contains(sw["ports"], ref) || s[lsp][ref].one(ownerID) == c.Name && candidate.one("name") != c.dc() {
+			if slices.Contains(sw["ports"], ref) || s[lsp][ref].one(ownerID) == c.Name && candidate.one(ownerID) != c.Name {
 				return "", nil, fmt.Errorf("shared handoff port on %s", candidate.one("name"))
 			}
 		}
