@@ -197,17 +197,20 @@ func (s snapshot) listeners(vpc row, b binding, claim *claims.Owner, edgeName st
 				checked = true
 			}
 			if len(lans) > 0 {
-				if !b.LoadBalancer || b.PortForward || !localBackends(balancer.one(key), lans) {
+				if !b.LoadBalancer || b.PortForward || claim == nil || !localBackends(balancer.one(key), lans, claim.Listeners[listener]) {
 					return fmt.Errorf("unsafe switch backend for %s", listener)
 				}
 				owner, ok := frontendOwner(balancer, vip)
-				if !ok || direct || claim == nil || claim.Router != b.Router || claim.Identity != owner || !claim.Listeners[listener] {
+				if !ok || direct || claim.Router != b.Router || claim.Identity != owner {
 					return fmt.Errorf("ambiguous Service owner of %s", listener)
 				}
 				serviceOwner = owner
 			} else {
-				if serviceOwner != "" {
-					return fmt.Errorf("mixed public listeners on %s", b.IP)
+				// A Service cannot revert to a router-only row when its
+				// last LAN disappears during reconciliation. No LAN means
+				// there is no evidence for the backend attachment.
+				if serviceOwner != "" || recordedService(balancer, vip) || claim != nil {
+					return fmt.Errorf("mixed or detached Service on %s", b.IP)
 				}
 				direct = true
 			}

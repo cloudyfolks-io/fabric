@@ -5,6 +5,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestIndex(t *testing.T) {
@@ -13,12 +14,12 @@ func TestIndex(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "rlr-web", Namespace: "customer", UID: "12345abc-1234-1234-1234-0123456789ab",
 			Annotations: map[string]string{routerVIP: ip, router: "tenant-a", vpc: "tenant-a"}},
 		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, ClusterIP: "None", ClusterIPs: []string{"None"},
-			Ports: []corev1.ServicePort{{Protocol: "TCP", Port: 80}, {Protocol: "TCP", Port: 443}}},
+			Ports: []corev1.ServicePort{{Protocol: "TCP", Port: 80, TargetPort: intstr.FromInt32(8000)}, {Protocol: "TCP", Port: 443, TargetPort: intstr.FromInt32(8443)}}},
 	}
 	items := &corev1.ServiceList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}, Items: []corev1.Service{svc}}
 	owner := Index(items)[ip]
 	if owner == nil || owner.Router != "tenant-a" || owner.Identity != "customer/rlr-web/"+string(svc.UID) ||
-		len(owner.Listeners) != 2 || !owner.Listeners["tcp/"+ip+":80"] || !owner.Listeners["tcp/"+ip+":443"] {
+		len(owner.Listeners) != 2 || owner.Listeners["tcp/"+ip+":80"] != 8000 || owner.Listeners["tcp/"+ip+":443"] != 8443 {
 		t.Fatal(owner)
 	}
 	for _, key := range []string{routerVIP, switchVIP, loadBalancerIPs, KubeVIP} {
@@ -37,6 +38,8 @@ func TestIndex(t *testing.T) {
 		"deleted":         func(l *corev1.ServiceList) { l.Items = nil },
 		"terminating":     func(l *corev1.ServiceList) { l.Items[0].DeletionTimestamp = &metav1.Time{} },
 		"duplicate":       func(l *corev1.ServiceList) { l.Items = append(l.Items, svc) },
+		"named port":      func(l *corev1.ServiceList) { l.Items[0].Spec.Ports[0].TargetPort = intstr.FromString("web") },
+		"zero target":     func(l *corev1.ServiceList) { l.Items[0].Spec.Ports[0].TargetPort = intstr.FromInt32(0) },
 		"duplicate ports": func(l *corev1.ServiceList) { l.Items[0].Spec.Ports[1].Port = 80 },
 		"different VPC":   func(l *corev1.ServiceList) { l.Items[0].Annotations[vpc] = "tenant-b" },
 		"other router":    func(l *corev1.ServiceList) { l.Items[0].Annotations[router] = "tenant-b" },

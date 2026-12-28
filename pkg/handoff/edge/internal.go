@@ -67,11 +67,11 @@ var serviceUID = regexp.MustCompile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 // Every destination must be a host on a directly attached internal LAN.
 // Never infer that a backend reachable via the default belongs to this VPC.
-func localBackends(backends string, lans []netip.Prefix) bool {
+func localBackends(backends string, lans []netip.Prefix, target int32) bool {
 	seen := map[netip.AddrPort]bool{}
 	for raw := range strings.SplitSeq(backends, ",") {
 		dst, err := netip.ParseAddrPort(raw)
-		if err != nil || dst.Port() == 0 || dst.String() != raw || seen[dst] {
+		if err != nil || target <= 0 || int32(dst.Port()) != target || dst.String() != raw || seen[dst] {
 			return false
 		}
 		seen[dst] = true
@@ -115,6 +115,16 @@ func (s snapshot) listenerLANs(vpc row, id string) ([]netip.Prefix, error) {
 // Match one recorded legacy Service (namespace, name and UID), including
 // the exact backend set. A port forward or a migrated program never uses
 // the shared switch exception. See pkg/ovs/ovn-nb-load_balancer_owner.go.
+func recordedService(balancer row, vip string) bool {
+	prefix := "external_ids:fabric.cloudyfolks.io/vip-owner/" + vip + "/"
+	for key := range balancer {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func frontendOwner(balancer row, vip string) (string, bool) {
 	if _, ok := balancer["external_ids:network.cloudyfolks.io/owner"]; ok {
 		return "", false
