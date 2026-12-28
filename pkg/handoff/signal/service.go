@@ -6,15 +6,16 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 )
 
-const kubeVIPAddresses = "kube-vip.io/loadbalancerIPs"
+const kubeVIPAddresses = claims.KubeVIP
 
 func (r *Reader) checkService(ctx context.Context, holder int) error {
 	// A namespaced GET cannot rule out a second owner. Read all claims,
@@ -40,22 +41,13 @@ func (r *Reader) checkService(ctx context.Context, holder int) error {
 	return r.reg.checkEndpoints(ep, set, ports, holder)
 }
 
-func claims(svc *corev1.Service, ip string) bool {
-	s := &svc.Spec
-	if s.LoadBalancerIP == ip || s.ClusterIP == ip || slices.Contains(s.ClusterIPs, ip) || slices.Contains(s.ExternalIPs, ip) {
-		return true
+// RouterServices reads independent authority for legacy switched listeners.
+func (r *Reader) RouterServices(ctx context.Context) map[string]*claims.Owner {
+	list, err := r.services.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
 	}
-	for addr := range strings.SplitSeq(svc.Annotations[kubeVIPAddresses], ",") {
-		if strings.TrimSpace(addr) == ip {
-			return true
-		}
-	}
-	for _, ingress := range svc.Status.LoadBalancer.Ingress {
-		if ingress.IP == ip {
-			return true
-		}
-	}
-	return false
+	return claims.Index(list)
 }
 
 // Both the public listener and its isolated attachment expose exactly the
@@ -67,7 +59,7 @@ func (reg Registration) ports(list *corev1.ServiceList) (listenerPorts, error) {
 	var service *corev1.Service
 	for i := range list.Items {
 		candidate := &list.Items[i]
-		if !claims(candidate, reg.IP) {
+		if !claims.Addresses(candidate)[reg.IP] {
 			continue
 		}
 		if service != nil || candidate.Namespace != reg.Namespace || candidate.Name != reg.Name ||
@@ -82,7 +74,7 @@ func (reg Registration) ports(list *corev1.ServiceList) (listenerPorts, error) {
 	spec := &service.Spec
 	ingress := service.Status.LoadBalancer.Ingress
 	addresses := service.Annotations[kubeVIPAddresses]
-	if spec.Type != corev1.ServiceTypeLoadBalancer || spec.LoadBalancerClass != nil ||
+	if claims.ReservedElsewhere(service) || spec.Type != corev1.ServiceTypeLoadBalancer || spec.LoadBalancerClass != nil ||
 		spec.ExternalTrafficPolicy != corev1.ServiceExternalTrafficPolicyLocal || spec.PublishNotReadyAddresses ||
 		len(spec.Selector) == 0 || len(spec.ExternalIPs) != 0 || spec.LoadBalancerIP != reg.IP ||
 		(addresses != "" && addresses != reg.IP) || len(ingress) != 1 || ingress[0].IP != reg.IP ||

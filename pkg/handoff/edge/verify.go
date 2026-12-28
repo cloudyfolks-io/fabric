@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 )
 
 func equalSet(a, b []string) bool {
@@ -52,7 +54,7 @@ func (s snapshot) exports(vpc row, vip bool) bool {
 
 // Validate the existing VPC end of the binding without mutating its routes,
 // NAT or gateway election order. Only the edge policy may pick a DC next hop.
-func (c Config) checkBinding(s snapshot, b binding) error {
+func (c Config) checkBinding(s snapshot, b binding, claim *claims.Owner) error {
 	vpc, err := s.named(router, b.Router)
 	if err != nil {
 		return err
@@ -120,7 +122,7 @@ func (c Config) checkBinding(s snapshot, b binding) error {
 	if !b.LoadBalancer && (len(seen) == 0 || floating && len(seen) != 1) {
 		return fmt.Errorf("missing or ambiguous NAT for %s on %s", b.IP, b.Port)
 	}
-	return s.listeners(vpc, b)
+	return s.listeners(vpc, b, claim, c.Name)
 }
 
 func (s snapshot) attachedOnly(vpc row, col, id string) bool {
@@ -150,11 +152,15 @@ func compatibleOwner(r row, kind string) bool {
 	return len(parts) == 5 && parts[0]+"/"+parts[1] == kind && parts[3] != ""
 }
 
-// Only direct router listeners are supported. Group and shared switch
-// attachments do not establish an exclusive outside-to-inside owner.
-func (s snapshot) listeners(vpc row, b binding) error {
+// A frontend must belong directly to a single router. Legacy Services
+// may also attach that row to the same VPC's internal logical switches.
+func (s snapshot) listeners(vpc row, b binding, claim *claims.Owner, edgeName string) error {
 	seen := map[string]bool{}
+	var serviceOwner string
+	var direct bool
 	for id, balancer := range s[lb] {
+		var lans []netip.Prefix
+		checked := false
 		for key := range balancer {
 			vip, ok := strings.CutPrefix(key, "vips:")
 			if !ok || (vip != b.IP && !strings.HasPrefix(vip, b.IP+":")) {
@@ -177,15 +183,39 @@ func (s snapshot) listeners(vpc row, b binding) error {
 			if !(b.LoadBalancer || b.PortForward) || seen[listener] || !s.attachedOnly(vpc, "load_balancer", id) {
 				return fmt.Errorf("unexpected or shared public VIP %s", listener)
 			}
-			for _, table := range []string{ls, lbGroup} {
-				for _, parent := range s[table] {
-					if slices.Contains(parent["load_balancer"], id) {
-						return fmt.Errorf("VIP %s also attached to %s", listener, table)
-					}
+			for _, group := range s[lbGroup] {
+				if slices.Contains(group["load_balancer"], id) {
+					return fmt.Errorf("VIP %s also attached to %s", listener, lbGroup)
 				}
+			}
+			if !checked {
+				var err error
+				lans, err = s.listenerLANs(vpc, id)
+				if err != nil {
+					return err
+				}
+				checked = true
+			}
+			if len(lans) > 0 {
+				if !b.LoadBalancer || b.PortForward || !localBackends(balancer.one(key), lans) {
+					return fmt.Errorf("unsafe switch backend for %s", listener)
+				}
+				owner, ok := frontendOwner(balancer, vip)
+				if !ok || direct || claim == nil || claim.Router != b.Router || claim.Identity != owner || !claim.Listeners[listener] {
+					return fmt.Errorf("ambiguous Service owner of %s", listener)
+				}
+				serviceOwner = owner
+			} else {
+				if serviceOwner != "" {
+					return fmt.Errorf("mixed public listeners on %s", b.IP)
+				}
+				direct = true
 			}
 			seen[listener] = true
 		}
+	}
+	if serviceOwner != "" && (len(seen) != len(claim.Listeners) || s.conflictingAddress(b.IP, edgeName)) {
+		return fmt.Errorf("incomplete or conflicting Service claim for %s", b.IP)
 	}
 	if (b.LoadBalancer || b.PortForward) && len(seen) == 0 {
 		return fmt.Errorf("missing listener for %s", b.IP)

@@ -357,6 +357,7 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	}
 	var round *serviceRound
 	if e.service != nil {
+		e.service.observeOwners(ctx, routes)
 		round = c.selectService(ctx, e, routes, listeners)
 	}
 	if _, err = snapshot.Sync(ctx, nb, e.writer, routes, owners); err != nil {
@@ -375,8 +376,11 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	if err != nil {
 		return err
 	}
-	if e.service != nil && !c.recheckService(ctx, e, round, routes, listeners) {
-		round = nil
+	if e.service != nil {
+		if !c.recheckService(ctx, e, round, routes, listeners) {
+			round = nil
+		}
+		e.service.observeOwners(ctx, routes)
 	}
 	seq, err := snapshot.Check(ctx, nb, e.writer, routes, owners)
 	if err != nil {
