@@ -1170,7 +1170,7 @@ func (suite *OvnClientTestSuite) testEnsureNatGatewayPort() {
 
 func (suite *OvnClientTestSuite) testEnsureNatCentralized() {
 	t := suite.T()
-	t.Parallel()
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "")
 
 	nbClient := suite.ovnNBClient
 	lrName := "test-ensure-nat-centralized-lr"
@@ -1185,7 +1185,9 @@ func (suite *OvnClientTestSuite) testEnsureNatCentralized() {
 		require.NoError(t, nbClient.EnsureNatCentralized(lrName, externalIP, logicalIP))
 	})
 
-	require.NoError(t, nbClient.AddNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, externalMac, lspName, "", nil))
+	gatewayPort := createTestGatewayPort(t, nbClient, lrName)
+	options := map[string]string{"stateless": "true", "other": "keep"}
+	require.NoError(t, nbClient.AddNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, externalMac, lspName, gatewayPort, options))
 
 	t.Run("distributed nat becomes centralized", func(t *testing.T) {
 		nat, err := nbClient.GetNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, false)
@@ -1198,6 +1200,12 @@ func (suite *OvnClientTestSuite) testEnsureNatCentralized() {
 		require.NoError(t, err)
 		require.Nil(t, nat.LogicalPort)
 		require.Nil(t, nat.ExternalMAC)
+		require.Equal(t, options, nat.Options)
+		t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "transit")
+		require.NoError(t, nbClient.EnsureNatCentralized(lrName, externalIP, logicalIP))
+		nat, err = nbClient.GetNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, logicalIP, false)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"other": "keep"}, nat.Options)
 		require.Equal(t, externalIP, nat.ExternalIP)
 		require.Equal(t, logicalIP, nat.LogicalIP)
 

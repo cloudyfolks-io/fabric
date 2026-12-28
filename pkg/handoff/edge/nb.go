@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	global  = "NB_Global"
 	router  = "Logical_Router"
 	lrp     = "Logical_Router_Port"
 	ls      = "Logical_Switch"
@@ -42,6 +43,7 @@ func (c Config) queries() []query {
 		switches = "_uuid,name,ports,acls,load_balancer,load_balancer_group,forwarding_groups,other_config,external_ids"
 	)
 	return []query{
+		{global, "_uuid,nb_cfg", ""},
 		{ls, switches, ""},
 		{lsp, ports, "type=localnet"},
 		{lsp, ports, "type=router"},
@@ -49,8 +51,8 @@ func (c Config) queries() []query {
 		{lrp, "_uuid,name,enabled,networks,mac,peer,gateway_chassis,ha_chassis_group,options,external_ids", ""},
 		{gateway, "_uuid,name,chassis_name,priority,options,external_ids", ""},
 		{route, "_uuid,ip_prefix,nexthop,output_port,route_table,policy,bfd,options,external_ids", ""},
-		{nat, "_uuid,external_ip,logical_ip,type,gateway_port,logical_port,external_mac,options", ""},
-		{lb, "_uuid,protocol,vips", ""},
+		{nat, "_uuid,external_ip,logical_ip,type,gateway_port,logical_port,external_mac,options,external_ids", ""},
+		{lb, "_uuid,protocol,vips,external_ids", ""},
 		{lbGroup, "_uuid,load_balancer", ""},
 		{policy, "_uuid,priority,match,action,nexthop,nexthops,options,external_ids", ownerID + "=" + c.Name},
 		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", ownerID + "=" + c.Name},

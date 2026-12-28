@@ -199,18 +199,10 @@ spec:
               value: {{ default (printf "%s-dc" .Values.handoff.edge.name) .Values.handoff.edge.dcSwitch | quote }}
             - name: FABRIC_HANDOFF_EDGE_ROUTER
               value: {{ .Values.handoff.edge.name | quote }}
-            - name: FABRIC_HANDOFF_PREVIOUS_SWITCH
-              value: {{ .Values.handoff.previousSwitch | quote }}
+            - name: FABRIC_HANDOFF_CONTROL_VLAN
+              value: {{ .Values.handoff.controlVLAN | quote }}
             - name: FABRIC_HANDOFF_NEXT_HOP
               value: {{ first (splitList "/" (.Values.handoff.edge.transitCIDR | default "")) | quote }}
-            - name: FABRIC_HANDOFF_ROUTERS
-              {{- $routers := list }}
-              {{- range .Values.handoff.edge.bindings }}
-              {{- $routers = append $routers .router }}
-              {{- end }}
-              value: {{ join "," (uniq $routers) | quote }}
-            - name: FABRIC_HANDOFF_POOL_SUBNETS
-              value: {{ join "," (required "handoff.poolSubnets is required" .Values.handoff.poolSubnets) | quote }}
             {{- end }}
             - name: ENABLE_SSL
               value: "{{ .Values.networking.enableSsl }}"

@@ -1,0 +1,200 @@
+{{- if and (include "fabric.renderDataPlane" .) .Values.handoff.enabled -}}
+{{- $h := .Values.handoff -}}
+{{- $c := $h.collector -}}
+{{- if or (ne (len $h.gateways) (len $c.speakers)) (ne (len $h.gateways) (len $c.receivers)) }}{{ fail "handoff needs one distinct BGP speaker and receiver per gateway" }}{{ end -}}
+{{- $ipv4 := "([0-9]{1,3}\\.){3}[0-9]{1,3}" -}}
+{{- $cidr := printf "^%s/([1-9]|[12][0-9]|30)$" $ipv4 -}}
+{{- if not (regexMatch $cidr ($h.edge.transitCIDR | default "")) }}{{ fail "handoff requires an IPv4 transit prefix" }}{{ end -}}
+{{- $bits := last (splitList "/" $h.edge.transitCIDR) -}}
+{{- range $ip := concat $c.speakers $c.receivers -}}
+{{- if not (regexMatch (printf "^%s$" $ipv4) $ip) }}{{ fail "handoff requires bare IPv4 speaker and receiver addresses" }}{{ end -}}
+{{- end -}}
+{{- range $pool := $h.edge.pools -}}
+{{- if not (regexMatch $cidr ($pool.presenceCIDR | default "")) }}{{ fail "invalid handoff pool prefix" }}{{ end -}}
+{{- end -}}
+{{- range $i, $node := $h.gateways }}
+{{- $ip := index $c.receivers $i -}}
+{{- $name := printf "fabric-handoff-collector-%d" $i -}}
+{{- $hash := mustToJson (list $c $h.edge.pools $bits) | sha256sum | trunc 16 -}}
+{{- $network := dict "name" $c.network "interface" "bgp0" "ips" (list (printf "%s/%s" $ip $bits)) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-{{ $hash }}
+  namespace: {{ $.Values.namespace }}
+immutable: true
+data:
+  vtysh.conf: |
+    service integrated-vtysh-config
+  frr.conf: |
+    {{- range $j, $pool := $h.edge.pools }}
+    ip prefix-list POOLS seq {{ mul 5 (add $j 1) }} permit {{ $pool.presenceCIDR }} ge 32 le 32
+    {{- end }}
+    route-map IMPORT permit 10
+     match ip address prefix-list POOLS
+    exit
+    route-map DROP deny 10
+    exit
+    router bgp {{ int64 $c.localASN }}
+     bgp router-id {{ $ip }}
+     bgp graceful-restart-disable
+     {{- range $peer := $c.speakers }}
+     neighbor {{ $peer }} remote-as {{ int64 $c.peerASN }}
+     neighbor {{ $peer }} update-source {{ $ip }}
+     neighbor {{ $peer }} timers 3 9
+     neighbor {{ $peer }} timers connect 1
+     neighbor {{ $peer }} bfd
+     {{- end }}
+     address-family ipv4 unicast
+      {{- range $peer := $c.speakers }}
+      neighbor {{ $peer }} activate
+      neighbor {{ $peer }} route-map IMPORT in
+      neighbor {{ $peer }} route-map DROP out
+      {{- end }}
+     exit-address-family
+    exit
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Values.namespace }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+      annotations:
+        k8s.v1.cni.cncf.io/networks: {{ mustToJson (list $network) | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with $.Values.global.registry.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        supplementalGroups: [102] # frrvty in the pinned FRR image
+      tolerations:
+        - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values: [{{ $node | quote }}]
+      initContainers:
+        - name: secure-sockets
+          image: {{ $c.image | quote }}
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              # Keep the container's frrvty GID private even when the host
+              # assigns the same numeric group to an unrelated service.
+              cd /run/fabric-handoff-frr
+              test "$(stat -c '%u:%g' .)" = 0:0
+              chmod 0700 .
+              umask 077
+              test ! -L {{ $ip }}
+              mkdir -p {{ $ip }}
+              test "$(stat -c '%u' {{ $ip }})" = 0
+          volumeMounts:
+            - name: sockets
+              mountPath: /run/fabric-handoff-frr
+      containers:
+        - name: collector
+          image: {{ $c.image | quote }}
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              # Zebra requires SYS_ADMIN even with bgpd kernel installs disabled.
+              add: ["CHOWN", "SETUID", "SETGID", "NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "SYS_ADMIN"]
+          command: ["/bin/setpriv", "--no-new-privs", "/bin/sh", "-ec"]
+          args:
+            - |
+              # After the local table, only locally generated packets may route.
+              # No forwarding between the primary pod network and control VLAN.
+              for af in -4 -6; do
+                test "$af" = -4 || test -e /proc/net/if_inet6 || continue
+                ip "$af" rule show | grep -Eq '^1:.*not from all iif lo unreachable' ||
+                  ip "$af" rule add pref 1 not iif lo unreachable
+              done
+              chown root:frrvty /run/frr
+              chmod 0770 /run/frr
+              chown frr:frr /var/lib/frr
+              chmod 1777 /var/tmp/frr
+              for daemon in mgmtd zebra bfdd bgpd; do
+                set --
+                if test "$daemon" = bgpd; then set -- --no_kernel --listenon {{ $ip }}; fi
+                /usr/lib/frr/"$daemon" -d --limit-fds 2048 -A 127.0.0.1 -P 0 "$@"
+                tries=0
+                until vtysh -d "$daemon" -c 'show version' >/dev/null; do
+                  tries=$((tries+1))
+                  test "$tries" -lt 20 || exit 1
+                  sleep 0.1
+                done
+              done
+              vtysh -f /etc/frr/frr.conf
+              exec tail -f /dev/null
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  for daemon in mgmtd zebra bfdd bgpd; do
+                    vtysh -d "$daemon" -c 'show version' >/dev/null
+                  done
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/frr
+              readOnly: true
+            - name: sockets
+              mountPath: /run/frr
+              subPath: {{ $ip | quote }}
+            - name: state
+              mountPath: /var/lib/frr
+            - name: logs
+              mountPath: /var/tmp/frr
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-{{ $hash }}
+        - name: sockets
+          hostPath:
+            path: /run/fabric-handoff-frr
+            type: DirectoryOrCreate
+        - name: state
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}

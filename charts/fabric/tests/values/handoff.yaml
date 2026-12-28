@@ -1,5 +1,9 @@
 # Example only. Never connect this test handoff to a real carrier.
 masterNodes: [192.0.2.90]
+networking:
+  enableSsl: true
+frr:
+  enabled: true
 handoff:
   enabled: true
   phase: prepare
@@ -7,16 +11,21 @@ handoff:
   uplink: bond0
   northbound: ssl:192.0.2.90:6641
   southbound: ssl:192.0.2.90:6642
-  previousSwitch: old-public-transit
-  poolSubnets: [public-allocations]
+  controlVLAN: 31
+  collector:
+    network: bgp-control
+    localASN: 65000
+    peerASN: 65001
+    speakers: [100.65.0.11, 100.65.0.12, 100.65.0.13]
+    receivers: [100.65.0.21, 100.65.0.22, 100.65.0.23]
   requiredPorts: [example-vpc-services]
   edge:
     name: public-edge
     provider: public
-    transitSwitch: isolated-transit
-    transitVLAN: 31
+    transitSwitch: public-transit
+    transitVLAN: 30
     dcVLAN: 101
-    transitCIDR: 100.70.0.1/16
+    transitCIDR: 100.65.0.1/16
     transitMAC: "02:00:00:70:00:01"
     dcMAC: "02:00:00:dc:00:23"
     chassis: [chassis-a, chassis-b, chassis-c]
@@ -25,9 +34,3 @@ handoff:
         gateway: 192.0.2.1
       - presenceCIDR: 192.0.2.61/27
         gateway: 192.0.2.33
-    bindings:
-      - ip: 192.0.2.38
-        router: example-vpc
-        port: example-vpc-isolated-transit
-        nextHop: 100.70.1.11
-        mac: "02:00:00:70:01:11"

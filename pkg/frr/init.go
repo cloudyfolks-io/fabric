@@ -24,12 +24,32 @@ RELOAD_PY=/usr/lib/frr/frr-reload.py
 REDACT='s/password .*/password (redacted)/'
 SUMMARY="$FRR_DIR/.fabric-frr-bgp-summary.json"
 ROUTES="$FRR_DIR/.fabric-frr-bgp-routes.json"
+HANDOFF=""
+if [ -n "$FABRIC_HANDOFF_GATEWAYS" ] && [ -n "$NODE_NAME" ]; then
+  case ",$FABRIC_HANDOFF_GATEWAYS," in
+    *",$NODE_NAME,"*) HANDOFF="$FRR_DIR/.fabric-frr-handoff-peers.json" ;;
+  esac
+fi
 snapshot() {
   if [ ! -S /var/run/frr/bgpd.vty ]; then
     rm -f "$SUMMARY" "$ROUTES"
+    [ -z "$HANDOFF" ] || rm -f "$HANDOFF"
     return
   fi
-  vtysh -c 'show bgp summary json' > "$SUMMARY.tmp" 2>/dev/null && mv "$SUMMARY.tmp" "$SUMMARY"
+  if [ -n "$HANDOFF" ]; then
+    # Publish both observations together so a failed poll cannot combine
+    # a new BGP session with BFD state from an earlier connection.
+    if timeout 2 vtysh -d bgpd -c 'show bgp summary json' > "$SUMMARY.tmp" 2>/dev/null &&
+       timeout 2 vtysh -d bfdd -c 'show bfd peers json' > "$HANDOFF.bfd" 2>/dev/null &&
+       { printf '{"bgp":' && cat "$SUMMARY.tmp" && printf ',"bfd":' && cat "$HANDOFF.bfd" && printf '}\n'; } > "$HANDOFF.tmp"; then
+      mv "$SUMMARY.tmp" "$SUMMARY"
+      mv "$HANDOFF.tmp" "$HANDOFF"
+    else
+      rm -f "$HANDOFF"
+    fi
+  else
+    vtysh -c 'show bgp summary json' > "$SUMMARY.tmp" 2>/dev/null && mv "$SUMMARY.tmp" "$SUMMARY"
+  fi
   vtysh -c 'show bgp ipv4 unicast json' > "$ROUTES.tmp" 2>/dev/null && mv "$ROUTES.tmp" "$ROUTES"
 }
 tick=0

@@ -1158,7 +1158,13 @@ handoff:
   uplink: ""
   northbound: ""
   southbound: ""
-  previousSwitch: ""
-  poolSubnets: []
+  controlVLAN: 0
+  collector:
+    network: ""
+    image: "quay.io/frrouting/frr@sha256:65e5967b922572c0565d968388fb06af69d7e9b3b3eea40ad7e3810687667f68"
+    speakers: []
+    receivers: []
+    localASN: 0
+    peerASN: 0
   requiredPorts: []
   edge: {}

@@ -19,6 +19,7 @@ func testProviderHandoff(t *testing.T, node string) *providerHandoff {
 	t.Setenv("FABRIC_HANDOFF_PROVIDER", "public")
 	t.Setenv("FABRIC_HANDOFF_DC_VLAN", "101")
 	t.Setenv("FABRIC_HANDOFF_TRANSIT_VLAN", "31")
+	t.Setenv("FABRIC_HANDOFF_CONTROL_VLAN", "30")
 	t.Setenv("FABRIC_HANDOFF_GATEWAYS", "gw1,gw2")
 	h, err := readProviderHandoff(node)
 	require.NoError(t, err)
@@ -28,7 +29,7 @@ func testProviderHandoff(t *testing.T, node string) *providerHandoff {
 }
 
 func TestProviderHandoffDisabled(t *testing.T) {
-	for _, key := range []string{"PROVIDER", "DC_VLAN", "TRANSIT_VLAN", "GATEWAYS"} {
+	for _, key := range []string{"PROVIDER", "DC_VLAN", "TRANSIT_VLAN", "CONTROL_VLAN", "GATEWAYS"} {
 		t.Setenv("FABRIC_HANDOFF_"+key, "")
 	}
 	h, err := readProviderHandoff("gw1")
@@ -43,6 +44,7 @@ func TestProviderHandoffDisabled(t *testing.T) {
 func TestProviderHandoffRejectsIncompleteSettings(t *testing.T) {
 	testProviderHandoff(t, "gw1")
 	for _, tc := range [][2]string{
+		{"CONTROL_VLAN", "31"}, {"CONTROL_VLAN", "101"}, {"CONTROL_VLAN", ""},
 		{"PROVIDER", ""}, {"GATEWAYS", ""}, {"GATEWAYS", "gw1,,gw2"},
 		{"TRANSIT_VLAN", "101"}, {"TRANSIT_VLAN", "0"}, {"DC_VLAN", "4095"},
 		{"DC_VLAN", "12,31"}, {"DC_VLAN", "031"}, {"DC_VLAN", "-3"},
@@ -57,7 +59,7 @@ func TestProviderHandoffRejectsIncompleteSettings(t *testing.T) {
 
 func TestProviderHandoffTrunks(t *testing.T) {
 	h := testProviderHandoff(t, "gw2")
-	for _, tags := range [][]string{{"0", "20", "30"}, {"0", "20", "30", "31", "101"}} {
+	for _, tags := range [][]string{{"0", "20"}, {"0", "20", "30"}, {"0", "20", "30", "31", "101"}} {
 		p := h.trunks(tags)
 		guard := []string{"--", "set", "Port", "br-public", "vlan_mode=trunk", "tag=[]", "trunks=0,20,30",
 			"--", "set", "Bridge", "br-public", "flood_vlans=31"}
@@ -67,7 +69,7 @@ func TestProviderHandoffTrunks(t *testing.T) {
 			"vlan_mode=trunk", "tag=[]", "external_ids:fabric-handoff-dc=101"}, guard...), p.addPort("br-public", "bond0"))
 	}
 	compute := testProviderHandoff(t, "gw22")
-	p := compute.trunks([]string{"31", "101"})
+	p := compute.trunks([]string{"30", "31", "101"})
 	require.Equal(t, []string{"0"}, p.local)
 	require.Equal(t, []string{"0"}, p.physical)
 	cmd := strings.Join(p.addPort("br-public", "bond0"), " ")

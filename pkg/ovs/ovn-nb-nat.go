@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 
 	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -12,7 +13,6 @@ import (
 	"k8s.io/utils/set"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
-	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	ovsclient "github.com/cloudyfolks-io/fabric/pkg/ovsdb/client"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
@@ -66,6 +66,20 @@ func (c *OVNNbClient) EnsureNatGatewayPort(lrName, natType, externalIP, logicalI
 	return nil
 }
 
+// A stateless distributed floating IP must become stateful on the
+// handoff carrier. Leave all other ports and disabled installations alone.
+func (c *OVNNbClient) handoffStateless(lrName string, gatewayPort *string, options map[string]string) (bool, error) {
+	transit := os.Getenv("FABRIC_HANDOFF_TRANSIT_SWITCH")
+	if transit == "" || gatewayPort == nil || *gatewayPort == "" || options["stateless"] != "true" {
+		return false, nil
+	}
+	port, err := c.GetLogicalRouterPort(lrName+"-"+transit, true)
+	if err != nil {
+		return false, err
+	}
+	return port != nil && port.UUID == *gatewayPort, nil
+}
+
 // EnsureNatCentralized clears the logical port and the external MAC of a dnat_and_snat rule, so the
 // gateway chassis of the router does the NAT instead of the chassis of the logical port. A missing
 // rule is left alone.
@@ -75,15 +89,21 @@ func (c *OVNNbClient) EnsureNatCentralized(lrName, externalIP, logicalIP string)
 		klog.Error(err)
 		return err
 	}
-	_, handoff := route.For(lrName)
-	if nat == nil || (nat.LogicalPort == nil && nat.ExternalMAC == nil && (!handoff || nat.Options["stateless"] != "true")) {
+	if nat == nil {
+		return nil
+	}
+	handoff, err := c.handoffStateless(lrName, nat.GatewayPort, nat.Options)
+	if err != nil {
+		return err
+	}
+	if nat.LogicalPort == nil && nat.ExternalMAC == nil && !handoff {
 		return nil
 	}
 
 	nat.LogicalPort = nil
 	nat.ExternalMAC = nil
 	fields := []any{&nat.LogicalPort, &nat.ExternalMAC}
-	if handoff && nat.Options["stateless"] == "true" {
+	if handoff {
 		nat.Options = maps.Clone(nat.Options)
 		delete(nat.Options, "stateless")
 		fields = append(fields, &nat.Options)
@@ -109,6 +129,15 @@ func (c *OVNNbClient) addOrUpdateDnatAndSnat(lrName, externalIP, logicalIP, logi
 		return err
 	}
 
+	handoff, err := c.handoffStateless(lrName, &gatewayPort, options)
+	if err != nil {
+		return err
+	}
+	if handoff {
+		options = maps.Clone(options)
+		options["stateless"] = "false"
+		logicalMac, port = "", ""
+	}
 	if err := c.DeleteNat(lrName, ovnnb.NATTypeDNATAndSNAT, externalIP, ""); err != nil {
 		klog.Errorf("failed to clear prior dnat_and_snat external_ip=%s: %v", externalIP, err)
 		return err

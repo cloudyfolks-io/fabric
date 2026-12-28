@@ -156,6 +156,15 @@ spec:
             - /bin/sh
             - -c
             - /usr/lib/frr/docker-start & exec sh /etc/frr/fabric-reload.sh
+          {{- if .Values.handoff.enabled }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: FABRIC_HANDOFF_GATEWAYS
+              value: {{ join "," .Values.handoff.gateways | quote }}
+          {{- end }}
           securityContext:
             capabilities:
               add:
@@ -188,6 +197,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            {{- if .Values.handoff.enabled }}
+            - name: FABRIC_HANDOFF_GATEWAYS
+              value: {{ join "," .Values.handoff.gateways | quote }}
+            - name: FABRIC_HANDOFF_SPEAKERS
+              value: {{ join "," .Values.handoff.collector.speakers | quote }}
+            - name: FABRIC_HANDOFF_RECEIVERS
+              value: {{ join "," .Values.handoff.collector.receivers | quote }}
+            {{- end }}
           securityContext:
             capabilities:
               add:

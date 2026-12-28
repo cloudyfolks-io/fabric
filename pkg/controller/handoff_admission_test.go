@@ -17,24 +17,27 @@ func handoffAdmissionFixture(t *testing.T) (*Controller, *fabricv1.Subnet) {
 	t.Setenv("FABRIC_HANDOFF_TRANSIT_SWITCH", "transit")
 	t.Setenv("FABRIC_HANDOFF_DC_SWITCH", "carrier")
 	t.Setenv("FABRIC_HANDOFF_EDGE_ROUTER", "outside")
-	t.Setenv("FABRIC_HANDOFF_TRANSIT_VLAN", "31")
+	t.Setenv("FABRIC_HANDOFF_TRANSIT_VLAN", "30")
+	t.Setenv("FABRIC_HANDOFF_CONTROL_VLAN", "31")
 	t.Setenv("FABRIC_HANDOFF_DC_VLAN", "101")
-	t.Setenv("FABRIC_HANDOFF_ROUTERS", "vpc-a,vpc-b")
+	t.Setenv("FABRIC_HANDOFF_NEXT_HOP", "100.65.0.1")
 	s := &fabricv1.Subnet{
 		ObjectMeta: metav1.ObjectMeta{Name: "transit"},
 		Spec: fabricv1.SubnetSpec{
-			Provider: util.OvnProvider, Vpc: util.DefaultVpc, Vlan: "inside", CIDRBlock: "100.70.0.0/16", Gateway: "100.70.0.1",
+			Provider: util.OvnProvider, Vpc: util.DefaultVpc, Vlan: "inside", CIDRBlock: "100.65.0.0/16", Gateway: "100.65.0.1",
 		},
 	}
 	f, err := newFakeControllerWithOptions(t, &FakeControllerOptions{
+		Vpcs:    []*fabricv1.Vpc{handoffVPC(), {ObjectMeta: metav1.ObjectMeta{Name: "ordinary"}}},
 		Subnets: []*fabricv1.Subnet{s, {ObjectMeta: metav1.ObjectMeta{Name: "workload"}}},
 		Vlans: []*fabricv1.Vlan{
-			{ObjectMeta: metav1.ObjectMeta{Name: "inside"}, Spec: fabricv1.VlanSpec{ID: 31, Provider: "public"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "inside"}, Spec: fabricv1.VlanSpec{ID: 30, Provider: "public"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "control"}, Spec: fabricv1.VlanSpec{ID: 31, Provider: "public"}},
 			{ObjectMeta: metav1.ObjectMeta{Name: "dc"}, Spec: fabricv1.VlanSpec{ID: 101, Provider: "public"}},
 			{ObjectMeta: metav1.ObjectMeta{Name: "other"}, Spec: fabricv1.VlanSpec{ID: 31, Provider: "private"}},
 		},
 		ProviderNetworks: []*fabricv1.ProviderNetwork{
-			{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Status: fabricv1.ProviderNetworkStatus{Vlans: []string{"inside", "dc"}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "public"}, Status: fabricv1.ProviderNetworkStatus{Vlans: []string{"inside", "control", "dc"}}},
 			{ObjectMeta: metav1.ObjectMeta{Name: "private"}, Status: fabricv1.ProviderNetworkStatus{Vlans: []string{"other"}}},
 		},
 		Namespaces: []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{
@@ -51,15 +54,24 @@ func TestHandoffAdmissionVlanAndSubnet(t *testing.T) {
 	dc, err := c.vlansLister.Get("dc")
 	require.NoError(t, err)
 	require.ErrorContains(t, c.checkVlanConflict(dc), "reserved")
+	control, err := c.vlansLister.Get("control")
+	require.NoError(t, err)
+	require.ErrorContains(t, c.checkVlanConflict(control), "reserved")
+	operator := transit.DeepCopy()
+	operator.Spec.Provider = "transit.kube-system.fabric"
+	require.NoError(t, c.validateSubnetVlan(operator))
 
 	for _, modify := range []func(*fabricv1.Subnet){
 		func(s *fabricv1.Subnet) { s.Name = "other" },
 		func(s *fabricv1.Subnet) { s.Spec.Vlan = "other" },
 		func(s *fabricv1.Subnet) { s.Spec.Vlan = "dc" },
+		func(s *fabricv1.Subnet) { s.Name, s.Spec.Vlan = "rogue", "control" },
+		func(s *fabricv1.Subnet) { s.Spec.Provider = "tenant.default.fabric" },
+		func(s *fabricv1.Subnet) { s.Spec.Gateway = "100.65.0.2" },
 		func(s *fabricv1.Subnet) { s.Spec.U2OInterconnection = true },
 		func(s *fabricv1.Subnet) { s.Spec.LogicalGateway = true },
 		func(s *fabricv1.Subnet) { s.Spec.Namespaces = []string{"tenant"} },
-		func(s *fabricv1.Subnet) { s.Spec.Vips = []string{"100.70.0.2"} },
+		func(s *fabricv1.Subnet) { s.Spec.Vips = []string{"100.65.0.2"} },
 	} {
 		s := transit.DeepCopy()
 		modify(s)
@@ -87,6 +99,8 @@ func TestHandoffAdmissionVlanAndSubnet(t *testing.T) {
 func TestHandoffAdmissionPorts(t *testing.T) {
 	c, transit := handoffAdmissionFixture(t)
 	require.NoError(t, c.checkHandoffAttachment(transit, "vpc-a"))
+	require.Error(t, c.checkHandoffAttachment(transit, "ordinary"))
+	require.Error(t, c.checkHandoffAttachment(transit, util.DefaultVpc))
 	require.Error(t, c.handleAddVpcExternalSubnet("vpc", "transit"))
 	require.Error(t, c.handleAddVpcExternalSubnet("vpc-a-2", "transit"))
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test"}}
@@ -100,11 +114,29 @@ func TestHandoffAdmissionPorts(t *testing.T) {
 	require.Equal(t, "workload", candidates[0].Subnet.Name)
 
 	h := handoffPolicy()
-	vpc := &fabricv1.Vpc{ObjectMeta: metav1.ObjectMeta{Name: "vpc-a"}}
-	vpc.Spec.ExtraExternalSubnets = []string{"transit"}
+	vpc := handoffVPC()
 	require.NoError(t, h.checkVpc(vpc))
+	vpc.Name = "another-vpc"
+	require.NoError(t, h.checkVpc(vpc))
+	for _, mutate := range []func(*fabricv1.VpcSpec){
+		func(s *fabricv1.VpcSpec) { s.DynamicRouting = nil },
+		func(s *fabricv1.VpcSpec) { s.DynamicRouting.ExternalSubnet = "services" },
+		func(s *fabricv1.VpcSpec) { s.DynamicRouting.LocalOnly = false },
+		func(s *fabricv1.VpcSpec) { s.DynamicRouting.MaintainVrf = true },
+		func(s *fabricv1.VpcSpec) {
+			s.DynamicRouting.Redistribute = []fabricv1.RedistributeType{fabricv1.RedistributeConnected}
+		},
+		func(s *fabricv1.VpcSpec) { s.DynamicRouting.Redistribute = nil },
+		func(s *fabricv1.VpcSpec) { s.DynamicRouting.VrfID = 0 },
+		func(s *fabricv1.VpcSpec) { s.EnableExternal = false },
+	} {
+		copy := vpc.DeepCopy()
+		mutate(&copy.Spec)
+		require.Error(t, h.checkVpc(copy))
+	}
 	vpc.Spec.ExtraExternalSubnets = []string{"carrier"}
 	require.Error(t, h.checkVpc(vpc))
+	vpc.Spec.DynamicRouting = nil
 	vpc.Spec.ExtraExternalSubnets = nil
 	vpc.Spec.VpcPeerings = []*fabricv1.VpcPeering{{RemoteVpc: "outside"}}
 	require.Error(t, h.checkVpc(vpc))
@@ -117,8 +149,14 @@ func TestHandoffAdmissionPorts(t *testing.T) {
 func TestHandoffAdmissionUpgrade(t *testing.T) {
 	c, transit := handoffAdmissionFixture(t)
 	c.config.EnableLb = true
+	transit = transit.DeepCopy()
+	transit.Spec.Provider = "transit.kube-system.fabric"
+	transit.Spec.Vpc = ""
+	transit.Spec.EnableLb = new(true)
 	s, err := c.formatSubnet(transit)
 	require.NoError(t, err)
+	require.Equal(t, c.config.ClusterRouter, s.Spec.Vpc)
+	require.Equal(t, "transit.kube-system.fabric", s.Spec.Provider)
 	require.True(t, s.Spec.DisableGatewayCheck)
 	require.False(t, *s.Spec.EnableLb)
 	require.NoError(t, c.validateSubnetVlan(s))

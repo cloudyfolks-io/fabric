@@ -11,12 +11,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Only add a VLAN to the exact operator-labelled port and bridge just
 // inspected. A change to either port in between invalidates the transaction.
 type uplink struct {
-	nic, bridge, dc, transit string
+	nic, bridge, dc, transit, control string
 }
 
 func command(ctx context.Context, tool string, args ...string) (string, error) {
@@ -110,6 +111,9 @@ func (u uplink) parse(data string) (portState, error) {
 	if !slices.Contains(physical, u.transit) || slices.Contains(local, u.transit) || slices.Contains(local, u.dc) {
 		return portState{}, errors.New("missing transit trunk or exposed host LOCAL port")
 	}
+	if !slices.Contains(physical, u.control) || !slices.Contains(local, u.control) {
+		return portState{}, errors.New("missing BGP control VLAN")
+	}
 	for _, v := range physical {
 		if v != u.dc && v != u.transit && !slices.Contains(local, v) {
 			return portState{}, errors.New("unexpected physical trunk")
@@ -122,103 +126,108 @@ func (u uplink) parse(data string) (portState, error) {
 	return portState{chassis: lines[1], tagged: slices.Contains(physical, u.dc), guard: guard}, nil
 }
 
-// Check the edge and all required VPC redirect bindings in one SB snapshot.
-// A port may reside on a different gateway, but must have a healthy tunnel
-// to this chassis. Count a majority of reachable candidates, never a lone
-// partition which still happens to have old flows.
-func (c Config) eligible(ctx context.Context, sb, local string) error {
-	if !slices.Contains(c.Edge.Chassis, local) {
-		return errors.New("unlisted gateway chassis")
+func southbound(ctx context.Context, db string, args ...string) (string, error) {
+	base := []string{"--db=" + db, "--timeout=2"}
+	if strings.HasPrefix(db, "ssl:") {
+		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
 	}
-	ports := []string{c.Edge.Name + "-dc"}
-	for _, b := range c.Edge.Bindings {
-		if !slices.Contains(ports, b.Port) {
-			ports = append(ports, b.Port)
+	return command(ctx, "ovn-sbctl", append(base, args...)...)
+}
+
+// Wait for the local controller's flows, including on promotion after a
+// previous owner's transaction timed out. A dead standby cannot block us.
+func applied(ctx context.Context, db, local string, seq int64) error {
+	if seq <= 0 {
+		return errors.New("missing OVN synchronization barrier")
+	}
+	for {
+		raw, err := southbound(ctx, db, "--bare", "--columns=nb_cfg", "find", "Chassis_Private", "name="+strconv.Quote(local))
+		if err != nil {
+			return err
+		}
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid local chassis acknowledgement: %w", err)
+		}
+		if n >= seq {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("local OVN controller at %d, want %d: %w", n, seq, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	ports = append(ports, c.RequiredPorts...)
-	args := []string{"--db=" + sb, "--timeout=2"}
-	if strings.HasPrefix(sb, "ssl:") {
-		args = append(args, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
-	}
-	base := slices.Clone(args)
-	args = append(args, "--format=json")
-	for _, ch := range c.Edge.Chassis {
-		args = append(args, "--", "--columns=_uuid", "find", "Chassis", "name="+strconv.Quote(ch))
-	}
-	for _, p := range ports {
-		args = append(args, "--", "--columns=chassis", "find", "Port_Binding", "type=chassisredirect", "logical_port="+strconv.Quote("cr-"+p))
-	}
-	data, err := command(ctx, "ovn-sbctl", args...)
+}
+
+// Use one SB snapshot for all redirects, including the edge itself. A
+// missing or unreachable tenant port revokes just that port's publications.
+func (c Config) eligible(ctx context.Context, sb, local string) (map[string]string, error) {
+	data, err := southbound(ctx, sb, "--format=json",
+		"--columns=name,_uuid", "list", "Chassis",
+		"--", "--columns=logical_port,chassis", "find", "Port_Binding", "type=chassisredirect",
+		"--", "--columns=chassis_name,ip", "find", "Encap", "type=geneve")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	owner, bound, err := c.bindings(data, ports)
+	d := json.NewDecoder(strings.NewReader(data))
+	ids, err := references(d, "name", "_uuid")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if owner[bound[0]] != local {
-		return errStandby
-	}
-	peers, err := command(ctx, "ovn-sbctl", append(base, "--format=json", "--columns=chassis_name,ip", "find", "Encap", "type=geneve")...)
+	ports, err := references(d, "logical_port", "chassis")
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if ids[local] == "" {
+		return nil, errStandby
+	}
+	var peers struct{ Data [][2]string }
+	if err = d.Decode(&peers); err != nil {
+		return nil, err
+	}
+	if _, err = d.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing southbound data")
 	}
 	links, err := ovs(ctx, "--format=json", "--columns=options,bfd_status", "find", "Interface", "type=geneve")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.connected(local, owner, bound, peers, links)
+	return c.reachable(local, ids, ports, peers.Data, links)
 }
 
-// A departed standby may have no Chassis row. It cannot count toward
-// quorum even if a stale Geneve tunnel still reports forwarding.
-func (c Config) bindings(data string, ports []string) (map[string]string, []string, error) {
-	d := json.NewDecoder(strings.NewReader(data))
-	next := func(column string) (string, error) {
-		var table struct {
-			Headings []string
-			Data     [][][2]string
-		}
-		if err := d.Decode(&table); err != nil {
-			return "", err
-		}
-		if len(table.Headings) != 1 || table.Headings[0] != column {
-			return "", errors.New("unexpected southbound columns")
-		}
-		if len(table.Data) == 0 {
-			return "", nil
-		}
-		if len(table.Data) != 1 || len(table.Data[0]) != 1 || table.Data[0][0][0] != "uuid" || table.Data[0][0][1] == "" {
-			return "", errors.New("invalid or ambiguous southbound row")
-		}
-		return table.Data[0][0][1], nil
+// Decode a named UUID or an empty optional reference from OVSDB JSON.
+func references(d *json.Decoder, key, column string) (map[string]string, error) {
+	var table struct {
+		Headings []string
+		Data     [][]json.RawMessage
 	}
-	owner := map[string]string{}
-	for _, ch := range c.Edge.Chassis {
-		id, err := next("_uuid")
-		if err != nil {
-			return nil, nil, err
-		}
-		if id != "" {
-			if owner[id] != "" {
-				return nil, nil, errors.New("duplicate chassis UUID")
-			}
-			owner[id] = ch
-		}
+	if err := d.Decode(&table); err != nil {
+		return nil, err
 	}
-	bound := make([]string, len(ports))
-	for i, p := range ports {
-		id, err := next("chassis")
-		if err != nil || owner[id] == "" {
-			return nil, nil, fmt.Errorf("missing or ambiguous gateway binding for %s", p)
+	if !slices.Equal(table.Headings, []string{key, column}) {
+		return nil, errors.New("unexpected southbound columns")
+	}
+	out := make(map[string]string, len(table.Data))
+	for _, row := range table.Data {
+		var name, kind, id string
+		var ref []json.RawMessage
+		if len(row) != 2 || json.Unmarshal(row[0], &name) != nil || name == "" || json.Unmarshal(row[1], &ref) != nil || len(ref) != 2 || json.Unmarshal(ref[0], &kind) != nil {
+			return nil, errors.New("invalid southbound reference")
 		}
-		bound[i] = id
+		if _, ok := out[name]; ok {
+			return nil, fmt.Errorf("duplicate southbound reference for %q", name)
+		}
+		if kind == "set" && string(ref[1]) == "[]" && column == "chassis" {
+			out[name] = ""
+			continue
+		}
+		if kind != "uuid" || json.Unmarshal(ref[1], &id) != nil || id == "" {
+			return nil, fmt.Errorf("invalid southbound UUID for %q", name)
+		}
+		out[name] = id
 	}
-	if _, err := d.Token(); !errors.Is(err, io.EOF) {
-		return nil, nil, errors.New("trailing southbound data")
-	}
-	return owner, bound, nil
+	return out, nil
 }
 
 // OVSDB encodes string maps as ["map", [[key, value], ...]].
@@ -237,40 +246,52 @@ func (m *stringMap) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-func (c Config) connected(local string, owner map[string]string, bound []string, peers, links string) error {
-	var encap struct{ Data [][2]string }
+// An absent standby cannot count towards quorum, even if a stale
+// Geneve tunnel still reports a forwarding BFD session.
+func (c Config) reachable(local string, ids, ports map[string]string, peers [][2]string, links string) (map[string]string, error) {
 	var tunnels struct{ Data [][2]stringMap }
-	if err := json.Unmarshal([]byte(peers), &encap); err != nil {
-		return err
-	}
 	if err := json.Unmarshal([]byte(links), &tunnels); err != nil {
-		return err
+		return nil, err
 	}
 	byIP := map[string]string{}
-	for _, p := range encap.Data {
+	for _, p := range peers {
 		if byIP[p[1]] != "" && byIP[p[1]] != p[0] {
-			return errors.New("ambiguous Geneve endpoint")
+			return nil, errors.New("ambiguous Geneve endpoint")
 		}
 		byIP[p[1]] = p[0]
 	}
-	up := map[string]bool{local: true}
-	present := make(map[string]bool, len(owner))
-	for _, ch := range owner {
-		present[ch] = true
+	present := map[string]string{}
+	for _, ch := range c.Edge.Chassis {
+		if id := ids[ch]; id != "" {
+			if present[id] != "" {
+				return nil, errors.New("duplicate chassis UUID")
+			}
+			present[id] = ch
+		}
 	}
+	if present[ids[local]] != local {
+		return nil, errStandby
+	}
+	up := map[string]string{ids[local]: local}
 	for _, t := range tunnels.Data {
 		ch := byIP[t[0]["remote_ip"]]
-		if present[ch] && t[1]["forwarding"] == "true" && t[1]["state"] == "up" {
-			up[ch] = true
+		if ch != "" && present[ids[ch]] == ch && t[1]["forwarding"] == "true" && t[1]["state"] == "up" {
+			up[ids[ch]] = ch
 		}
 	}
 	if len(up)*2 <= len(c.Edge.Chassis) {
-		return errors.New("no BFD majority for handoff")
+		return nil, errors.New("no BFD majority for handoff")
 	}
-	for _, id := range bound {
-		if !up[owner[id]] {
-			return errors.New("missing or unreachable gateway binding")
+	owners := make(map[string]string)
+	for name, id := range ports {
+		if port, ok := strings.CutPrefix(name, "cr-"); ok && up[id] != "" {
+			owners[port] = up[id]
 		}
 	}
-	return nil
+	for _, port := range c.RequiredPorts {
+		if owners[port] == "" {
+			return nil, fmt.Errorf("missing or unreachable required gateway binding for %s", port)
+		}
+	}
+	return owners, nil
 }

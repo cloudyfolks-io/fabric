@@ -40,10 +40,31 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: handoff requires kernel OVS without hardware offload
+  - it: rejects encrypted endpoints without a TLS volume
+    values: [values/handoff.yaml]
+    set:
+      networking.enableSsl: false
+    asserts:
+      - failedTemplate:
+          errorMessage: handoff OVN endpoints must match networking.enableSsl
   - it: rejects overlapping VLANs
     values: [values/handoff.yaml]
     set:
       handoff.edge.dcVLAN: 31
     asserts:
       - failedTemplate:
-          errorMessage: handoff requires explicit bindings, disjoint switches and VLANs
+          errorMessage: handoff requires public pools and distinct transit, DC and control VLANs
+  - it: rejects a static plan before deployment
+    values: [values/handoff.yaml]
+    set:
+      handoff.edge.bindings: []
+    asserts:
+      - failedTemplate:
+          errorMessage: handoff learns dynamic routes and rejects static migration settings
+  - it: rejects a duplicated collector address
+    values: [values/handoff.yaml]
+    set:
+      handoff.collector.receivers[1]: "100.65.0.21"
+    asserts:
+      - failedTemplate:
+          errorMessage: handoff needs one distinct BGP speaker and receiver per gateway

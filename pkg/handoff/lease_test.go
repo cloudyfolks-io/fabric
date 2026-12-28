@@ -81,6 +81,67 @@ func TestExclusiveHandoff(t *testing.T) {
 	expect(t, next, 0)
 }
 
+func TestWriterTenure(t *testing.T) {
+	m := newLease()
+	c := m.candidate("same")
+	expect(t, c, 0)
+	m.now += reservation
+	expect(t, c, m.now+permit)
+	first := c.writer
+	m.now += time.Second
+	expect(t, c, m.now+permit)
+	if first == "" || c.writer != first {
+		t.Fatal("writer must be stable during renewal")
+	}
+	m.now += permit
+	expect(t, c, m.now+permit)
+	if c.writer == first {
+		t.Fatal("reused writer after permit expiry")
+	}
+	last := c.writer
+	m.row.UID = "replaced"
+	expect(t, c, 0)
+	m.now += reservation
+	expect(t, c, m.now+permit)
+	if c.writer == last {
+		t.Fatal("reused writer after lease replacement")
+	}
+}
+
+func TestHealthyStandbyPromotion(t *testing.T) {
+	m := newLease()
+	current, standby := m.candidate("bound"), m.candidate("backup")
+	expect(t, current, 0)
+	if !errors.Is(standby.standbyReady(t.Context(), 1), errStandby) {
+		t.Fatal("standby contended immediately")
+	}
+	m.now += reservation
+	expect(t, current, m.now+permit)
+	if !errors.Is(standby.standbyReady(t.Context(), 1), errStandby) {
+		t.Fatal("lease write did not reset standby observation")
+	}
+	m.now += reservation + 3*time.Second - 1
+	if !errors.Is(standby.standbyReady(t.Context(), 1), errStandby) {
+		t.Fatal("did not give the bound chassis priority")
+	}
+	m.now++
+	if err := standby.standbyReady(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	// Recovery between eligibility and the CAS prevents promotion.
+	expect(t, current, m.now+permit)
+	expect(t, standby, 0)
+	m.now += reservation + 3*time.Second
+	if err := standby.standbyReady(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, standby, m.now+permit)
+	expect(t, current, 0)
+	if !errors.Is(standby.standbyReady(t.Context(), 1), errStandby) {
+		t.Fatal("promotion permitted another write before binding moved")
+	}
+}
+
 func TestDelayedAndUncertainGrants(t *testing.T) {
 	for _, mode := range []string{"delayed", "lost", "conflict", "deleted", "unchanged"} {
 		t.Run(mode, func(t *testing.T) {
