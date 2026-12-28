@@ -96,6 +96,9 @@ func (c *Controller) enqueueDelVpc(obj any) {
 }
 
 func (c *Controller) handleDelVpc(vpc *fabricv1.Vpc) error {
+	if h := handoffPolicy(); h.ownsRouter(vpc.Name) || h.ownsRouter(vpc.Status.Router) {
+		return fmt.Errorf("refusing to delete handoff router %s", h.edge)
+	}
 	c.vpcKeyMutex.LockKey(vpc.Name)
 	defer func() { _ = c.vpcKeyMutex.UnlockKey(vpc.Name) }()
 	klog.Infof("handle delete vpc %s", vpc.Name)
@@ -260,6 +263,9 @@ func (c *Controller) handleAddOrUpdateVpc(key string) error {
 		return err
 	}
 
+	if err := handoffPolicy().checkVpc(cachedVpc); err != nil {
+		return err
+	}
 	vpc, err := c.formatVpc(cachedVpc.DeepCopy())
 	if err != nil {
 		klog.Errorf("failed to format vpc %s: %v", key, err)
@@ -1495,6 +1501,9 @@ func (c *Controller) handleAddVpcExternalSubnet(key, subnet string) error {
 	cachedSubnet, err := c.subnetsLister.Get(subnet)
 	if err != nil {
 		klog.Error(err)
+		return err
+	}
+	if err := c.checkHandoffAttachment(cachedSubnet, key); err != nil {
 		return err
 	}
 	lrpEipName := fmt.Sprintf("%s-%s", key, subnet)

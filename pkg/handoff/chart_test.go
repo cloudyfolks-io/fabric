@@ -1,0 +1,111 @@
+package handoff
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+)
+
+// Validate rendered Jobs and DaemonSets against a disposable Kubernetes API.
+// Helm lint alone does not catch invalid node field selector terms.
+func TestHandoffChart(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("requires local Kubernetes binaries")
+	}
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("requires Helm")
+	}
+	env := &envtest.Environment{UseExistingCluster: new(false)}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	api, err := client.New(cfg, client.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const chart = "../../charts/fabric"
+	for _, phase := range []string{"prepare", "active", "closed", "remove"} {
+		t.Run(phase, func(t *testing.T) {
+			raw, err := exec.CommandContext(t.Context(), "helm", "template", "fabric", chart, "-f", chart+"/tests/values/handoff.yaml", "--set", "namespace=default", "--set", "handoff.phase="+phase, "--set", "global.registry.imagePullSecrets[0]=example", "--show-only", "templates/handoff/handoff.yaml").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+			var config, generation string
+			for {
+				obj := &unstructured.Unstructured{}
+				if err := reader.Decode(obj); errors.Is(err, io.EOF) {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if obj.GetKind() == "" {
+					continue
+				}
+				if err := api.Create(t.Context(), obj, client.DryRunAll); err != nil {
+					t.Fatalf("%s: %v", obj.GetKind(), err)
+				}
+				switch obj.GetKind() {
+				case "ConfigMap":
+					config, _, err = unstructured.NestedString(obj.Object, "data", "config.json")
+				case "Lease":
+					generation = obj.GetAnnotations()[generationKey]
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			plan, err := readConfig([]byte(config))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Northbound != "ssl:192.0.2.90:6641" || plan.Southbound != "ssl:192.0.2.90:6642" ||
+				!slices.Equal(plan.Gateways, []string{"worker-a", "worker-b", "worker-c"}) {
+				t.Fatal("endpoints and selected nodes must be in the immutable configuration")
+			}
+			for _, bad := range []string{
+				config + "{}",
+				strings.Replace(config, "worker-b", "worker-a", 1),
+				strings.Replace(config, "northbound", "unknown", 1),
+			} {
+				if _, err := readConfig([]byte(bad)); err == nil {
+					t.Fatal("accepted invalid handoff configuration")
+				}
+			}
+			path := t.TempDir() + "/config.json"
+			if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, test := range []struct{ node, nb, sb string }{
+				{"worker-a", "old", plan.Southbound},
+				{"worker-a", plan.Northbound, "old"},
+				{"removed", plan.Northbound, plan.Southbound},
+			} {
+				t.Setenv("NODE_NAME", test.node)
+				if err := Run(t.Context(), "run", path, "default", test.nb, test.sb); err == nil || !strings.Contains(err.Error(), "approved plan") {
+					t.Fatalf("unexpected result for stale pod %v: %v", test, err)
+				}
+			}
+			if generation != fmt.Sprintf("%s-%s", phase, digest([]byte(config))) {
+				t.Fatalf("generation mismatch %s", generation)
+			}
+		})
+	}
+}

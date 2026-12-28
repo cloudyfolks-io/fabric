@@ -97,7 +97,9 @@ func (c *Controller) gcLogicalSwitch() error {
 		return err
 	}
 
-	lss, err := c.OVNNbClient.ListLogicalSwitchNames(false, nil)
+	lss, err := c.OVNNbClient.ListLogicalSwitchNames(false, func(ls *ovnnb.LogicalSwitch) bool {
+		return ls.ExternalIDs["fabric_handoff"] == ""
+	})
 	if err != nil {
 		klog.Errorf("failed to list logical switch: %v", err)
 		return err
@@ -140,7 +142,9 @@ func (c *Controller) gcCustomLogicalRouter() error {
 		return err
 	}
 
-	lrs, err := c.OVNNbClient.ListLogicalRouterNames(false, nil)
+	lrs, err := c.OVNNbClient.ListLogicalRouterNames(false, func(lr *ovnnb.LogicalRouter) bool {
+		return lr.ExternalIDs["fabric_handoff"] == ""
+	})
 	if err != nil {
 		klog.Errorf("failed to list logical router, %v", err)
 		return err

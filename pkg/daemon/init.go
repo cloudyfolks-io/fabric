@@ -107,6 +107,10 @@ func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []strin
 	}
 
 	brName := util.ExternalBridgeName(provider)
+	ports := providerTrunks{physical: trunks}
+	if c.handoff.matches(provider) {
+		ports = c.handoff.trunks(trunks)
+	}
 	if exchangeLinkName {
 		exchanged, err := c.changeProviderNicName(nic, brName)
 		if err != nil {
@@ -119,7 +123,7 @@ func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []strin
 	}
 
 	klog.V(3).Infof("configure external bridge %s", brName)
-	if err := c.configExternalBridge(provider, brName, nic, exchangeLinkName, hostVlanInterfaces); err != nil {
+	if err := c.configExternalBridge(provider, brName, nic, exchangeLinkName, hostVlanInterfaces, ports); err != nil {
 		errMsg := fmt.Errorf("failed to create and configure external bridge %s: %w", brName, err)
 		klog.Error(errMsg)
 		return 0, errMsg
@@ -132,7 +136,7 @@ func (c *Controller) ovsInitProviderNetwork(provider, nic string, trunks []strin
 	}
 
 	klog.Infof("config provider nic %s on bridge %s", nic, brName)
-	mtu, err := c.configProviderNic(nic, brName, trunks)
+	mtu, err := c.configProviderNic(nic, brName, ports)
 	if err != nil {
 		errMsg := fmt.Errorf("failed to add nic %s to external bridge %s: %w", nic, brName, err)
 		klog.Error(errMsg)

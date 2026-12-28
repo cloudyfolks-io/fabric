@@ -233,6 +233,11 @@ func (c *Controller) formatSubnet(subnet *fabricv1.Subnet) (*fabricv1.Subnet, er
 		newSubnet.Spec.EnableLb = nil
 	}
 
+	if h := handoffPolicy(); h.transit != "" && newSubnet.Name == h.transit {
+		newSubnet.Spec.EnableLb = new(false)
+		newSubnet.Spec.DisableGatewayCheck = true
+	}
+
 	if newSubnet.Spec.U2OInterconnectionIP != "" && !newSubnet.Spec.U2OInterconnection {
 		newSubnet.Spec.U2OInterconnectionIP = ""
 	}
@@ -258,7 +263,7 @@ var errVlanNotReady = errors.New("vlan not ready")
 
 func (c *Controller) validateSubnetVlan(subnet *fabricv1.Subnet) error {
 	if subnet.Spec.Vlan == "" {
-		return nil
+		return c.checkHandoffSubnet(subnet, nil)
 	}
 
 	vlan, err := c.vlansLister.Get(subnet.Spec.Vlan)
@@ -276,6 +281,9 @@ func (c *Controller) validateSubnetVlan(subnet *fabricv1.Subnet) error {
 
 	if vlan.Spec.Provider == "" {
 		return fmt.Errorf("vlan %s provider not yet set, deferring subnet %s: %w", vlan.Name, subnet.Name, errVlanNotReady)
+	}
+	if err := c.checkHandoffSubnet(subnet, vlan); err != nil {
+		return err
 	}
 	pn, err := c.providerNetworksLister.Get(vlan.Spec.Provider)
 	if err != nil {
@@ -867,6 +875,13 @@ func (c *Controller) handleAddOrUpdateSubnet(key string) error {
 		return err
 	}
 
+	// The handoff owns the transit ACLs. The generic reset would delete
+	// the source and destination bindings on every Subnet reconciliation.
+	if h := handoffPolicy(); h.transit != "" && subnet.Name == h.transit {
+		c.updateVpcStatusQueue.Add(subnet.Spec.Vpc)
+		return c.patchSubnetStatus(subnet, "SetTransitSwitchSuccess", "")
+	}
+
 	if subnet.Spec.Private {
 		if privErr := c.OVNNbClient.SetLogicalSwitchPrivate(subnet.Name, subnet.Spec.CIDRBlock, c.config.NodeSwitchCIDR, subnet.Spec.AllowSubnets); privErr != nil {
 			klog.Error(privErr)
@@ -938,6 +953,9 @@ func (c *Controller) reconcileSubnetLogicalSwitch(subnet *fabricv1.Subnet, vpc *
 }
 
 func (c *Controller) handleDeleteLogicalSwitch(key string) (err error) {
+	if handoffPolicy().switchReserved(key) {
+		return fmt.Errorf("refusing to delete reserved handoff switch %s", key)
+	}
 	c.ipam.DeleteSubnet(key)
 
 	exist, err := c.OVNNbClient.LogicalSwitchExists(key)
@@ -1097,6 +1115,9 @@ func (c *Controller) updateVlanStatusForSubnetDeletion(vlan *fabricv1.Vlan, subn
 }
 
 func (c *Controller) reconcileSubnet(subnet *fabricv1.Subnet) error {
+	if h := handoffPolicy(); h.transit != "" && subnet.Name == h.transit {
+		return c.reconcileVlan(subnet)
+	}
 	if err := c.reconcileNamespaces(subnet); err != nil {
 		klog.Errorf("reconcile namespaces for subnet %s failed, %v", subnet.Name, err)
 		return err
@@ -1921,6 +1942,9 @@ func (c *Controller) reconcileVlan(subnet *fabricv1.Subnet) error {
 		return err
 	}
 
+	if err := c.checkHandoffSubnet(subnet, vlan); err != nil {
+		return err
+	}
 	localnetPort := ovs.GetLocalnetName(subnet.Name)
 	if err := c.OVNNbClient.CreateLocalnetLogicalSwitchPort(subnet.Name, localnetPort, vlan.Spec.Provider, subnet.Spec.CIDRBlock, vlan.Spec.ID); err != nil {
 		klog.Errorf("create localnet port for subnet %s: %v", subnet.Name, err)

@@ -51,6 +51,13 @@ fi
 # Start ovsdb
 ovs-ctl restart --no-ovs-vswitchd --system-id=random
 
+# A kernel TC fence cannot protect a DPDK uplink, even after a reboot.
+handoff_ports=$(ovs-vsctl --no-wait --data=bare --no-heading --columns=_uuid find Port 'external_ids:fabric-handoff-dc!=""')
+if [[ -n "$handoff_ports" ]]; then
+    echo "refusing DPDK startup with a gateway handoff configured" >&2
+    exit 1
+fi
+
 # Restrict the number of pthreads ovs-vswitchd creates to reduce the
 # amount of RSS it uses on hosts with many cores
 # https://bugzilla.redhat.com/show_bug.cgi?id=1571379

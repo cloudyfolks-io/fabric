@@ -12,6 +12,7 @@ import (
 	"k8s.io/utils/set"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	ovsclient "github.com/cloudyfolks-io/fabric/pkg/ovsdb/client"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 )
@@ -74,13 +75,20 @@ func (c *OVNNbClient) EnsureNatCentralized(lrName, externalIP, logicalIP string)
 		klog.Error(err)
 		return err
 	}
-	if nat == nil || (nat.LogicalPort == nil && nat.ExternalMAC == nil) {
+	_, handoff := route.For(lrName)
+	if nat == nil || (nat.LogicalPort == nil && nat.ExternalMAC == nil && (!handoff || nat.Options["stateless"] != "true")) {
 		return nil
 	}
 
 	nat.LogicalPort = nil
 	nat.ExternalMAC = nil
-	if err = c.UpdateNat(nat, &nat.LogicalPort, &nat.ExternalMAC); err != nil {
+	fields := []any{&nat.LogicalPort, &nat.ExternalMAC}
+	if handoff && nat.Options["stateless"] == "true" {
+		nat.Options = maps.Clone(nat.Options)
+		delete(nat.Options, "stateless")
+		fields = append(fields, &nat.Options)
+	}
+	if err = c.UpdateNat(nat, fields...); err != nil {
 		klog.Error(err)
 		return fmt.Errorf("centralize dnat_and_snat external ip %s logical ip %s of logical router %s: %w", externalIP, logicalIP, lrName, err)
 	}

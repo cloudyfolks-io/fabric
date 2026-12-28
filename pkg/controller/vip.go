@@ -102,6 +102,9 @@ func (c *Controller) handleAddVirtualIP(key string) error {
 			return err
 		}
 	}
+	if handoffPolicy().switchReserved(cachedVip.Spec.Subnet) {
+		return fmt.Errorf("VIP %s cannot attach to handoff switch %s", key, cachedVip.Spec.Subnet)
+	}
 	if cachedVip.Status.Mac != "" {
 		// converge the virtual ports of existing Vips after a restart
 		if cachedVip.Spec.Type == "" {
@@ -343,6 +346,9 @@ func (c *Controller) reconcileSwitchLBVipPort(vip *fabricv1.Vip, extraIPs ...str
 }
 
 func (c *Controller) syncSwitchLBVipArpProxy(subnetName string, extraIPs ...string) (string, error) {
+	if handoffPolicy().switchReserved(subnetName) {
+		return "", fmt.Errorf("cannot announce a VIP on handoff switch %s", subnetName)
+	}
 	c.subnetKeyMutex.LockKey(subnetName)
 	defer func() { _ = c.subnetKeyMutex.UnlockKey(subnetName) }()
 	subnet, err := c.subnetsLister.Get(subnetName)
@@ -390,6 +396,9 @@ func (c *Controller) handleUpdateVirtualParents(key string) error {
 		}
 		klog.Error(err)
 		return err
+	}
+	if handoffPolicy().switchReserved(cachedVip.Spec.Subnet) {
+		return fmt.Errorf("VIP %s cannot attach to handoff switch %s", key, cachedVip.Spec.Subnet)
 	}
 	if cachedVip.Spec.Type == util.KubeHostVMVip {
 		klog.Infof("created host network pod vm ip %s", key)

@@ -63,7 +63,8 @@ func (c *Controller) patchSubnetStatus(subnet *fabricv1.Subnet, reason, errStr s
 		if reason == "SetPrivateLogicalSwitchSuccess" ||
 			reason == "ResetLogicalSwitchAclSuccess" ||
 			reason == "ReconcileCentralizedGatewaySuccess" ||
-			reason == "SetNonOvnSubnetSuccess" {
+			reason == "SetNonOvnSubnetSuccess" ||
+			reason == "SetTransitSwitchSuccess" {
 			subnet.Status.Ready(reason, "")
 		}
 	}

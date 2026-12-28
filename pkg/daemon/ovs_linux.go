@@ -1516,7 +1516,7 @@ func (c *Controller) transferAddrsAndRoutes(nicName, brName string, delNonExiste
 	return nic.Attrs().MTU, nil
 }
 
-func (c *Controller) configProviderNic(nicName, brName string, trunks []string) (int, error) {
+func (c *Controller) configProviderNic(nicName, brName string, ports providerTrunks) (int, error) {
 	isUserspaceDP, err := ovs.IsUserspaceDataPath()
 	if err != nil {
 		klog.Error(err)
@@ -1531,13 +1531,15 @@ func (c *Controller) configProviderNic(nicName, brName string, trunks []string) 
 			return 0, err
 		}
 
-		if _, err = ovs.Exec(ovs.MayExist, "add-port", brName, nicName,
-			"--", "set", "port", nicName, "trunks="+strings.Join(trunks, ","), "external_ids:vendor="+util.VendorTag); err != nil {
+		if _, err = ovs.Exec(ports.addPort(brName, nicName)...); err != nil {
 			klog.Errorf("failed to add %s to OVS bridge %s: %v", nicName, brName, err)
 			return 0, err
 		}
 		klog.V(3).Infof("ovs port %s has been added to bridge %s", nicName, brName)
 	} else {
+		if ports.local != nil {
+			return 0, fmt.Errorf("gateway handoff requires a kernel OVS datapath")
+		}
 		mtu = c.config.MTU
 	}
 
@@ -2302,6 +2304,9 @@ func restoreProviderVlanNetworkState(vlanLink netlink.Link, addrs []netlink.Addr
 }
 
 func (c *Controller) removeProviderVlanInterface(internalPortName string, ctx providerVlanRestoreContext, vlanID int) error {
+	if c.handoff.matches(ctx.provider) && c.handoff.reserved(vlanID) {
+		return fmt.Errorf("cannot restore reserved handoff VLAN %d to the host", vlanID)
+	}
 	klog.Infof("Cleaning up VLAN internal port %s (VLAN %d) from bridge %s", internalPortName, vlanID, ctx.bridge)
 
 	internalPort, err := netlink.LinkByName(internalPortName)

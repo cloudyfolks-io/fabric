@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	fabricv1 "github.com/cloudyfolks-io/fabric/pkg/apis/fabric/v1"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/route"
 	"github.com/cloudyfolks-io/fabric/pkg/ovsdb/ovnnb"
 	"github.com/cloudyfolks-io/fabric/pkg/util"
 )
@@ -191,7 +192,8 @@ func (c *Controller) handleAddOvnFip(key string) error {
 		return err
 	}
 
-	stateless := cachedFip.Spec.Type == fabricv1.GWDistributedType
+	_, handoff := route.For(vpcName)
+	stateless := !handoff && cachedFip.Spec.Type == fabricv1.GWDistributedType
 	options := map[string]string{"stateless": strconv.FormatBool(stateless)}
 	gatewayPort, err := c.natGatewayPort(vpcName, cachedEip.Spec.ExternalSubnet)
 	if err != nil {
@@ -687,7 +689,8 @@ func (c *Controller) fipCentralized(vpcName string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return vpc.Spec.DynamicRouting.IsEnabled(), nil
+	_, handoff := route.For(vpc.Name)
+	return handoff || vpc.Spec.DynamicRouting.IsEnabled(), nil
 }
 
 func (c *Controller) GetOvnEip(eipName string) (*fabricv1.OvnEip, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -174,6 +175,9 @@ func (c *Controller) handleAddVlan(key string) error {
 }
 
 func (c *Controller) checkVlanConflict(vlan *fabricv1.Vlan) error {
+	if h := handoffPolicy(); h.provider != "" && vlan.Spec.Provider == h.provider && strconv.Itoa(vlan.Spec.ID) == h.dcTag {
+		return fmt.Errorf("DC VLAN %d of provider %s is reserved for the gateway handoff", vlan.Spec.ID, h.provider)
+	}
 	vlans, err := c.vlansLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list vlans: %v", err)
@@ -315,6 +319,12 @@ func (c *Controller) updateProviderNetworkStatusForVlanDeletion(pn *fabricv1.Pro
 }
 
 func (c *Controller) setLocalnetTag(subnet string, vlanID int) error {
+	// A tag-only write could temporarily combine the old provider with
+	// the new VLAN. The queued Subnet reconciliation validates both and
+	// changes network_name, tag and tag_request in one transaction.
+	if h := handoffPolicy(); h.switchReserved(subnet) || h.tagReserved(vlanID) {
+		return nil
+	}
 	localnetPort := ovs.GetLocalnetName(subnet)
 	if err := c.OVNNbClient.SetLogicalSwitchPortVlanTag(localnetPort, vlanID); err != nil {
 		klog.Errorf("set localnet port %s vlan tag %d: %v", localnetPort, vlanID, err)

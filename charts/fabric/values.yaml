@@ -10,7 +10,7 @@ global:
   images:
     fabric:
       repository: fabric
-      tag: v1.2.10
+      tag: v1.2.11
 
 # -- Image configuration.
 # @section -- Global parameters
@@ -560,7 +560,7 @@ ovsOvn:
       pullPolicy: ""
     # -- DPDK image tag.
     # @section -- OVS/OVN daemons configuration
-    tag: v1.2.10
+    tag: v1.2.11
     # -- Affinity for the ovs-ovn-dpdk DaemonSet.
     # @section -- OVS/OVN daemons configuration
     affinity: {}
@@ -1146,3 +1146,19 @@ performance:
 # -- Array of extra Kubernetes manifests to deploy. Each item can use Helm (Go) templating.
 # @section -- Extra objects
 extraObjects: []
+
+# -- Operator-managed, fenced IPv4 public handoff. See docs/gateway-handoff.md.
+# @section -- Opt-in/out Features
+# @default -- "{}"
+handoff:
+  enabled: false
+  phase: closed
+  image: {}
+  gateways: []
+  uplink: ""
+  northbound: ""
+  southbound: ""
+  previousSwitch: ""
+  poolSubnets: []
+  requiredPorts: []
+  edge: {}
