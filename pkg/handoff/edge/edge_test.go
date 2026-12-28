@@ -488,26 +488,26 @@ func TestRouterVIP(t *testing.T) {
 	bindings := tenants()
 	bindings[0].LoadBalancer = true
 	s := fixture(t, c, bindings)
-	if err := c.checkBinding(s, bindings[0]); err != nil {
+	if err := c.checkBinding(s, bindings[0], nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := project(t, c, s); !slices.Contains(got, bindings[0]) {
 		t.Fatal("valid VIP absent")
 	}
 	s[router]["v1"]["load_balancer"] = []string{"a0"}
-	if err := c.checkBinding(s, bindings[0]); err == nil {
+	if err := c.checkBinding(s, bindings[0], nil); err == nil {
 		t.Fatal("VIP shared by routers")
 	}
 	delete(s[router]["v1"], "load_balancer")
 	for _, table := range []string{ls, lbGroup} {
 		s[table]["other"] = row{"load_balancer": {"a0"}}
-		if err := c.checkBinding(s, bindings[0]); err == nil {
+		if err := c.checkBinding(s, bindings[0], nil); err == nil {
 			t.Fatal("VIP shared by switch or LB group")
 		}
 		delete(s[table], "other")
 	}
 	s[lb]["a1"] = s[lb]["a0"]
-	if err := c.checkBinding(s, bindings[0]); err == nil {
+	if err := c.checkBinding(s, bindings[0], nil); err == nil {
 		t.Fatal("duplicate listener")
 	}
 	delete(s[lb], "a1")
@@ -517,7 +517,7 @@ func TestRouterVIP(t *testing.T) {
 	}
 	delete(s[lb], "a0")
 	delete(s[router]["v0"], "load_balancer")
-	if err := c.checkBinding(s, bindings[0]); err == nil {
+	if err := c.checkBinding(s, bindings[0], nil); err == nil {
 		t.Fatal("missing VIP still eligible")
 	}
 	if _, installed, err := c.inspectWithdrawal(s); err != nil || !installed {

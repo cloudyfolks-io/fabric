@@ -125,12 +125,8 @@ func (v *Snapshot) serviceConflict(speaker string) bool {
 			return true
 		}
 	}
-	// OVN accepts both a bare host and a /32. Only the two routes in
-	// the verified handoff graph can claim this exact address.
-	for _, r := range s[route] {
-		if r.one(ownerID) != c.Name && strings.TrimSuffix(r.one("ip_prefix"), "/32") == ip {
-			return true
-		}
+	if s.conflictingAddress(ip, c.Name) {
+		return true
 	}
 	for _, b := range s[lb] {
 		for key := range b {
@@ -147,21 +143,41 @@ func (v *Snapshot) serviceConflict(speaker string) bool {
 	for _, port := range s[lrp] {
 		for _, address := range port["networks"] {
 			addr, _, _ := strings.Cut(address, "/")
-			if addr == ip || v.plan.peers[port.one("name")] != "" && addr == speaker {
+			if v.plan.peers[port.one("name")] != "" && addr == speaker {
 				return true
 			}
 		}
 	}
-	for _, port := range s[lsp] {
-		if port.one(ownerID) == c.Name {
-			continue
+	return false
+}
+
+// A conflicting host route, router address or proxy could claim the same
+// public address. Only ignore records already verified as part of this edge.
+func (s snapshot) conflictingAddress(ip, edgeName string) bool {
+	for _, r := range s[route] {
+		if r.one(ownerID) != edgeName && strings.TrimSuffix(r.one("ip_prefix"), "/32") == ip {
+			return true
 		}
-		for _, address := range strings.Fields(port.one("options:arp_proxy")) {
-			if address == ip {
+	}
+	for _, port := range s[lrp] {
+		for _, address := range port["networks"] {
+			if addr, _, _ := strings.Cut(address, "/"); addr == ip {
 				return true
 			}
-			if prefix, err := netip.ParsePrefix(address); err == nil && prefix.Contains(netip.MustParseAddr(ip)) {
-				return true
+		}
+	}
+	for _, table := range []string{lsp, ordinary} {
+		for _, port := range s[table] {
+			if port.one(ownerID) == edgeName {
+				continue
+			}
+			for _, address := range strings.Fields(port.one("options:arp_proxy")) {
+				if address == ip {
+					return true
+				}
+				if prefix, err := netip.ParsePrefix(address); err == nil && prefix.Contains(netip.MustParseAddr(ip)) {
+					return true
+				}
 			}
 		}
 	}

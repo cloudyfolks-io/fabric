@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 )
 
 // Advertisement is a single unambiguous BGP path. Chassis identifies the
@@ -20,6 +22,8 @@ type Advertisement struct {
 	// Service is set only by the independent Service election verifier.
 	// Its next hop identifies a speaker, never a forwarding destination.
 	Service bool
+	// Frontend is independently read from the Service API for this round.
+	Frontend *claims.Owner
 }
 
 // Snapshot contains a consistent northbound read and its validated graph.
@@ -86,7 +90,7 @@ func (v *Snapshot) project(routes map[string]Advertisement, owners map[string]st
 		}
 		b.IP, b.LoadBalancer = ip, !natted[ip]
 		b.PortForward = natted[ip] && listeners[ip]
-		if c.validateBindings([]binding{b}) == nil && c.checkBinding(s, b) == nil {
+		if c.validateBindings([]binding{b}) == nil && c.checkBinding(s, b, ad.Frontend) == nil {
 			active = append(active, b)
 		}
 	}

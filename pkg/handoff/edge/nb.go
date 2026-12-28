@@ -37,6 +37,12 @@ type query struct {
 	table, columns, condition string
 }
 
+// Normal ports can also appear as a fully inspected listener. Keep
+// their smaller membership index separate from the complete rows.
+const ordinary = "ordinary_ports"
+
+var ordinaryPorts = query{lsp, "_uuid,tag,tag_request,parent_name,options", `type=""`}
+
 func (c Config) queries() []query {
 	const (
 		ports    = "_uuid,name,type,enabled,addresses,options,tag,tag_request,parent_name,external_ids"
@@ -47,6 +53,7 @@ func (c Config) queries() []query {
 		{ls, switches, ""},
 		{lsp, ports, "type=localnet"},
 		{lsp, ports, "type=router"},
+		ordinaryPorts,
 		{router, "_uuid,name,enabled,ports,static_routes,policies,nat,load_balancer,load_balancer_group,options,external_ids", ""},
 		{lrp, "_uuid,name,enabled,networks,mac,peer,gateway_chassis,ha_chassis_group,options,external_ids", ""},
 		{gateway, "_uuid,name,chassis_name,priority,options,external_ids", ""},
@@ -58,8 +65,8 @@ func (c Config) queries() []query {
 		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", ownerID + "=" + c.Name},
 	}
 	if c.Service != nil {
-		// Normal ports are omitted from the tenant query. Read the exact
-		// listener names even before preparation to refuse adoption.
+		// Only the ordinary port membership and options are known. Read the exact listener
+		// records even before preparation to refuse adoption.
 		for i := range c.Chassis {
 			queries = append(queries, query{lsp, ports + ",port_security,dhcpv4_options,dhcpv6_options,dynamic_addresses,ha_chassis_group", "name=" + c.Service.Port(i)})
 		}
@@ -150,8 +157,12 @@ func decode(queries []query, raw []byte) (snapshot, error) {
 		if strings.Join(table.Headings, ",") != q.columns {
 			return nil, fmt.Errorf("wrong columns for %s", q.table)
 		}
-		if out[q.table] == nil {
-			out[q.table] = map[string]row{}
+		key := q.table
+		if q == ordinaryPorts {
+			key = ordinary
+		}
+		if out[key] == nil {
+			out[key] = map[string]row{}
 		}
 		for _, data := range table.Data {
 			if len(data) != len(table.Headings) {
@@ -164,10 +175,10 @@ func decode(queries []query, raw []byte) (snapshot, error) {
 				}
 			}
 			id := item.one("_uuid")
-			if id == "" || out[q.table][id] != nil {
+			if id == "" || out[key][id] != nil {
 				return nil, fmt.Errorf("missing or duplicate UUID in %s", q.table)
 			}
-			out[q.table][id] = item
+			out[key][id] = item
 		}
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {

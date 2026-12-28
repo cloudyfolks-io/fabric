@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
@@ -42,10 +43,11 @@ type electionReader interface {
 // A request is unique to one successful Lease CAS. Each reply has a new
 // unpredictable nonce and a deadline kept only on the originating machine.
 type serviceAuthority struct {
-	reader     electionReader
-	challenge  string
-	last       signal.Election
-	drainUntil time.Duration
+	routerServices func(context.Context) map[string]*claims.Owner
+	reader         electionReader
+	challenge      string
+	last           signal.Election
+	drainUntil     time.Duration
 }
 
 type serviceReport struct {
@@ -75,7 +77,7 @@ func (c Config) authority(api *rest.Config) (*serviceAuthority, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &serviceAuthority{reader: r}, nil
+	return &serviceAuthority{reader: r, routerServices: r.RouterServices}, nil
 }
 
 func (c Config) candidate(routes map[string]edge.Advertisement) int {
@@ -392,4 +394,17 @@ func (l *listener) step(ctx context.Context) error {
 		return err
 	}
 	return l.filter.Set(l.deadline)
+}
+
+// Refresh the independent Service evidence before Sync and again before
+// Check. An unavailable or incomplete API read cannot extend a stale
+// listener. Ordinary CGNAT paths need no such permission.
+func (a *serviceAuthority) observeOwners(ctx context.Context, routes map[string]edge.Advertisement) {
+	ctx, cancel := context.WithTimeout(ctx, reportBudget)
+	defer cancel()
+	owners := a.routerServices(ctx)
+	for ip, ad := range routes {
+		ad.Frontend = owners[ip]
+		routes[ip] = ad
+	}
 }
