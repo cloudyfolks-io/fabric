@@ -53,6 +53,18 @@ func CheckExitCode(out string, codes ...int) error {
 	return fmt.Errorf("want exit code %v, got output %q", codes, out)
 }
 
+// CheckUnanswered expects that curl, run with its errors on stdout, got no answer at
+// all. Either its time ran out, or nobody told the MAC of a neighbor: an isolated Subnet
+// drops ARP between its ports, and the kernel gives up about when curl does. A refused
+// connection has reached the host, and a source without a route proves nothing.
+func CheckUnanswered(out string) error {
+	const timedOut, failedToConnect = 28, 7
+	if strings.Contains(out, "Host is unreachable") || strings.Contains(out, "No route to host") {
+		return CheckExitCode(out, timedOut, failedToConnect)
+	}
+	return CheckExitCode(out, timedOut)
+}
+
 func netReady(generation int64, s netv1.Status) bool {
 	ready := meta.FindStatusCondition(s.Conditions, netv1.ConditionReady)
 	return ready != nil && ready.Status == "True" && ready.ObservedGeneration == generation

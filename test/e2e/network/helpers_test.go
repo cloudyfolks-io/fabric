@@ -294,15 +294,16 @@ func curlFrom(from source, address string, port int, path string) string {
 const curlTimedOut = 28
 
 // noRoute expects that no connection from the source to the HTTP server at the address
-// gets an answer: curl runs and times out. The caller first makes sure that the server
-// answers somewhere else and that the source has a route to the address.
+// gets an answer: curl runs and times out, or finds no neighbor. The caller first makes
+// sure that the server answers somewhere else and that the source has a route to the
+// address.
 func noRoute(from source, address string, port int) {
 	ginkgo.GinkgoHelper()
 
 	for range 3 {
-		out, err := from(framework.ReportExitCode(curl(address, port, "hostname")))
+		out, err := from(framework.ReportExitCode(curl(address, port, "hostname") + " 2>&1"))
 		framework.ExpectNoError(err, "running curl")
-		framework.ExpectNoError(framework.CheckExitCode(out, curlTimedOut), "%s must not be reached", address)
+		framework.ExpectNoError(framework.CheckUnanswered(out), "%s must not be reached", address)
 	}
 }
 

@@ -35,3 +35,18 @@ func TestCheckExitCode(t *testing.T) {
 	require.Error(t, CheckExitCode("", 28), "no output")
 	require.Error(t, CheckExitCode("exit code 28\nmore", 28), "the code is not last")
 }
+
+func TestCheckUnanswered(t *testing.T) {
+	failed := "curl: (7) Failed to connect to 100.72.0.2 port 8080 after 13 ms: "
+	for out, ok := range map[string]bool{
+		"curl: (28) Connection timed out after 3000 milliseconds\n\nexit code 28\n": true,
+		failed + "Host is unreachable\n\nexit code 7\n":                             true,
+		failed + "No route to host\n\nexit code 7\n":                                true,
+		failed + "Connection refused\n\nexit code 7\n":                              false,
+		failed + "Network unreachable\n\nexit code 7\n":                             false,
+		"workload\nexit code 0\n":                                                   false,
+		"Host is unreachable\nexit code 0\n":                                        false,
+	} {
+		require.Equal(t, ok, CheckUnanswered(out) == nil, out)
+	}
+}
