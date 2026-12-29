@@ -1808,12 +1808,17 @@ func newCnpACLMatch(pgName, asName, protocol, direction string, rulePorts []v1al
 	return matches
 }
 
+// MigrateACLTier runs at every start and change of the leader. The gateway
+// handoff owns its ACLs, all of the first tier. It closes the DC link of the
+// region for good if another writer changes one.
 func (c *OVNNbClient) MigrateACLTier() error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
 
 	var aclList []ovnnb.ACL
-	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool { return acl.Tier == 0 }).List(ctx, &aclList); err != nil {
+	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool {
+		return acl.Tier == 0 && acl.ExternalIDs["fabric_handoff"] == ""
+	}).List(ctx, &aclList); err != nil {
 		err = fmt.Errorf("failed to list acls with tier 0: %w", err)
 		klog.Error(err)
 		return err
