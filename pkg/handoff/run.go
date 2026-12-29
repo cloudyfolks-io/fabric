@@ -269,13 +269,6 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 		round := newLaps()
 		attempt, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
 		err = c.renew(attempt, e, u, f, nb, sb, round)
-		if errors.Is(err, edge.ErrProjectionChanged) && attempt.Err() == nil {
-			// A normal withdrawal can land between the two reads. Start
-			// over under the same deadline, with no extension to the
-			// previous kernel permit until verification succeeds.
-			round.done("changed")
-			err = c.renew(attempt, e, u, f, nb, sb, round)
-		}
 		cancel()
 		round.done("end")
 		if total := round.last.Sub(round.start); total >= slowRound {
@@ -301,7 +294,10 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 		// to take over. Pre-election failures already stop all writes.
 		delay := 400 * time.Millisecond
 		if err == nil {
-			delay = max(pause, cadence-time.Since(round.start))
+			delay = pause
+			if !e.outdated {
+				delay = max(pause, cadence-time.Since(round.start))
+			}
 		}
 		if err == nil || errors.Is(err, errStandby) {
 			failures = 0
@@ -500,8 +496,12 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	if e.service != nil && !c.recheckService(round, after.election, after.routes, listeners) {
 		round = nil
 	}
+	// Tenants can change faster than any round. Such a change since the first
+	// read is for the next round, at once. The cutoff is counted from before
+	// that read, so no path outlives its withdrawal by more than one permit.
 	seq, err := snapshot.Check(after.snapshot, e.writer, after.routes, after.owners)
-	if err != nil {
+	e.outdated = errors.Is(err, edge.ErrProjectionChanged) && seq > 0
+	if err != nil && !e.outdated {
 		return fmt.Errorf("verify BGP routes: %w", err)
 	}
 	// The writer must also see the selected chassis acknowledge this

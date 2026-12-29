@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -754,9 +755,23 @@ func TestCheckRequiresTheExpectedRevision(t *testing.T) {
 		return &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: revision}
 	}
 	v := view("one")
+	changed := func(want int64, current *Snapshot, routes map[string]Advertisement) {
+		t.Helper()
+		if seq, err := v.Check(current, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || seq != want {
+			t.Fatalf("changed projection: %d %v, want %d", seq, err, want)
+		}
+	}
+	changed(0, view("one"), nil) // nothing established yet
 	if err := v.Sync(t.Context(), "", "writer", routes, owners); err != nil {
 		t.Fatalf("no-op Sync wrote: %v", err)
 	}
+	// Withdrawn since the evidence for Sync, but still the graph it left.
+	changed(7, view("one"), nil)
+	// The same revision with any other graph was not left by Sync.
+	other := view("one")
+	other.plan.bindings = other.plan.bindings[1:]
+	changed(0, other, routes)
+	changed(0, other, nil)
 	if seq, err := v.Check(view("one"), "writer", routes, owners); err != nil || seq != 7 {
 		t.Fatalf("matching revision refused: %d %v", seq, err)
 	}
