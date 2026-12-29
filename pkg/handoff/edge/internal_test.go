@@ -139,9 +139,9 @@ func TestServiceOnInternalSwitches(t *testing.T) {
 func TestOrdinaryPortIndex(t *testing.T) {
 	// The same UUID can appear in the membership index and a full Service
 	// query. The index must never replace a listener record or a router patch.
-	raw := []byte(`{"headings":["_uuid","tag","tag_request","parent_name","options"],"data":[[["uuid","listener"],["set",[]],["set",[]],["set",[]],["map",[]]]]}
- {"headings":["_uuid","name"],"data":[[["uuid","listener"],"vip"]]}`)
-	q := []query{ordinaryPorts, {lsp, "_uuid,name", "name=vip"}}
+	raw := []byte(`[{"rows":[{"_uuid":["uuid","listener"],"tag":["set",[]],"tag_request":["set",[]],"parent_name":["set",[]],"options":["map",[]]}]},
+ {"rows":[{"_uuid":["uuid","listener"],"name":"vip"}]}]`)
+	q := []query{ordinaryPorts, {lsp, "_uuid,name", where("name", "==", "vip")}}
 	s, err := decode(q, raw)
 	if err != nil || s[ordinary]["listener"] == nil || s[lsp]["listener"].one("name") != "vip" {
 		t.Fatalf("incorrect port index: %v %v", s, err)

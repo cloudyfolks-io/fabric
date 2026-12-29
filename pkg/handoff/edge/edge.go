@@ -155,7 +155,7 @@ func (c Config) Prepare(ctx context.Context, db string) error {
 	if installed && (p.writer != "prepare" || p.preferred != c.Chassis[0] || len(p.bindings) > 0 || p.service.Owner != "") {
 		// Maintenance also begins with a fresh, empty projection.
 		current := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
-		if _, err := current.apply(ctx, db, projection{writer: "prepare", revision: rand.Text(), preferred: c.Chassis[0]}); err != nil {
+		if err := current.write(ctx, db, projection{writer: "prepare", revision: rand.Text(), preferred: c.Chassis[0]}); err != nil {
 			return err
 		}
 	}
@@ -200,7 +200,7 @@ func (c Config) Snapshot(ctx context.Context, db string) (*Snapshot, error) {
 	if !installed {
 		return nil, errors.New("edge has not been prepared")
 	}
-	view := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
+	view := &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: p.revision}
 	view.serviceOwner = view.verifiedServiceOwner()
 	return view, nil
 }

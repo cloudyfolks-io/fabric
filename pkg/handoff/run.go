@@ -15,17 +15,21 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	leasev1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	coordination "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/rest"
 
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/collector"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
 )
 
 // The Lease annotation and these exact immutable inputs must agree on every
@@ -195,6 +199,30 @@ func maintain(ctx context.Context, client leaseClient, generation string, hold t
 	return nil
 }
 
+// A permit lasts three seconds from the start of its round, and the service
+// permit two from an observation inside it. Start healthy rounds a second
+// apart, so the next one has the rest of the permit to finish in.
+const (
+	cadence   = time.Second
+	pause     = 100 * time.Millisecond
+	slowRound = 1500 * time.Millisecond
+)
+
+// Where a round spent its time. A gateway closing for a slow database or
+// API server must be distinguishable from one closing for a fault.
+type laps struct {
+	start, last time.Time
+	steps       []string
+}
+
+func newLaps() *laps { now := time.Now(); return &laps{start: now, last: now} }
+
+func (l *laps) done(step string) {
+	now := time.Now()
+	l.steps = append(l.steps, fmt.Sprintf("%s %d", step, now.Sub(l.last).Milliseconds()))
+	l.last = now
+}
+
 func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	dir := os.Getenv("OVS_RUNDIR")
 	if dir == "" {
@@ -238,15 +266,22 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	failures := 0
 	for ctx.Err() == nil {
 		priorWrite := e.written
+		round := newLaps()
 		attempt, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
-		err = c.renew(attempt, e, u, f, nb, sb)
+		err = c.renew(attempt, e, u, f, nb, sb, round)
 		if errors.Is(err, edge.ErrProjectionChanged) && attempt.Err() == nil {
 			// A normal withdrawal can land between the two reads. Start
 			// over under the same deadline, with no extension to the
 			// previous kernel permit until verification succeeds.
-			err = c.renew(attempt, e, u, f, nb, sb)
+			round.done("changed")
+			err = c.renew(attempt, e, u, f, nb, sb, round)
 		}
 		cancel()
+		round.done("end")
+		if total := round.last.Sub(round.start); total >= slowRound {
+			log.Printf("slow round, %d ms: %s", total.Milliseconds(), strings.Join(round.steps, ", "))
+		}
+		e.held = err == nil
 		status := "forwarding"
 		if err != nil {
 			status = "closed: " + err.Error()
@@ -265,6 +300,9 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 		// acknowledge the flows, leave enough time for a healthy standby
 		// to take over. Pre-election failures already stop all writes.
 		delay := 400 * time.Millisecond
+		if err == nil {
+			delay = max(pause, cadence-time.Since(round.start))
+		}
 		if err == nil || errors.Is(err, errStandby) {
 			failures = 0
 		} else if e.written != "" && priorWrite != e.written {
@@ -303,23 +341,96 @@ func (c Config) advertisements(ctx context.Context, index int) (map[string]edge.
 	return routes, nil
 }
 
-func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter, nb, sb string) error {
+// Independent sources, read at the same time. Everything here is fresh from
+// after the call, regardless of the order in which the answers arrive.
+type evidence struct {
+	snapshot *edge.Snapshot
+	routes   map[string]edge.Advertisement
+	election *signal.Election
+	owners   map[string]string
+}
+
+func (c Config) gather(ctx context.Context, e *elector, nb string, index int, round *serviceRound, eligible func(context.Context) (map[string]string, error)) (*evidence, error) {
+	var ev evidence
+	var services map[string]*claims.Owner
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		if ev.snapshot, err = c.Edge.Snapshot(ctx, nb); err != nil {
+			return fmt.Errorf("edge verification: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() (err error) {
+		ev.routes, err = c.advertisements(ctx, index)
+		return err
+	})
+	if e.service != nil {
+		g.Go(func() error {
+			services = e.service.owners(ctx)
+			return nil
+		})
+	}
+	if round != nil {
+		g.Go(func() error {
+			ev.election = e.service.election(ctx)
+			return nil
+		})
+	}
+	if eligible != nil {
+		g.Go(func() (err error) {
+			ev.owners, err = eligible(ctx)
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if e.service != nil {
+		for ip, ad := range ev.routes {
+			ad.Frontend = services[ip]
+			ev.routes[ip] = ad
+		}
+	}
+	return &ev, nil
+}
+
+func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter, nb, sb string, lap *laps) error {
 	started, err := e.now()
 	if err != nil {
 		return err
 	}
-	state, err := u.state(ctx)
-	if err != nil {
-		return err
-	}
 	index := slices.Index(c.Gateways, os.Getenv("NODE_NAME"))
-	if index < 0 || state.chassis != c.Edge.Chassis[index] {
-		return errors.New("unexpected local chassis for gateway node")
+	if index < 0 {
+		return errors.New("unknown gateway node")
 	}
+	var state portState
+	var owners map[string]string
+	var first *evidence
 	listeners := make(map[string]bool)
-	owners, err := c.eligible(ctx, sb, state.chassis, listeners)
+	g, local := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		state, err = u.state(local)
+		return err
+	})
+	g.Go(func() (err error) {
+		owners, err = c.eligible(local, sb, c.Edge.Chassis[index], listeners)
+		return err
+	})
+	if e.held {
+		// The gateway that held the last permit will most likely renew it.
+		// A standby must not load the database until it may contend.
+		g.Go(func() (err error) {
+			first, err = c.gather(local, e, nb, index, nil, nil)
+			return err
+		})
+	}
+	err = g.Wait()
+	lap.done("local")
 	if err != nil {
 		return err
+	}
+	if state.chassis != c.Edge.Chassis[index] {
+		return errors.New("unexpected local chassis for gateway node")
 	}
 	standby := owners[c.Edge.Name+"-dc"] != state.chassis
 	if standby {
@@ -329,15 +440,16 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	}
 	// Take the writer revision before reserving the Lease. A suspended
 	// process must never re-read it to retry a write with an old grant.
-	snapshot, err := c.Edge.Snapshot(ctx, nb)
-	if err != nil {
-		return fmt.Errorf("edge verification: %w", err)
+	if first == nil {
+		first, err = c.gather(ctx, e, nb, index, nil, nil)
+		lap.done("read")
+		if err != nil {
+			return err
+		}
 	}
-	routes, err := c.advertisements(ctx, index)
-	if err != nil {
-		return err
-	}
+	snapshot, routes := first.snapshot, first.routes
 	cutoff, err := e.acquire(ctx)
+	lap.done("lease")
 	if err != nil {
 		return err
 	}
@@ -350,43 +462,57 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	if standby {
 		// Taking control of the election grants no forwarding rights. Wait
 		// for a fresh iteration with the DC redirect bound to this chassis.
-		if err = snapshot.Promote(ctx, nb, e.writer, state.chassis); err != nil {
+		err = snapshot.Promote(ctx, nb, e.writer, state.chassis)
+		lap.done("promote")
+		if err != nil {
 			return fmt.Errorf("promote healthy gateway: %w", err)
 		}
 		return errStandby
 	}
 	var round *serviceRound
 	if e.service != nil {
-		e.service.observeOwners(ctx, routes)
 		round = c.selectService(ctx, e, routes, listeners)
+		lap.done("service")
 	}
-	if _, err = snapshot.Sync(ctx, nb, e.writer, routes, owners); err != nil {
+	err = snapshot.Sync(ctx, nb, e.writer, routes, owners)
+	lap.done("write")
+	if err != nil {
 		return fmt.Errorf("synchronize BGP routes: %w", err)
 	}
 	// NAT updates, withdrawals and redirect failover are independent of
-	// our writer lock. Recheck all three sources before extending the gate.
-	owners, err = c.eligible(ctx, sb, state.chassis, listeners)
+	// our writer lock. Recheck all sources before extending the gate. None
+	// of these reads may start before Sync has returned.
+	after, err := c.gather(ctx, e, nb, index, round, func(ctx context.Context) (map[string]string, error) {
+		return c.eligible(ctx, sb, state.chassis, listeners)
+	})
+	lap.done("reread")
 	if err != nil {
 		return err
 	}
-	if owners[c.Edge.Name+"-dc"] != state.chassis {
+	if after.owners[c.Edge.Name+"-dc"] != state.chassis {
 		return errStandby
 	}
-	routes, err = c.advertisements(ctx, index)
-	if err != nil {
-		return err
+	if e.service != nil && !c.recheckService(round, after.election, after.routes, listeners) {
+		round = nil
 	}
-	if e.service != nil {
-		if !c.recheckService(ctx, e, round, routes, listeners) {
-			round = nil
-		}
-		e.service.observeOwners(ctx, routes)
-	}
-	seq, err := snapshot.Check(ctx, nb, e.writer, routes, owners)
+	seq, err := snapshot.Check(after.snapshot, e.writer, after.routes, after.owners)
 	if err != nil {
 		return fmt.Errorf("verify BGP routes: %w", err)
 	}
-	if err = applied(ctx, sb, state.chassis, seq); err != nil {
+	// The writer must also see the selected chassis acknowledge this
+	// exact projection. Its own local controller is insufficient.
+	var remote chan error
+	if round != nil && snapshot.ServiceOwner() == c.Edge.Chassis[round.Index] && c.Edge.Chassis[round.Index] != state.chassis {
+		remote = make(chan error, 1)
+		go func() {
+			check, cancel := context.WithTimeout(ctx, reportBudget)
+			defer cancel()
+			remote <- applied(check, sb, c.Edge.Chassis[round.Index], seq)
+		}()
+	}
+	err = applied(ctx, sb, state.chassis, seq)
+	lap.done("flows")
+	if err != nil {
 		return err
 	}
 	if err = before(e.now, cutoff); err != nil {
@@ -404,11 +530,12 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 		}
 	}
 	if round != nil && snapshot.ServiceOwner() == c.Edge.Chassis[round.Index] {
-		// The writer must also see the selected chassis acknowledge this
-		// exact projection. Its own local controller is insufficient.
-		check, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		defer cancel()
-		if err = applied(check, sb, c.Edge.Chassis[round.Index], seq); err == nil {
+		if remote != nil {
+			err = <-remote
+		}
+		if err == nil {
+			check, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer cancel()
 			err = e.issue(check, round, seq, cutoff)
 		}
 		if err != nil {

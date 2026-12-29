@@ -41,6 +41,8 @@ type elector struct {
 	since                time.Duration
 	writer               string
 	lastPermit           time.Duration
+	// The previous round ended with a permit. Only a hint to read ahead.
+	held bool
 }
 
 func (e *elector) observe(ctx context.Context) (*coordination.Lease, time.Duration, error) {

@@ -95,13 +95,12 @@ func TestRoundtrip(t *testing.T) {
 	routes, owners := advertisements()
 	sync := func(view *Snapshot, writer string, expected int) *Snapshot {
 		t.Helper()
-		cfg, err := view.Sync(t.Context(), db, writer, routes, owners)
-		if err != nil || cfg < 1 {
-			t.Fatalf("sync failed: barrier=%d, error=%v", cfg, err)
+		if err := view.Sync(t.Context(), db, writer, routes, owners); err != nil {
+			t.Fatalf("sync failed: %v", err)
 		}
-		checked, err := view.Check(t.Context(), db, writer, routes, owners)
-		if err != nil || checked < cfg {
-			t.Fatalf("fresh check barrier=%d after %d: %v", checked, cfg, err)
+		checked, err := fresh(t, view, db, writer, routes, owners)
+		if err != nil || checked < 1 {
+			t.Fatalf("fresh check barrier=%d: %v", checked, err)
 		}
 		now := read(expected)
 		for _, name := range []string{"edge-transit", "edge-dc"} {
@@ -118,13 +117,13 @@ func TestRoundtrip(t *testing.T) {
 	if active.plan.revision != unchanged.plan.revision {
 		t.Fatal("no-op rotated revision")
 	}
-	if _, err := active.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, active, db, "writer2", routes, owners); err == nil {
 		t.Fatal("different lease writer passed check")
 	}
-	if _, err := active.Check(t.Context(), db, "writer1", nil, owners); err == nil {
+	if _, err := fresh(t, active, db, "writer1", nil, owners); err == nil {
 		t.Fatal("withdrawn BGP paths passed check")
 	}
-	if _, err := active.Check(t.Context(), db, "writer1", routes, nil); err == nil {
+	if _, err := fresh(t, active, db, "writer1", routes, nil); err == nil {
 		t.Fatal("lost SB owners passed check")
 	}
 	if err := active.Promote(t.Context(), db, "writer2", "gw3"); err != nil {
@@ -141,7 +140,7 @@ func TestRoundtrip(t *testing.T) {
 			t.Fatalf("changed gateway identity or wrong priority on %s: %v", ch, after)
 		}
 	}
-	if _, err := active.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, active, db, "writer2", routes, owners); err == nil {
 		t.Fatal("old snapshot accepted after a gateway promotion")
 	}
 	if active.plan.revision == promoted.plan.revision {
@@ -149,7 +148,7 @@ func TestRoundtrip(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := active.Sync(ctx, db, "writer1", nil, nil); err == nil {
+	if err := active.Sync(ctx, db, "writer1", nil, nil); err == nil {
 		t.Fatal("stale writer succeeded")
 	}
 	if read(2).plan.revision != promoted.plan.revision {
@@ -162,11 +161,11 @@ func TestRoundtrip(t *testing.T) {
 	beforeLoss := sync(withdrawn, "writer2", 2)
 	b := tenants()[0]
 	// Change NB after a no-op Sync while FRR and SB still show the old path.
-	if _, err := beforeLoss.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
+	if err := beforeLoss.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
 		t.Fatal(err)
 	}
 	run("lr-nat-del", b.Router, "dnat_and_snat", b.IP)
-	if _, err := beforeLoss.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, beforeLoss, db, "writer2", routes, owners); err == nil {
 		t.Fatal("withdrawn tenant NAT passed fresh check")
 	}
 	sync(read(2), "writer2", 1)
@@ -175,10 +174,10 @@ func TestRoundtrip(t *testing.T) {
 	run("--gateway-port="+b.Port, "lr-nat-add", b.Router, "dnat_and_snat", b.IP, "10.0.0.10")
 	stale := read(1)
 	run("lr-nat-del", b.Router, "dnat_and_snat", b.IP)
-	if _, err := stale.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
+	if err := stale.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stale.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, stale, db, "writer2", routes, owners); err == nil {
 		t.Fatal("tenant deleted before a writing Sync still passed Check")
 	}
 	sync(read(2), "writer2", 1)
@@ -212,9 +211,20 @@ func TestRoundtrip(t *testing.T) {
 	t.Run("isolated service", func(t *testing.T) { serviceRoundtrip(t, db) })
 }
 
+// Check against a snapshot read after the call, as the agent does.
+func fresh(t *testing.T, v *Snapshot, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+	t.Helper()
+	current, err := v.cfg.Snapshot(t.Context(), db)
+	if err != nil {
+		v.serviceOwner = ""
+		return 0, err
+	}
+	return v.Check(current, writer, routes, owners)
+}
+
 func syncAfterLoss(t *testing.T, db string, v *Snapshot) *Snapshot {
 	t.Helper()
-	if _, err := v.Sync(t.Context(), db, "writer2", nil, nil); err != nil {
+	if err := v.Sync(t.Context(), db, "writer2", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	idle, err := v.cfg.Snapshot(t.Context(), db)
@@ -282,8 +292,8 @@ func TestBindings(t *testing.T) {
 }
 
 func TestOVNRead(t *testing.T) {
-	const raw = `{"headings":["_uuid","ports","tag","options"],"data":[[["uuid","x"],["set",[["uuid","p1"],["uuid","p2"]]],31,["map",[["network_name","public"]]]]]}
-{"headings":["_uuid","ports","tag","options"],"data":[[["uuid","y"],["uuid","only"],["set",[]],["map",[]]]]}`
+	const raw = `[{"rows":[{"_uuid":["uuid","x"],"ports":["set",[["uuid","p1"],["uuid","p2"]]],"tag":31,"options":["map",[["network_name","public"]]]}]},
+{"rows":[{"_uuid":["uuid","y"],"ports":["uuid","only"],"tag":["set",[]],"options":["map",[]]}]}]`
 	q := query{lsp, "_uuid,ports,tag,options", ""}
 	queries := []query{q, q}
 	db, err := decode(queries, []byte(raw))
@@ -297,7 +307,10 @@ func TestOVNRead(t *testing.T) {
 	}
 	for _, input := range []string{
 		raw[:len(raw)-1], raw + "{}", strings.Replace(raw, `"x"`, `"y"`, 1),
-		strings.Replace(raw, "options", "extra", 1), strings.Replace(raw, "uuid", "bad", 1),
+		strings.Replace(raw, "options", "extra", 1), strings.Replace(raw, `["uuid"`, `["bad"`, 1),
+		"[]", `[{"rows":[]}]`, `[{"rows":[]},null]`, `[{"rows":[]},{}]`, `[{"rows":[]},{"rows":[]},{"rows":[]}]`,
+		`[{"rows":[]},{"error":"unknown table","details":"x"}]`, `[{"rows":[]},{"rows":[]},{"error":"timed out"}]`,
+		strings.Replace(raw, `,"tag":31`, "", 1), strings.Replace(raw, `"tag":31`, `"tag":31,"more":1`, 1),
 	} {
 		if _, err := decode(queries, []byte(input)); err == nil {
 			t.Fatalf("invalid result accepted: %s", input)
@@ -691,7 +704,7 @@ func TestRevisionCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
-	if _, err := v.Sync(t.Context(), "", "", nil, nil); err == nil {
+	if err := v.Sync(t.Context(), "", "", nil, nil); err == nil {
 		t.Fatal("accepted empty writer")
 	}
 	if _, err := v.barrier(); err == nil {

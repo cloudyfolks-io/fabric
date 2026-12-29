@@ -33,6 +33,8 @@ type Snapshot struct {
 	sw           row
 	plan         plan
 	serviceOwner string
+	// The only revision a later Check may accept.
+	expected string
 }
 
 // project intersects BGP, live chassisredirect bindings, the CGNAT transit
@@ -116,16 +118,16 @@ func writerID(writer string) string {
 // retry needs new observations and a new Lease update.
 var ErrProjectionChanged = errors.New("tenant ownership or advertised routes changed after synchronization")
 
-// Check takes a fresh NB snapshot after Sync, including on a no-op. Compare
-// it with newly observed BGP and SB ownership before granting any permit.
-func (v *Snapshot) Check(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+// Check needs a fresh NB snapshot started after Sync, including on a no-op.
+// Compare it with newly observed BGP and SB ownership before granting any
+// permit. This is also the only verification of the revision Sync wrote.
+func (v *Snapshot) Check(current *Snapshot, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
 	v.serviceOwner = ""
 	if writer == "" {
 		return 0, errors.New("missing lease writer identity")
 	}
-	current, err := v.cfg.Snapshot(ctx, db)
-	if err != nil {
-		return 0, err
+	if v.expected == "" || current.plan.revision != v.expected {
+		return 0, errors.New("handoff revision changed before verification")
 	}
 	if current.plan.writer != writerID(writer) || current.plan.preferred != v.plan.preferred {
 		return 0, errors.New("edge writer or gateway preference changed after synchronization")
@@ -149,17 +151,17 @@ func (v *Snapshot) Promote(ctx context.Context, db, writer, local string) error 
 	// and a separate Sync must first agree on the new DC chassis.
 	next.service = serviceBinding{}
 	next.preferred, next.writer, next.revision = local, writerID(writer), rand.Text()
-	_, err := v.apply(ctx, db, next)
-	return err
+	return v.write(ctx, db, next)
 }
 
 // Sync may be called only after acquiring or renewing the lease. A new
 // tenure must use a fresh writer nonce even if the same chassis takes over.
 // A promotion always changes the revision, including when routes agree.
-func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+// Success alone grants nothing, only a Check of a later snapshot does.
+func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) error {
 	v.serviceOwner = ""
 	if writer == "" {
-		return 0, errors.New("missing lease writer identity")
+		return errors.New("missing lease writer identity")
 	}
 	next := projection{
 		writer: writerID(writer), preferred: v.plan.preferred,
@@ -167,10 +169,10 @@ func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[strin
 		service:  v.projectService(routes, owners),
 	}
 	if v.plan.writer == next.writer && v.plan.service == next.service && slices.Equal(v.plan.bindings, next.bindings) {
-		return v.confirm(v)
+		return nil
 	}
 	next.revision = rand.Text()
-	return v.apply(ctx, db, next)
+	return v.write(ctx, db, next)
 }
 
 // A wait-until alone checks only nbctl's local IDL. Removing a map key
@@ -239,16 +241,11 @@ func (v *Snapshot) updateArgs(next projection) []string {
 		"--", "add", ls, v.sw.one("_uuid"), "acls", strings.Join(encoded.transitACLs, ","))
 }
 
-func (v *Snapshot) apply(ctx context.Context, db string, next projection) (int64, error) {
+func (v *Snapshot) write(ctx context.Context, db string, next projection) error {
+	v.expected = ""
 	if _, err := nb(ctx, db, v.updateArgs(next)...); err != nil {
-		return 0, err
+		return err
 	}
-	updated, err := v.cfg.Snapshot(ctx, db)
-	if err != nil {
-		return 0, err
-	}
-	if updated.plan.revision != next.revision || updated.plan.writer != next.writer || updated.plan.preferred != next.preferred || !slices.Equal(updated.plan.bindings, next.bindings) || updated.plan.service != next.service {
-		return 0, errors.New("handoff revision changed before verification")
-	}
-	return v.confirm(updated)
+	v.expected = next.revision
+	return nil
 }
