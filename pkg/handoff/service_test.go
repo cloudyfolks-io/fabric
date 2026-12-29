@@ -535,6 +535,53 @@ func TestObjectsUntilAttached(t *testing.T) {
 	attached()
 }
 
+// An attempt can fail faster than the API answers one objection.
+func TestObjectsThroughFailingAttempts(t *testing.T) {
+	row := newLease()
+	holder, writes := "writer", make(chan string, 100)
+	row.row.Spec.HolderIdentity = &holder
+	row.row.Annotations[challengeKey] = "c"
+	attempts := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		supervise(ctx, time.Millisecond, func() *listener {
+			attempts++
+			l := &listener{client: distant{counted{row, writes}}, generation: "active", index: 1}
+			l.cfg.Edge.Service = &edge.Service{IP: panelVIP}
+			l.table = func(string, string) (bool, error) { return false, signal.ErrConflict }
+			l.paths = func(context.Context) (map[string]edge.Advertisement, error) { return nil, errors.New("none") }
+			return l
+		})
+	}()
+	for range 3 {
+		select {
+		case raw := <-writes:
+			var r serviceReport
+			require.NoError(t, json.Unmarshal([]byte(raw), &r))
+			require.Equal(t, "c", r.Challenge)
+			require.Empty(t, r.Nonce)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "no objection")
+		}
+	}
+	cancel()
+	<-done
+	require.Greater(t, attempts, 3)
+}
+
+type distant struct{ counted }
+
+func (d distant) Get(ctx context.Context, name string, o metav1.GetOptions) (*coordination.Lease, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(100 * time.Millisecond):
+		return d.counted.Get(ctx, name, o)
+	}
+}
+
 type counted struct {
 	*memoryLease
 	writes chan string
