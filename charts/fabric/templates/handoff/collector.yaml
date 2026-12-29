@@ -76,6 +76,8 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # Process 1 ignores SIGTERM. Nothing here needs an orderly end.
+      terminationGracePeriodSeconds: 1
       {{- with $.Values.global.registry.imagePullSecrets }}
       imagePullSecrets:
         {{- range . }}
@@ -143,6 +145,8 @@ spec:
               chown root:frrvty /run/frr
               chmod 0770 /run/frr
               chown frr:frr /var/lib/frr
+              # The daemons take it over, and it outlives a restart or a reboot.
+              chown root:root /var/tmp/frr
               chmod 1777 /var/tmp/frr
               for daemon in mgmtd zebra bfdd bgpd; do
                 set --

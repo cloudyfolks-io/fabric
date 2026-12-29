@@ -1,0 +1,17 @@
+suite: Gateway handoff collector
+templates:
+  - handoff/collector.yaml
+tests:
+  - it: starts again in the directories of its first start
+    values: [values/handoff.yaml]
+    asserts:
+      - hasDocuments:
+          count: 6
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: "chown root:root /var/tmp/frr\nchmod 1777 /var/tmp/frr\n"
+        documentIndex: 5
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 1
+        documentIndex: 5
