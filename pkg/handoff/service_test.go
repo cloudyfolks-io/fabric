@@ -3,12 +3,17 @@ package handoff
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	coordination "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
@@ -159,4 +164,21 @@ func TestServiceLeaseCASAndLostReply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only a request that got no answer may leave the last grant to its deadline.
+func TestSilenceIsNoAnswer(t *testing.T) {
+	var quiet silence
+	require.NoError(t, unanswered(nil))
+	for _, err := range []error{context.DeadlineExceeded, &net.OpError{Op: "dial", Err: errors.New("refused")}} {
+		require.ErrorAs(t, unanswered(err), &quiet)
+		require.ErrorIs(t, unanswered(err), err)
+	}
+	lease := schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}
+	for _, err := range []error{apierrors.NewNotFound(lease, leaseName), apierrors.NewConflict(lease, leaseName, errors.New("changed")),
+		apierrors.NewForbidden(lease, leaseName, errors.New("denied"))} {
+		require.False(t, errors.As(unanswered(fmt.Errorf("get: %w", err)), &quiet), "%v", err)
+	}
+	l := &listener{client: observedLeases{newLease(), nil}, generation: "other"}
+	require.False(t, errors.As(l.step(t.Context()), &quiet), "a contradicting Lease must close")
 }
