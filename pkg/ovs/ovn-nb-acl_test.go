@@ -3171,11 +3171,14 @@ func (suite *OvnClientTestSuite) testMigrateACLTier() {
 	require.NoError(t, nbClient.CreateBareLogicalSwitch(lsName))
 	old, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, "1001", "ip4", ovnnb.ACLActionAllow, 0)
 	require.NoError(t, err)
-	foreign, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, "1002", "ip4", ovnnb.ACLActionAllow, 0, func(acl *ovnnb.ACL) {
-		acl.ExternalIDs["fabric_handoff"] = "edge"
-	})
-	require.NoError(t, err)
-	require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, old, foreign))
+	require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, old))
+	for priority, tier := range map[string]int{"1002": 0, "1003": util.NetpolACLTier} {
+		foreign, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, priority, "ip4", ovnnb.ACLActionAllow, tier, func(acl *ovnnb.ACL) {
+			acl.ExternalIDs["fabric_handoff"] = "edge"
+		})
+		require.NoError(t, err)
+		require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, foreign))
+	}
 
 	for range 2 {
 		require.NoError(t, nbClient.MigrateACLTier())
@@ -3186,5 +3189,5 @@ func (suite *OvnClientTestSuite) testMigrateACLTier() {
 	for _, acl := range acls {
 		tiers[acl.Priority] = acl.Tier
 	}
-	require.Equal(t, map[int]int{1001: util.NetpolACLTier, 1002: 0}, tiers, "the gateway handoff owns its ACLs")
+	require.Equal(t, map[int]int{1001: util.NetpolACLTier, 1002: 0, 1003: 0}, tiers, "the gateway handoff owns its ACLs")
 }

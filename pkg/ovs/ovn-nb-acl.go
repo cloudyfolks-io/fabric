@@ -1810,23 +1810,30 @@ func newCnpACLMatch(pgName, asName, protocol, direction string, rulePorts []v1al
 
 // MigrateACLTier runs at every start and change of the leader. The gateway
 // handoff owns its ACLs, all of the first tier. It closes the DC link of the
-// region for good if another writer changes one.
+// region for good if one has another tier, so undo what earlier releases did.
 func (c *OVNNbClient) MigrateACLTier() error {
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
 
+	wanted := func(acl *ovnnb.ACL) int {
+		switch {
+		case acl.ExternalIDs["fabric_handoff"] != "":
+			return 0
+		case acl.Tier == 0:
+			return util.NetpolACLTier
+		}
+		return acl.Tier
+	}
 	var aclList []ovnnb.ACL
-	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool {
-		return acl.Tier == 0 && acl.ExternalIDs["fabric_handoff"] == ""
-	}).List(ctx, &aclList); err != nil {
-		err = fmt.Errorf("failed to list acls with tier 0: %w", err)
+	if err := c.ovsDbClient.WhereCache(func(acl *ovnnb.ACL) bool { return acl.Tier != wanted(acl) }).List(ctx, &aclList); err != nil {
+		err = fmt.Errorf("failed to list acls with another tier: %w", err)
 		klog.Error(err)
 		return err
 	}
 
 	ops := make([]ovsdb.Operation, 0, len(aclList))
 	for _, acl := range aclList {
-		acl.Tier = util.NetpolACLTier
+		acl.Tier = wanted(&acl)
 		op, err := c.Where(&acl).Update(&acl, &acl.Tier)
 		if err != nil {
 			klog.Error(err)
