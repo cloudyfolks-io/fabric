@@ -380,23 +380,39 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for worker.Err() == nil {
+		supervise(worker, time.Second, func() *listener {
 			// New identity, no old nonce or deadline. A replacement is
 			// never attached until the previous device is detached and a
 			// new, closed pair of filters has been installed.
 			paths := func(ctx context.Context) (map[string]edge.Advertisement, error) { return c.advertisements(ctx, index) }
-			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation, table: signal.Local, paths: paths}
-			if err := l.run(worker); err != nil && worker.Err() == nil {
-				log.Printf("service attachment closed, retrying: %v", err)
-			}
-			select {
-			case <-worker.Done():
-				return
-			case <-time.After(time.Second):
-			}
-		}
+			return &listener{cfg: c, index: index, client: e.client, generation: e.generation, table: signal.Local, paths: paths}
+		})
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+// supervise replaces a listener that ended. From its end until the next one is
+// attached this host objects, also while attempt after attempt fails at once.
+func supervise(ctx context.Context, pause time.Duration, next func() *listener) {
+	var objecting func()
+	defer func() {
+		if objecting != nil {
+			objecting()
+		}
+	}()
+	for ctx.Err() == nil {
+		l := next()
+		if objecting == nil {
+			objecting = l.protesting(ctx, pause)
+		}
+		if err := l.run(ctx, func() { objecting(); objecting = nil }); err != nil && ctx.Err() == nil {
+			log.Printf("service attachment closed, retrying: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(pause):
+		}
+	}
 }
 
 // silence is a request without any answer from the API server. It extends no
@@ -413,10 +429,8 @@ func unanswered(err error) error {
 	return silence{err}
 }
 
-func (l *listener) run(ctx context.Context) (err error) {
-	// Each step below may wait for a hanging OVS.
-	attached := l.protesting(ctx, time.Second)
-	defer attached()
+func (l *listener) run(ctx context.Context, attached func()) (err error) {
+	// Each step until then may wait for a hanging OVS.
 	if err = l.detach(ctx); err != nil {
 		return err
 	}
