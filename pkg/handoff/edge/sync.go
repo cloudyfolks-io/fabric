@@ -36,7 +36,10 @@ type Snapshot struct {
 	serviceOwner string
 	// The only revision a later Check may accept.
 	expected string
-	version  ovsdb.Version
+	// The projection of the last successful Sync, from evidence that its
+	// caller had just read. Nil before.
+	synced  *projection
+	version ovsdb.Version
 }
 
 // project intersects BGP, live chassisredirect bindings, the CGNAT transit
@@ -116,13 +119,18 @@ func writerID(writer string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(writer)))
 }
 
-// ErrProjectionChanged signals a concurrent withdrawal or new route. A
-// retry needs new observations and a new Lease update.
+// ErrProjectionChanged signals a concurrent withdrawal or new route.
 var ErrProjectionChanged = errors.New("tenant ownership or advertised routes changed after synchronization")
 
 // Check needs a fresh NB snapshot started after Sync, including on a no-op.
 // Compare it with newly observed BGP and SB ownership before granting any
 // permit. This is also the only verification of the revision Sync wrote.
+//
+// ErrProjectionChanged with a sequence number means that the graph is exactly
+// what Sync established, and only the tenants or routes have changed since the
+// evidence for it. Then a permit that ends within its full length from BEFORE
+// that evidence still outlasts no withdrawal by more than that length, like one
+// from just before a change. There is no service owner if its part changed.
 func (v *Snapshot) Check(current *Snapshot, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
 	v.serviceOwner = ""
 	if writer == "" {
@@ -134,10 +142,21 @@ func (v *Snapshot) Check(current *Snapshot, writer string, routes map[string]Adv
 	if current.plan.writer != writerID(writer) || current.plan.preferred != v.plan.preferred {
 		return 0, errors.New("edge writer or gateway preference changed after synchronization")
 	}
-	if !slices.Equal(current.plan.bindings, current.project(routes, owners)) || current.plan.service != current.projectService(routes, owners) {
+	sameService := current.plan.service == current.projectService(routes, owners)
+	if sameService && slices.Equal(current.plan.bindings, current.project(routes, owners)) {
+		return v.confirm(current)
+	}
+	if v.synced == nil || current.plan.service != v.synced.service || !slices.Equal(current.plan.bindings, v.synced.bindings) {
 		return 0, ErrProjectionChanged
 	}
-	return v.confirm(current)
+	seq, err := v.confirm(current)
+	if err != nil {
+		return 0, err
+	}
+	if !sameService {
+		v.serviceOwner = ""
+	}
+	return seq, ErrProjectionChanged
 }
 
 // Promote changes OVN's preferred DC chassis under a new lease tenure.
@@ -172,7 +191,9 @@ func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[strin
 		bindings: v.project(routes, owners),
 		service:  v.projectService(routes, owners),
 	}
+	v.synced = nil
 	if v.plan.writer == next.writer && v.plan.service == next.service && slices.Equal(v.plan.bindings, next.bindings) {
+		v.synced = &next
 		return nil
 	}
 	next.revision = rand.Text()
@@ -182,8 +203,10 @@ func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[strin
 	}
 	if err != nil {
 		v.expected = ""
+		return err
 	}
-	return err
+	v.synced = &next
+	return nil
 }
 
 // A wait-until alone checks only nbctl's local IDL. Removing a map key

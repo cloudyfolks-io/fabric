@@ -2,6 +2,7 @@ package edge
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +75,19 @@ func serviceRoundtrip(t *testing.T, db string) {
 	ip := c.Service.IP
 	sync("gw1")
 	sync("gw1")
+	// Changes since the evidence for Sync. One of a tenant leaves the
+	// service alone, one of the service leaves nobody to grant it to.
+	if err := v.Sync(ctx, db, "writer", routes, owners); err != nil {
+		t.Fatal(err)
+	}
+	for want, later := range map[string]map[string]Advertisement{"gw1": {ip: routes[ip]}, "": maps.Clone(routes)} {
+		if want == "" {
+			delete(later, ip)
+		}
+		if seq, err := fresh(t, v, db, "writer", later, owners); !errors.Is(err, ErrProjectionChanged) || seq <= 0 || v.ServiceOwner() != want {
+			t.Fatalf("change during a round: %d %v, service owner %q, want %q", seq, err, v.ServiceOwner(), want)
+		}
+	}
 	old, _ := v.state.named(lsp, c.Service.Port(0))
 	owners[c.Name+"-dc"] = "gw2"
 	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {

@@ -45,6 +45,8 @@ type elector struct {
 	lastPermit           time.Duration
 	// A write without an answer. It may still have succeeded.
 	unanswered *coordination.Lease
+	// The last permit covers a graph that is no longer the wanted one.
+	outdated bool
 	// The previous round ended with a permit. Only a hint to read ahead.
 	held bool
 	// The last verified northbound graph, valid while the leader still
