@@ -384,8 +384,8 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 			// New identity, no old nonce or deadline. A replacement is
 			// never attached until the previous device is detached and a
 			// new, closed pair of filters has been installed.
-			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation, table: signal.Local}
-			l.paths = func(ctx context.Context) (map[string]edge.Advertisement, error) { return c.advertisements(ctx, index) }
+			paths := func(ctx context.Context) (map[string]edge.Advertisement, error) { return c.advertisements(ctx, index) }
+			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation, table: signal.Local, paths: paths}
 			if err := l.run(worker); err != nil && worker.Err() == nil {
 				log.Printf("service attachment closed, retrying: %v", err)
 			}
@@ -414,12 +414,9 @@ func unanswered(err error) error {
 }
 
 func (l *listener) run(ctx context.Context) (err error) {
-	attached := false
-	defer func() {
-		if err != nil && !attached && ctx.Err() == nil {
-			err = l.protest(ctx, err)
-		}
-	}()
+	// Each step below may wait for a hanging OVS.
+	attached := l.protesting(ctx, time.Second)
+	defer attached()
 	if err = l.detach(ctx); err != nil {
 		return err
 	}
@@ -435,7 +432,7 @@ func (l *listener) run(ctx context.Context) (err error) {
 	if err = l.attach(ctx); err != nil {
 		return err
 	}
-	attached = true
+	attached()
 	var previous string
 	for ctx.Err() == nil {
 		round, stop := context.WithTimeout(ctx, 650*time.Millisecond)
@@ -464,7 +461,27 @@ func (l *listener) run(ctx context.Context) (err error) {
 	return nil
 }
 
-// protest looks for a claim of this host although it has no attachment.
+// protesting objects in every round for as long as this host has a claim to the
+// address but no attachment. The returned function ends it, and waits for the
+// last report, because the listener itself writes the next one.
+func (l *listener) protesting(ctx context.Context, pause time.Duration) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	other := *l
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_ = other.protest(ctx, errors.New("no service attachment"))
+			select {
+			case <-ctx.Done():
+			case <-time.After(pause):
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// protest never arms anything and never writes a valid report.
 func (l *listener) protest(ctx context.Context, cause error) error {
 	ctx, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
 	defer cancel()
@@ -472,7 +489,7 @@ func (l *listener) protest(ctx context.Context, cause error) error {
 	if err != nil || !validLease(lease, l.generation) || lease.Annotations[challengeKey] == "" {
 		return cause
 	}
-	l.shut = func() error { return nil } // nothing is attached
+	l.shut = func() error { return nil } // the listener closes its own port
 	return l.witness(ctx, lease, 0, func(also func() error) error { return errors.Join(cause, also()) })
 }
 
