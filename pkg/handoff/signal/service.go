@@ -157,9 +157,17 @@ func (reg Registration) checkEndpoints(ep *corev1.Endpoints, set *discoveryv1.En
 	}
 	for _, e := range sl.Endpoints {
 		c := e.Conditions
-		if c.Ready == nil || c.Serving == nil || *c.Serving != *c.Ready || c.Terminating == nil || *c.Terminating ||
+		if c.Ready == nil || c.Serving == nil || c.Terminating == nil ||
 			len(e.Addresses) != 1 || !reg.matches(e.NodeName, e.Addresses[0]) {
-			return errors.New("invalid or terminating EndpointSlice entry")
+			return errors.New("invalid EndpointSlice entry")
+		}
+		if *c.Terminating && !*c.Ready {
+			// The pod of a dead host stays like this until the host returns,
+			// next to its replacement. The legacy object has already dropped it.
+			continue
+		}
+		if *c.Terminating || *c.Serving != *c.Ready {
+			return errors.New("inconsistent EndpointSlice conditions")
 		}
 		if _, seen := current[e.Addresses[0]]; seen {
 			return errors.New("duplicate EndpointSlice entry")
