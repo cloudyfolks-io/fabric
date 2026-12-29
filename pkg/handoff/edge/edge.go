@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 // inspect distinguishes a safe initial state from an exact, previously
@@ -183,15 +185,32 @@ func (c Config) Prepare(ctx context.Context, db string) error {
 // Snapshot reads and verifies the entire owned graph before lease acquisition.
 // The immutable revision from this read fences a later Sync.
 func (c Config) Snapshot(ctx context.Context, db string) (*Snapshot, error) {
+	return c.Refresh(ctx, db, nil)
+}
+
+// Refresh is Snapshot for a caller with an earlier one of the same
+// configuration. It asks the leader every time, but transfers and verifies
+// the graph again only if any northbound row was written since.
+func (c Config) Refresh(ctx context.Context, db string, last *Snapshot) (*Snapshot, error) {
 	c.Chassis = slices.Clone(c.Chassis)
 	c.Pools = slices.Clone(c.Pools)
 	if c.Service != nil {
 		svc := *c.Service
 		c.Service = &svc
 	}
-	s, err := c.read(ctx, db)
+	var since ovsdb.Version
+	if last != nil {
+		since = last.version
+	}
+	s, version, err := c.readSince(ctx, db, since)
 	if err != nil {
 		return nil, err
+	}
+	if s == nil {
+		// Never share the outcome of an earlier Sync or Check.
+		view := &Snapshot{cfg: last.cfg, state: last.state, sw: last.sw, plan: last.plan, expected: last.plan.revision, version: version}
+		view.serviceOwner = view.verifiedServiceOwner()
+		return view, nil
 	}
 	p, sw, installed, err := c.inspect(s)
 	if err != nil {
@@ -200,7 +219,7 @@ func (c Config) Snapshot(ctx context.Context, db string) (*Snapshot, error) {
 	if !installed {
 		return nil, errors.New("edge has not been prepared")
 	}
-	view := &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: p.revision}
+	view := &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: p.revision, version: version}
 	view.serviceOwner = view.verifiedServiceOwner()
 	return view, nil
 }
