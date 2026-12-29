@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"testing"
@@ -40,7 +41,15 @@ func (m *memoryLease) Update(_ context.Context, l *coordination.Lease, _ metav1.
 	if m.row.ResourceVersion != l.ResourceVersion {
 		return nil, errors.New("conflict")
 	}
-	m.row = *l.DeepCopy()
+	// Like the API, which keeps microseconds.
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return nil, err
+	}
+	m.row = coordination.Lease{}
+	if err := json.Unmarshal(raw, &m.row); err != nil {
+		return nil, err
+	}
 	m.row.ResourceVersion = strconv.Itoa(v + 1)
 	m.now += m.delay
 	if m.fail {
