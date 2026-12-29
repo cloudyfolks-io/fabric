@@ -135,6 +135,11 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 	delete(l.Annotations, challengeKey)
 	delete(l.Annotations, grantKey)
 	if e.service != nil {
+		if !renewed {
+			// Another writer may have asked since. Not after the write, whose
+			// answer may be lost.
+			e.service.slots = nil
+		}
 		e.service.challenge = newChallenge()
 		l.Annotations[challengeKey] = e.service.challenge
 	}
@@ -153,10 +158,6 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 	}
 	// Force a new OVN revision for each tenure, including a return to the
 	// same process after its old permit elapsed or the Lease was recreated.
-	if !renewed && e.service != nil {
-		// Another writer may have asked since.
-		e.service.slots = nil
-	}
 	if !renewed || now >= e.lastPermit {
 		e.writer = e.identity + "/" + string(out.UID) + "/" + out.ResourceVersion
 	}

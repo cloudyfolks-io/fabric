@@ -259,6 +259,21 @@ func TestDeadGatewayIsLeftOut(t *testing.T) {
 		expect(t, p.e, 0)
 		p.votes.now += reservation
 		p.turn(false, "kept what it knew from before another writer", 0, 1)
+		// The same if the answer to the first write back is lost.
+		p = left(t)
+		other = p.votes.candidate("gw2")
+		expect(t, other, 0)
+		p.votes.now += reservation
+		expect(t, other, p.votes.now+permit)
+		expect(t, p.e, 0)
+		p.votes.now += reservation
+		p.e.client = lostAnswer{p.votes}
+		_, err := p.e.acquire(t.Context())
+		require.Error(t, err)
+		p.e.client = p.votes
+		p.votes.now += time.Second
+		p.turn(false, "kept what it knew from before another writer after a lost answer", 0, 1)
+		p.turn(false, "", 0, 1)
 	})
 	// Nobody waits for the third gateway, so its answers may be seen late.
 	t.Run("probation", func(t *testing.T) {
@@ -470,6 +485,54 @@ func TestListenerCollectsEveryClaim(t *testing.T) {
 			}
 		})
 	}
+}
+
+// lostAnswer writes, but nobody hears about it.
+type lostAnswer struct{ observedLeases }
+
+func (m lostAnswer) Update(ctx context.Context, l *coordination.Lease, o metav1.UpdateOptions) (*coordination.Lease, error) {
+	if _, err := m.observedLeases.Update(ctx, l, o); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("lost")
+}
+
+// While OVS hangs, and not after the listener has its attachment.
+func TestObjectsUntilAttached(t *testing.T) {
+	row := newLease()
+	holder, writes := "writer", make(chan string, 100)
+	row.row.Spec.HolderIdentity = &holder
+	row.row.Annotations[challengeKey] = "c"
+	l := &listener{client: counted{row, writes}, generation: "active", index: 1}
+	l.cfg.Edge.Service = &edge.Service{IP: panelVIP}
+	l.table = func(string, string) (bool, error) { return false, signal.ErrConflict }
+	l.paths = func(context.Context) (map[string]edge.Advertisement, error) { return nil, errors.New("none") }
+	attached := l.protesting(t.Context(), time.Millisecond)
+	for range 5 {
+		var r serviceReport
+		require.NoError(t, json.Unmarshal([]byte(<-writes), &r))
+		require.Equal(t, "c", r.Challenge)
+		require.Empty(t, r.Nonce)
+	}
+	attached()
+	for len(writes) > 0 {
+		<-writes
+	}
+	time.Sleep(20 * time.Millisecond)
+	require.Empty(t, writes)
+	require.Empty(t, l.challenge, "the listener itself must begin anew")
+	attached()
+}
+
+type counted struct {
+	*memoryLease
+	writes chan string
+}
+
+func (m counted) Update(ctx context.Context, l *coordination.Lease, o metav1.UpdateOptions) (*coordination.Lease, error) {
+	out, err := m.memoryLease.Update(ctx, l, o)
+	m.writes <- l.Annotations[reportKey]
+	return out, err
 }
 
 func TestSeveralPathsAreNoAbsence(t *testing.T) {

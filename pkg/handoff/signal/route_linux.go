@@ -25,7 +25,8 @@ func Local(ip, device string) (bool, error) {
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4,
 		&netlink.Route{Dst: want, Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
 	if err != nil {
-		return false, fmt.Errorf("list public routes: %w", err)
+		// An interrupted dump still returns what it found.
+		return false, claimed(routes, fmt.Errorf("list public routes: %w", err))
 	}
 	link, err := netlink.LinkByName(device)
 	if err != nil {
