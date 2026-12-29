@@ -49,6 +49,14 @@ func Equal(column string, value any) Condition { return Condition{column, "==", 
 // Row maps columns to values in OVSDB notation, with json.Number for numbers.
 type Row map[string]any
 
+// Version is the cluster and the log entry that its rows include at least.
+// Two equal versions have the same content, whichever server answered: the
+// index is the last entry exposed to clients and only increases. It is empty
+// for a database without a cluster, and then equal to nothing.
+type Version struct{ cluster, index string }
+
+func (v Version) known() bool { return v.cluster != "" && v.index != "" }
+
 // The last known leader of each list of servers.
 var leaders sync.Map
 
@@ -69,20 +77,27 @@ func Ordered(remotes string) string { return strings.Join(ordered(remotes), ",")
 // Read runs all selects in a single transaction on the leader. The result has
 // one element per select. It repeats until a leader answers or time runs out.
 func Read(ctx context.Context, remotes, database string, selects ...Select) ([][]Row, error) {
+	rows, _, err := ReadSince(ctx, remotes, database, Version{}, selects...)
+	return rows, err
+}
+
+// ReadSince returns no rows and the same version if the leader still exposes
+// exactly the version of an earlier read of these selects.
+func ReadSince(ctx context.Context, remotes, database string, last Version, selects ...Select) ([][]Row, Version, error) {
 	if remotes == "" {
-		return nil, errors.New("an explicit OVN database address is required")
+		return nil, Version{}, errors.New("an explicit OVN database address is required")
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
-		rows, err := race(ctx, remotes, database, selects)
+		rows, version, err := race(ctx, remotes, database, last, selects)
 		var refused *Refused
 		if err == nil || errors.As(err, &refused) {
-			return rows, err
+			return rows, version, err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("read %s: %w", database, err)
+			return nil, Version{}, fmt.Errorf("read %s: %w", database, err)
 		case <-time.After(pause):
 		}
 	}
@@ -93,13 +108,14 @@ type Refused struct{ Reason string }
 
 func (r *Refused) Error() string { return "OVSDB refused the transaction: " + r.Reason }
 
-func race(ctx context.Context, remotes, database string, selects []Select) ([][]Row, error) {
+func race(ctx context.Context, remotes, database string, last Version, selects []Select) ([][]Row, Version, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type answer struct {
-		server string
-		rows   [][]Row
-		err    error
+		server  string
+		rows    [][]Row
+		version Version
+		err     error
 	}
 	servers := ordered(remotes)
 	answers := make(chan answer, len(servers))
@@ -107,8 +123,8 @@ func race(ctx context.Context, remotes, database string, selects []Select) ([][]
 	start := func(upTo int) {
 		for ; started < min(upTo, len(servers)); started++ {
 			go func(server string) {
-				rows, err := ask(ctx, server, database, selects)
-				answers <- answer{server, rows, err}
+				rows, version, err := ask(ctx, server, database, last, selects)
+				answers <- answer{server, rows, version, err}
 			}(servers[started])
 		}
 	}
@@ -123,17 +139,17 @@ func race(ctx context.Context, remotes, database string, selects []Select) ([][]
 		case a := <-answers:
 			if a.err == nil {
 				leaders.Store(remotes, a.server)
-				return a.rows, nil
+				return a.rows, a.version, nil
 			}
 			var refused *Refused
 			if errors.As(a.err, &refused) {
-				return nil, a.err
+				return nil, Version{}, a.err
 			}
 			faults = append(faults, fmt.Errorf("%s: %w", a.server, a.err))
 			start(len(servers))
 		}
 	}
-	return nil, errors.Join(faults...)
+	return nil, Version{}, errors.Join(faults...)
 }
 
 func dial(ctx context.Context, server string) (net.Conn, error) {
@@ -252,59 +268,76 @@ func (s *session) result(id int) (json.RawMessage, error) {
 	}
 }
 
-func (s *session) leads(id int) error {
+func (s *session) leads(id int) (Version, error) {
 	raw, err := s.result(id)
 	if err != nil {
-		return err
+		return Version{}, err
 	}
 	results, err := Parse(raw, 1)
 	if err != nil {
-		return err
+		return Version{}, err
 	}
 	if len(results[0]) != 1 {
-		return errors.New("no such database on this server")
+		return Version{}, errors.New("no such database on this server")
 	}
 	db := results[0][0]
 	if db["connected"] != true {
-		return errors.New("server is not connected to its database")
+		return Version{}, errors.New("server is not connected to its database")
 	}
-	if db["model"] != "standalone" && (db["model"] != "clustered" || db["leader"] != true) {
-		return errors.New("server is not the leader")
+	if db["model"] == "standalone" {
+		return Version{}, nil
 	}
-	return nil
+	if db["model"] != "clustered" || db["leader"] != true {
+		return Version{}, errors.New("server is not the leader")
+	}
+	var v Version
+	if cid, ok := db["cid"].([]any); ok && len(cid) == 2 && cid[0] == "uuid" {
+		v.cluster, _ = cid[1].(string)
+	}
+	if index, ok := db["index"].(json.Number); ok {
+		v.index = index.String()
+	}
+	return v, nil
 }
 
-func ask(ctx context.Context, server, database string, selects []Select) ([][]Row, error) {
+func ask(ctx context.Context, server, database string, last Version, selects []Select) ([][]Row, Version, error) {
 	conn, err := dial(ctx, server)
 	if err != nil {
-		return nil, err
+		return nil, Version{}, err
 	}
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
 	s := &session{conn, json.NewDecoder(conn)}
 	role := func(id int) request {
-		return transaction(id, "_Server", []Select{{Table: "Database", Columns: []string{"model", "connected", "leader"},
+		return transaction(id, "_Server", []Select{{Table: "Database", Columns: []string{"model", "connected", "leader", "cid", "index"},
 			Where: []Condition{Equal("name", database)}}})
 	}
 	// Do not load a follower with the transaction itself. Then ask again
 	// behind it, so that the rows cannot predate a lost leadership.
 	if err = s.send(role(0)); err != nil {
-		return nil, err
+		return nil, Version{}, err
 	}
-	if err = s.leads(0); err != nil {
-		return nil, err
+	// The rows may already include later entries. Their version must be the
+	// one from before, which can only cause a needless read, never a stale one.
+	version, err := s.leads(0)
+	if err != nil {
+		return nil, Version{}, err
+	}
+	if version.known() && version == last {
+		return nil, version, nil
 	}
 	if err = s.send(transaction(1, database, selects), role(2)); err != nil {
-		return nil, err
+		return nil, Version{}, err
 	}
 	raw, err := s.result(1)
 	if err != nil {
-		return nil, err
+		return nil, Version{}, err
 	}
-	if err = s.leads(2); err != nil {
-		return nil, err
+	if _, err = s.leads(2); err != nil {
+		return nil, Version{}, err
 	}
-	return Parse(raw, len(selects))
+	rows, err := Parse(raw, len(selects))
+	return rows, version, err
 }
 
 // Parse accepts only complete results, one for each of the n selects.

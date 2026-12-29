@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 // Advertisement is a single unambiguous BGP path. Chassis identifies the
@@ -35,6 +36,7 @@ type Snapshot struct {
 	serviceOwner string
 	// The only revision a later Check may accept.
 	expected string
+	version  ovsdb.Version
 }
 
 // project intersects BGP, live chassisredirect bindings, the CGNAT transit

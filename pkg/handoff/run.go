@@ -355,7 +355,7 @@ func (c Config) gather(ctx context.Context, e *elector, nb string, index int, ro
 	var services map[string]*claims.Owner
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
-		if ev.snapshot, err = c.Edge.Snapshot(ctx, nb); err != nil {
+		if ev.snapshot, err = c.Edge.Refresh(ctx, nb, e.view); err != nil {
 			return fmt.Errorf("edge verification: %w", err)
 		}
 		return nil
@@ -385,6 +385,7 @@ func (c Config) gather(ctx context.Context, e *elector, nb string, index int, ro
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
+	e.view = ev.snapshot
 	if e.service != nil {
 		for ip, ad := range ev.routes {
 			ad.Frontend = services[ip]

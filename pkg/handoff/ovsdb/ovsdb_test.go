@@ -30,6 +30,9 @@ type server struct {
 	loses, silent  bool
 	model, refusal string
 	reads          atomic.Int32
+	cluster        string
+	index          atomic.Int64
+	commits        bool // another entry right before each read
 }
 
 func (s *server) serve(t *testing.T, l net.Listener) string {
@@ -72,9 +75,17 @@ func (s *server) talk(conn net.Conn) {
 			if model == "" {
 				model = "clustered"
 			}
-			result = []any{map[string]any{"rows": []any{map[string]any{"model": model, "connected": true, "leader": s.leader.Load()}}}}
+			var index any = []any{"set", []any{}}
+			if n := s.index.Load(); n > 0 {
+				index = n
+			}
+			result = []any{map[string]any{"rows": []any{map[string]any{"model": model, "connected": true, "leader": s.leader.Load(),
+				"cid": []any{"uuid", s.cluster}, "index": index}}}}
 		} else {
 			s.reads.Add(1)
+			if s.commits {
+				s.index.Add(1)
+			}
 			if s.loses {
 				s.leader.Store(false)
 			}
@@ -158,6 +169,56 @@ func TestADeadHostCostsNoRound(t *testing.T) {
 		_, took, err = read(t, remotes, 2*time.Second)
 		require.NoError(t, err)
 		require.Less(t, took, hedge, "did not remember the leader")
+	}
+}
+
+func TestAnUnchangedDatabaseIsNotReadAgain(t *testing.T) {
+	member := func(cluster string, index int64) *server {
+		s := lead(&server{name: "x", cluster: cluster})
+		s.index.Store(index)
+		return s
+	}
+	since := func(remotes string, last Version) ([][]Row, Version) {
+		t.Helper()
+		rows, version, err := ReadSince(t.Context(), remotes, Northbound, last, Select{Table: "T", Columns: []string{"name"}})
+		require.NoError(t, err)
+		return rows, version
+	}
+	s := member("one", 5)
+	remotes := cluster(t, s)
+	rows, first := since(remotes, Version{})
+	require.NotNil(t, rows)
+	rows, same := since(remotes, first)
+	require.Nil(t, rows)
+	require.Equal(t, first, same)
+	require.EqualValues(t, 1, s.reads.Load())
+	s.index.Store(6)
+	rows, next := since(remotes, first)
+	require.NotNil(t, rows)
+	require.NotEqual(t, first, next)
+	// Another leader of the same cluster has the same content. A follower or
+	// a new cluster with an equal index proves nothing.
+	other := member("one", 6)
+	rows, _ = since(cluster(t, other), next)
+	require.Nil(t, rows)
+	rows, _ = since(cluster(t, member("two", 6)), next)
+	require.NotNil(t, rows)
+	other.leader.Store(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, _, err := ReadSince(ctx, cluster(t, other), Northbound, next, Select{Table: "T"})
+	require.ErrorContains(t, err, "not the leader")
+	// Rows are never labelled with an entry that came after them.
+	busy := member("one", 9)
+	busy.commits = true
+	_, version := since(cluster(t, busy), Version{})
+	require.Equal(t, Version{"one", "9"}, version)
+	// Without a log every read is complete.
+	for _, s := range []*server{member("one", 0), {name: "x", model: "standalone", cluster: "one"}} {
+		remotes := cluster(t, s)
+		_, version := since(remotes, Version{})
+		rows, _ := since(remotes, version)
+		require.NotNil(t, rows)
 	}
 }
 

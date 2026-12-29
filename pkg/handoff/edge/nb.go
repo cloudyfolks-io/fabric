@@ -203,8 +203,14 @@ func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
 }
 
 func (c Config) read(ctx context.Context, db string) (snapshot, error) {
+	s, _, err := c.readSince(ctx, db, ovsdb.Version{})
+	return s, err
+}
+
+// A nil snapshot without an error means that nothing changed since then.
+func (c Config) readSince(ctx context.Context, db string, last ovsdb.Version) (snapshot, ovsdb.Version, error) {
 	if err := c.Validate(); err != nil {
-		return nil, err
+		return nil, last, err
 	}
 	queries := c.queries()
 	selects := make([]ovsdb.Select, len(queries))
@@ -215,11 +221,12 @@ func (c Config) read(ctx context.Context, db string) (snapshot, error) {
 		}
 		selects[i] = ovsdb.Select{Table: table, Columns: strings.Split(q.columns, ","), Where: q.where}
 	}
-	results, err := ovsdb.Read(ctx, db, ovsdb.Northbound, selects...)
-	if err != nil {
-		return nil, err
+	results, version, err := ovsdb.ReadSince(ctx, db, ovsdb.Northbound, last, selects...)
+	if err != nil || results == nil {
+		return nil, version, err
 	}
-	return decode(queries, results)
+	s, err := decode(queries, results)
+	return s, version, err
 }
 
 func assignments(r row) []string {

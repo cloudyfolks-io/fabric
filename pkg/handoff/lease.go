@@ -10,6 +10,8 @@ import (
 	coordination "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 )
 
 const (
@@ -43,6 +45,9 @@ type elector struct {
 	lastPermit           time.Duration
 	// The previous round ended with a permit. Only a hint to read ahead.
 	held bool
+	// The last verified northbound graph, valid while the leader still
+	// reports its version.
+	view *edge.Snapshot
 }
 
 func (e *elector) observe(ctx context.Context) (*coordination.Lease, time.Duration, error) {
