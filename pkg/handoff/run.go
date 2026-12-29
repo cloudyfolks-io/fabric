@@ -87,6 +87,12 @@ func readConfig(raw []byte) (Config, error) {
 
 func digest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
 
+// The API servers may share the gateway hosts. By default client-go reuses a
+// connection to a dead one for 45 seconds, with every request on it lost.
+func impatient() error {
+	return errors.Join(os.Setenv("HTTP2_READ_IDLE_TIMEOUT_SECONDS", "1"), os.Setenv("HTTP2_PING_TIMEOUT_SECONDS", "1"))
+}
+
 func Run(ctx context.Context, action, config, namespace, nb, sb string) error {
 	raw, err := os.ReadFile(config)
 	if err != nil {
@@ -118,12 +124,8 @@ func Run(ctx context.Context, action, config, namespace, nb, sb string) error {
 	}
 	api.ContentType = "application/json"
 	api.Timeout = 2 * time.Second
-	// The API servers may share the gateway hosts. By default a connection to
-	// a dead one is reused for 45 seconds, with every request on it lost.
-	for _, limit := range []string{"HTTP2_READ_IDLE_TIMEOUT_SECONDS", "HTTP2_PING_TIMEOUT_SECONDS"} {
-		if err := os.Setenv(limit, "1"); err != nil {
-			return err
-		}
+	if err := impatient(); err != nil {
+		return err
 	}
 	if c.Edge.Service != nil {
 		api.QPS, api.Burst = 60, 100
@@ -330,6 +332,10 @@ func (c Config) advertisements(ctx context.Context, index int) (map[string]edge.
 	if err != nil {
 		return nil, fmt.Errorf("read BGP collector: %w", err)
 	}
+	return c.advertised(paths), nil
+}
+
+func (c Config) advertised(paths map[string]collector.Path) map[string]edge.Advertisement {
 	routes := make(map[string]edge.Advertisement, len(paths))
 	for ip, path := range paths {
 		i := slices.Index(c.Collector.Speakers, path.Peer)
@@ -346,7 +352,7 @@ func (c Config) advertisements(ctx context.Context, index int) (map[string]edge.
 			routes[ip] = edge.Advertisement{NextHop: path.NextHop, Chassis: c.Edge.Chassis[i]}
 		}
 	}
-	return routes, nil
+	return routes
 }
 
 // Independent sources, read at the same time. Everything here is fresh from

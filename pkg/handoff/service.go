@@ -64,9 +64,8 @@ type serviceAuthority struct {
 	challenge      string
 	last           signal.Election
 	drainUntil     time.Duration
-	// What each gateway wrote, for this tenure only.
-	tenure string
-	slots  []slot
+	// What each gateway wrote, for as long as nobody else wrote the Lease.
+	slots []slot
 }
 
 // slot follows the observation Lease of one gateway. Only the writer's own
@@ -79,32 +78,42 @@ type slot struct {
 	// question for a while. Otherwise one that fails again and again would
 	// withdraw the address each time.
 	optional bool
-	answered bool
 	trial    time.Duration
+	// Nobody waits for an optional gateway, so its answer to one question may
+	// only be seen during the next.
+	current, previous question
 }
 
-// next begins a question to this gateway.
-func (s *slot) next(now time.Duration) {
+type question struct {
+	challenge string
+	answered  bool
+}
+
+// next begins a question to this gateway and judges the one before the last.
+func (s *slot) next(now time.Duration, challenge string) {
 	s.asked++
 	switch {
-	case !s.optional:
-	case !s.answered:
+	case !s.optional || s.previous.challenge == "":
+	case !s.previous.answered:
 		s.trial = 0
 	case s.trial == 0:
 		s.trial = now
 	case now-s.trial >= probation:
 		s.optional = false
 	}
-	s.answered = false
+	s.previous, s.current = s.current, question{challenge: challenge}
 }
 
 // wrote notes a new version of the Lease. It counts even if it is too late for
 // its question. Anything but agreement makes the gateway necessary at once.
 func (s *slot) wrote(version string, now time.Duration, r serviceReport, index, owner int) {
 	s.version, s.since, s.asked = version, now, 0
-	s.answered = r.valid(r.Challenge, index, owner)
-	if !s.answered {
+	if !r.valid(r.Challenge, index, owner) {
 		s.optional = false
+		return
+	}
+	for _, q := range []*question{&s.current, &s.previous} {
+		q.answered = q.answered || q.challenge == r.Challenge || q.challenge == r.Last
 	}
 }
 
@@ -115,9 +124,11 @@ func (s *slot) silent(now time.Duration) bool {
 // A report without a nonce is an objection. It is never valid.
 type serviceReport struct {
 	Challenge, Nonce string
-	Node             int
-	Speaker          int
-	Local            bool
+	// The one it answered before. That answer may be gone before it was read.
+	Last    string
+	Node    int
+	Speaker int
+	Local   bool
 }
 
 type serviceRound struct {
@@ -171,12 +182,12 @@ func (e *elector) reports(ctx context.Context, n, owner int) string {
 	if err != nil {
 		return ""
 	}
-	if s.tenure != e.writer || len(s.slots) != n {
-		s.tenure, s.slots = e.writer, make([]slot, n)
+	if len(s.slots) != n {
+		s.slots = make([]slot, n)
 	}
 	for i := range s.slots {
 		was := s.slots[i].optional
-		if s.slots[i].next(start); was && !s.slots[i].optional {
+		if s.slots[i].next(start, s.challenge); was && !s.slots[i].optional {
 			log.Printf("service depends on gateway %d again", i+1)
 		}
 	}
@@ -203,9 +214,13 @@ func (e *elector) reports(ctx context.Context, n, owner int) string {
 			}
 			q := &s.slots[i]
 			if q.version == "" {
-				// What it holds is older than this tenure.
-				q.version, q.since = l.ResourceVersion, now
-			} else if q.version != l.ResourceVersion {
+				// What it holds is older than the first question.
+				q.version = l.ResourceVersion
+			}
+			if q.since == 0 {
+				q.since = now
+			}
+			if q.version != l.ResourceVersion {
 				was := q.optional
 				if q.wrote(l.ResourceVersion, now, r, i, owner); was && !q.optional {
 					log.Printf("gateway %d objects to the service listener", i+1)
@@ -223,7 +238,7 @@ func (e *elector) reports(ctx context.Context, n, owner int) string {
 			if !r.valid(s.challenge, i, owner) {
 				return ""
 			}
-			q.asked = 0
+			q.asked, q.current.answered = 0, true
 			answered[i] = true
 			count++
 			if i == owner {
@@ -245,9 +260,10 @@ func (c Config) selectService(ctx context.Context, e *elector, routes map[string
 	ip := c.Edge.Service.IP
 	i := c.candidate(routes)
 	if i < 0 || !listeners[c.Edge.Chassis[i]] {
-		// Without a path no gateway has anything to report.
-		for i := range e.service.slots {
-			e.service.slots[i] = slot{optional: e.service.slots[i].optional}
+		// Without a path no gateway has anything to report. What one wrote
+		// meanwhile still counts later.
+		for i, s := range e.service.slots {
+			e.service.slots[i] = slot{version: s.version, optional: s.optional}
 		}
 		delete(routes, ip)
 		return nil
@@ -348,7 +364,10 @@ type listener struct {
 	index                         int
 	filter                        *fence.Filter
 	shut                          func() error
+	table                         func(ip, device string) (bool, error)
+	paths                         func(context.Context) (map[string]edge.Advertisement, error)
 	challenge, uid, holder, nonce string
+	last                          string
 	deadline                      time.Duration
 }
 
@@ -365,7 +384,8 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 			// New identity, no old nonce or deadline. A replacement is
 			// never attached until the previous device is detached and a
 			// new, closed pair of filters has been installed.
-			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation}
+			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation, table: signal.Local}
+			l.paths = func(ctx context.Context) (map[string]edge.Advertisement, error) { return c.advertisements(ctx, index) }
 			if err := l.run(worker); err != nil && worker.Err() == nil {
 				log.Printf("service attachment closed, retrying: %v", err)
 			}
@@ -394,6 +414,12 @@ func unanswered(err error) error {
 }
 
 func (l *listener) run(ctx context.Context) (err error) {
+	attached := false
+	defer func() {
+		if err != nil && !attached && ctx.Err() == nil {
+			err = l.protest(ctx, err)
+		}
+	}()
 	if err = l.detach(ctx); err != nil {
 		return err
 	}
@@ -409,6 +435,7 @@ func (l *listener) run(ctx context.Context) (err error) {
 	if err = l.attach(ctx); err != nil {
 		return err
 	}
+	attached = true
 	var previous string
 	for ctx.Err() == nil {
 		round, stop := context.WithTimeout(ctx, 650*time.Millisecond)
@@ -435,6 +462,18 @@ func (l *listener) run(ctx context.Context) (err error) {
 		}
 	}
 	return nil
+}
+
+// protest looks for a claim of this host although it has no attachment.
+func (l *listener) protest(ctx context.Context, cause error) error {
+	ctx, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
+	defer cancel()
+	lease, err := l.client.Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil || !validLease(lease, l.generation) || lease.Annotations[challengeKey] == "" {
+		return cause
+	}
+	l.shut = func() error { return nil } // nothing is attached
+	return l.witness(ctx, lease, 0, func(also func() error) error { return errors.Join(cause, also()) })
 }
 
 func (l *listener) realized(ctx context.Context, seq int64) error {
@@ -483,24 +522,26 @@ type finding struct {
 }
 
 func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started time.Duration) error {
-	c, s := l.cfg, l.cfg.Edge.Service
+	return l.witness(ctx, lease, started, func(also func() error) error { return l.ready(ctx, 0, also) })
+}
+
+// witness collects every trace of the address on this host. No failure hides
+// what the other sources know.
+func (l *listener) witness(ctx context.Context, lease *leasev1.Lease, started time.Duration, with func(also func() error) error) error {
+	s := l.cfg.Edge.Service
 	l.challenge, l.nonce = lease.Annotations[challengeKey], ""
-	local, err := signal.Local(s.IP, s.Device)
-	f := finding{local: local, contested: errors.Is(err, signal.ErrConflict), speaker: -1, broken: err}
-	if err != nil && !f.contested {
-		return err
-	}
-	err = l.ready(ctx, 0, func() error {
-		routes, err := c.advertisements(ctx, l.index)
+	local, err := l.table(s.IP, s.Device)
+	f := finding{local: local, contested: errors.Is(err, signal.ErrConflict), speaker: -1}
+	f.broken = errors.Join(err, with(func() error {
+		routes, err := l.paths(ctx)
 		if err != nil {
 			return err
 		}
 		_, seen := routes[s.IP]
-		f.speaker = c.candidate(routes)
+		f.speaker = l.cfg.candidate(routes)
 		f.contested = f.contested || seen && f.speaker < 0
 		return nil
-	})
-	f.broken = errors.Join(f.broken, err)
+	}))
 	return l.conclude(ctx, lease, started, f)
 }
 
@@ -520,7 +561,7 @@ func (l *listener) conclude(ctx context.Context, lease *leasev1.Lease, started t
 			return err
 		}
 	}
-	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Node: l.index, Speaker: f.speaker, Local: f.local}
+	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Last: l.last, Node: l.index, Speaker: f.speaker, Local: f.local}
 	if broken != nil {
 		// The fault may have used up all the time. A late objection counts.
 		r.Nonce = ""
@@ -529,8 +570,10 @@ func (l *listener) conclude(ctx context.Context, lease *leasev1.Lease, started t
 		defer cancel()
 	}
 	if err := l.report(ctx, r); err != nil || broken != nil {
+		l.last = ""
 		return errors.Join(broken, err)
 	}
+	l.last = l.challenge
 	if f.local {
 		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
 	}
