@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	leasev1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 
@@ -271,6 +272,20 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 	return func() { cancel(); <-done }, nil
 }
 
+// silence is a request without any answer from the API server. It extends no
+// permit, but it is no reason to end one before its own deadline either.
+type silence struct{ error }
+
+func (s silence) Unwrap() error { return s.error }
+
+func unanswered(err error) error {
+	var answer apierrors.APIStatus
+	if err == nil || errors.As(err, &answer) {
+		return err
+	}
+	return silence{err}
+}
+
 func (l *listener) run(ctx context.Context) (err error) {
 	if err = l.detach(ctx); err != nil {
 		return err
@@ -293,11 +308,14 @@ func (l *listener) run(ctx context.Context) (err error) {
 		stop()
 		if err != nil {
 			l.nonce = ""
-			if closeErr := f.Set(0); closeErr != nil {
-				return errors.Join(err, closeErr)
+			var quiet silence
+			if !errors.As(err, &quiet) {
+				if closeErr := f.Set(0); closeErr != nil {
+					return errors.Join(err, closeErr)
+				}
 			}
 			if err.Error() != previous {
-				log.Printf("service closed: %v", err)
+				log.Printf("service not renewed: %v", err)
 				previous = err.Error()
 			}
 		} else if l.nonce != "" {
@@ -371,7 +389,7 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Node: l.index, Speaker: speaker, Local: local}
 	slot, err := l.client.Get(ctx, reportName(l.index), metav1.GetOptions{})
 	if err != nil {
-		return err
+		return unanswered(err)
 	}
 	if slot.UID == "" || slot.ResourceVersion == "" || slot.DeletionTimestamp != nil || slot.Annotations[generationKey] != l.generation {
 		return errors.New("wrong gateway observation slot")
@@ -382,7 +400,7 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	}
 	slot.Annotations[reportKey] = string(raw)
 	if _, err = l.client.Update(ctx, slot, metav1.UpdateOptions{}); err != nil {
-		return err
+		return unanswered(err)
 	}
 	if local {
 		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
@@ -399,7 +417,7 @@ func (l *listener) step(ctx context.Context) error {
 	}
 	lease, err := l.client.Get(ctx, leaseName, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return unanswered(err)
 	}
 	if !validLease(lease, l.generation) || lease.Annotations[challengeKey] == "" {
 		return errors.New("no active handoff writer")
