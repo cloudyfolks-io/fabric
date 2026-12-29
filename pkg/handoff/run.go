@@ -365,8 +365,12 @@ func (c Config) gather(ctx context.Context, e *elector, nb string, index int, ro
 		return err
 	})
 	if e.service != nil {
+		budget := reportBudget
+		if eligible == nil {
+			budget = ownerBudget
+		}
 		g.Go(func() error {
-			services = e.service.owners(ctx)
+			services = e.service.owners(ctx, budget)
 			return nil
 		})
 	}

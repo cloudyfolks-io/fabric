@@ -30,6 +30,10 @@ const (
 	reportKey    = "fabric.cloudyfolks.io/service-report"
 	grantKey     = "fabric.cloudyfolks.io/service-grant"
 	reportBudget = 700 * time.Millisecond
+	// The first read of a round precedes the Lease write, which needs the
+	// same API. Giving up early would withdraw every load balancer in one
+	// slow write, only to publish it again in the next.
+	ownerBudget = 1200 * time.Millisecond
 
 	// Counted from before the listener's observation. issue() drains a full
 	// permit from after that observation has reached the writer. Stay below
@@ -450,8 +454,8 @@ func (l *listener) step(ctx context.Context) error {
 // Refresh the independent Service evidence before Sync and again before
 // Check. An unavailable or incomplete API read cannot extend a stale
 // listener. Ordinary CGNAT paths need no such permission.
-func (a *serviceAuthority) owners(ctx context.Context) map[string]*claims.Owner {
-	ctx, cancel := context.WithTimeout(ctx, reportBudget)
+func (a *serviceAuthority) owners(ctx context.Context, budget time.Duration) map[string]*claims.Owner {
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	return a.routerServices(ctx)
 }
