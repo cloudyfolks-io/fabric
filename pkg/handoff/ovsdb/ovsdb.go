@@ -39,6 +39,8 @@ type Select struct {
 	Table   string
 	Columns []string
 	Where   []Condition
+	// Set only by Advance. Then it has no columns, and no rows as a result.
+	mutations []Condition
 }
 
 // Condition is a column, a function and a value in OVSDB notation.
@@ -101,6 +103,19 @@ func ReadSince(ctx context.Context, remotes, database string, last Version, sele
 		case <-time.After(pause):
 		}
 	}
+}
+
+// Advance increments the sequence number of the northbound database, as the
+// OVN tools do before they wait. Whoever has reached the new number has seen
+// every change committed before the call. Repeating it is harmless.
+func Advance(ctx context.Context, remotes string) error {
+	rows, err := Read(ctx, remotes, Northbound,
+		Select{Table: "NB_Global", mutations: []Condition{{"nb_cfg", "+=", 1}}},
+		Select{Table: "NB_Global", Columns: []string{"nb_cfg"}})
+	if err == nil && len(rows[1]) != 1 {
+		err = errors.New("missing or duplicate NB_Global row")
+	}
+	return err
 }
 
 // Refused is the leader's own answer. Asking again would not change it.
@@ -219,6 +234,10 @@ func transaction(id int, database string, selects []Select) request {
 		if where == nil {
 			where = []Condition{}
 		}
+		if s.mutations != nil {
+			params = append(params, map[string]any{"op": "mutate", "table": s.Table, "where": where, "mutations": s.mutations})
+			continue
+		}
 		params = append(params, map[string]any{"op": "select", "table": s.Table, "where": where, "columns": s.Columns})
 	}
 	return request{id, "transact", params}
@@ -326,15 +345,24 @@ func ask(ctx context.Context, server, database string, last Version, selects []S
 	if version.known() && version == last {
 		return nil, version, nil
 	}
-	if err = s.send(transaction(1, database, selects), role(2)); err != nil {
+	requests := []any{transaction(1, database, selects)}
+	// A cluster answers a write once it is committed, which proves more than
+	// a role. Answers to later requests would overtake it.
+	writes := slices.ContainsFunc(selects, func(s Select) bool { return s.mutations != nil })
+	if !writes {
+		requests = append(requests, role(2))
+	}
+	if err = s.send(requests...); err != nil {
 		return nil, Version{}, err
 	}
 	raw, err := s.result(1)
 	if err != nil {
 		return nil, Version{}, err
 	}
-	if _, err = s.leads(2); err != nil {
-		return nil, Version{}, err
+	if !writes {
+		if _, err = s.leads(2); err != nil {
+			return nil, Version{}, err
+		}
 	}
 	rows, err := Parse(raw, len(selects))
 	return rows, version, err
@@ -347,6 +375,7 @@ func Parse(raw []byte, n int) ([][]Row, error) {
 	var results []*struct {
 		Error, Details string
 		Rows           []Row
+		Count          *int // of a mutation
 	}
 	if err := dec.Decode(&results); err != nil {
 		return nil, fmt.Errorf("invalid OVSDB result: %w", err)
@@ -366,7 +395,7 @@ func Parse(raw []byte, n int) ([][]Row, error) {
 	}
 	rows := make([][]Row, n)
 	for i, r := range results {
-		if r == nil || r.Rows == nil {
+		if r == nil || r.Rows == nil && r.Count == nil {
 			return nil, fmt.Errorf("missing OVSDB result %d", i)
 		}
 		rows[i] = r.Rows

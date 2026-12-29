@@ -29,7 +29,7 @@ type server struct {
 	leader         atomic.Bool
 	loses, silent  bool
 	model, refusal string
-	reads          atomic.Int32
+	reads, bumps   atomic.Int32
 	cluster        string
 	index          atomic.Int64
 	commits        bool // another entry right before each read
@@ -83,6 +83,18 @@ func (s *server) talk(conn net.Conn) {
 				"cid": []any{"uuid", s.cluster}, "index": index}}}}
 		} else {
 			s.reads.Add(1)
+			if op := r.Params[1].(map[string]any); op["op"] == "mutate" {
+				s.bumps.Add(1)
+				result = append([]any{map[string]any{"count": 1}}, result.([]any)...)
+				if s.refusal != "" {
+					result = []any{map[string]any{"error": s.refusal}}
+				}
+				// The cluster commits it first. Other answers overtake it.
+				time.AfterFunc(20*time.Millisecond, func() {
+					_ = json.NewEncoder(conn).Encode(map[string]any{"id": r.ID, "result": result, "error": nil})
+				})
+				continue
+			}
 			if s.commits {
 				s.index.Add(1)
 			}
@@ -170,6 +182,14 @@ func TestADeadHostCostsNoRound(t *testing.T) {
 		require.NoError(t, err)
 		require.Less(t, took, hedge, "did not remember the leader")
 	}
+}
+
+func TestAdvance(t *testing.T) {
+	follower, leader := &server{name: "a"}, lead(&server{name: "b"})
+	require.NoError(t, Advance(t.Context(), cluster(t, follower, leader)))
+	require.Zero(t, follower.bumps.Load())
+	require.EqualValues(t, 1, leader.bumps.Load())
+	require.Error(t, Advance(t.Context(), cluster(t, lead(&server{refusal: "constraint violation"}))))
 }
 
 func TestAnUnchangedDatabaseIsNotReadAgain(t *testing.T) {

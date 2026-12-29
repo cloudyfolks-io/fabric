@@ -726,7 +726,7 @@ func TestRevisionCAS(t *testing.T) {
 	for _, bindings := range [][]binding{nil, tenants()} {
 		args := v.updateArgs(projection{writer: "new", revision: "next", bindings: bindings})
 		id := strings.TrimPrefix(p.transitPort, "@")
-		want := []string{"--wait=sb", "--", "wait-until", lsp, id, revisionKey + "=revision", "--", "remove", lsp, id, "external_ids", "fabric_handoff_revision", "--", "set", lsp, id}
+		want := []string{"--", "wait-until", lsp, id, revisionKey + "=revision", "--", "remove", lsp, id, "external_ids", "fabric_handoff_revision", "--", "set", lsp, id}
 		if len(args) < len(want) || !slices.Equal(want, args[:len(want)]) || !slices.Contains(args, revisionKey+`="next"`) {
 			t.Fatalf("no atomic CAS: %v", args)
 		}

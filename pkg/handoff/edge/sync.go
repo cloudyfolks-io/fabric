@@ -153,13 +153,15 @@ func (v *Snapshot) Promote(ctx context.Context, db, writer, local string) error 
 	// and a separate Sync must first agree on the new DC chassis.
 	next.service = serviceBinding{}
 	next.preferred, next.writer, next.revision = local, writerID(writer), rand.Text()
-	return v.write(ctx, db, next)
+	return v.write(ctx, db, "--wait=sb", next)
 }
 
 // Sync may be called only after acquiring or renewing the lease. A new
 // tenure must use a fresh writer nonce even if the same chassis takes over.
 // A promotion always changes the revision, including when routes agree.
-// Success alone grants nothing, only a Check of a later snapshot does.
+// Success alone grants nothing, only a Check of a later snapshot does. The
+// databases still compute the flows of a write when it returns. The sequence
+// number from Check covers it, and a permit must wait for a chassis to reach it.
 func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) error {
 	v.serviceOwner = ""
 	if writer == "" {
@@ -174,7 +176,14 @@ func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[strin
 		return nil
 	}
 	next.revision = rand.Text()
-	return v.write(ctx, db, next)
+	err := v.write(ctx, db, "--wait=none", next)
+	if err == nil {
+		err = ovsdb.Advance(ctx, db)
+	}
+	if err != nil {
+		v.expected = ""
+	}
+	return err
 }
 
 // A wait-until alone checks only nbctl's local IDL. Removing a map key
@@ -188,7 +197,7 @@ func revisionGuard(port row) []string {
 func (v *Snapshot) updateArgs(next projection) []string {
 	c, s := v.cfg, v.state
 	attachment, _ := s.named(lsp, c.TransitSwitch+"-"+c.Name)
-	args := append([]string{"--wait=sb"}, revisionGuard(attachment)...)
+	args := revisionGuard(attachment)
 	encoded := c.build(v.plan.wire, next)
 	args = append(args, "--", "set", lsp, attachment.one("_uuid"))
 	fields := row{
@@ -243,9 +252,9 @@ func (v *Snapshot) updateArgs(next projection) []string {
 		"--", "add", ls, v.sw.one("_uuid"), "acls", strings.Join(encoded.transitACLs, ","))
 }
 
-func (v *Snapshot) write(ctx context.Context, db string, next projection) error {
+func (v *Snapshot) write(ctx context.Context, db, wait string, next projection) error {
 	v.expected = ""
-	if _, err := nb(ctx, db, v.updateArgs(next)...); err != nil {
+	if _, err := nb(ctx, db, append([]string{wait}, v.updateArgs(next)...)...); err != nil {
 		return err
 	}
 	v.expected = next.revision
