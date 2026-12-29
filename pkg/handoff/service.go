@@ -10,25 +10,35 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	leasev1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
 )
 
 const (
-	challengeKey  = "fabric.cloudyfolks.io/service-challenge"
-	reportKey     = "fabric.cloudyfolks.io/service-report"
-	grantKey      = "fabric.cloudyfolks.io/service-grant"
-	servicePermit = 2 * time.Second
-	reportBudget  = 700 * time.Millisecond
+	challengeKey = "fabric.cloudyfolks.io/service-challenge"
+	reportKey    = "fabric.cloudyfolks.io/service-report"
+	grantKey     = "fabric.cloudyfolks.io/service-grant"
+	reportBudget = 700 * time.Millisecond
+	// The first read of a round precedes the Lease write, which needs the
+	// same API. Giving up early would withdraw every load balancer in one
+	// slow write, only to publish it again in the next.
+	ownerBudget = 1200 * time.Millisecond
+
+	// Counted from before the listener's observation. issue() drains a full
+	// permit from after that observation has reached the writer. Stay below
+	// it by more than any difference between two boot clocks.
+	servicePermit = permit - 200*time.Millisecond
 )
 
 func newChallenge() string        { return rand.Text() }
@@ -142,23 +152,34 @@ func (c Config) selectService(ctx context.Context, e *elector, routes map[string
 	}
 	ctx, cancel := context.WithTimeout(ctx, reportBudget)
 	defer cancel()
+	reports := make(chan string, 1)
+	go func() { reports <- e.reports(ctx, len(c.Gateways), i) }()
 	term, err := e.service.reader.Read(ctx)
-	if err == nil && term.Index == i && term.UID != "" {
-		if nonce := e.reports(ctx, len(c.Gateways), i); nonce != "" {
-			return &serviceRound{Election: term, Nonce: nonce}
-		}
+	if err != nil || term.Index != i || term.UID == "" {
+		cancel()
+	}
+	if nonce := <-reports; nonce != "" && ctx.Err() == nil {
+		return &serviceRound{Election: term, Nonce: nonce}
 	}
 	delete(routes, ip)
 	return nil
 }
 
-func (c Config) recheckService(ctx context.Context, e *elector, round *serviceRound, routes map[string]edge.Advertisement, listeners map[string]bool) bool {
-	if round != nil && c.candidate(routes) == round.Index && listeners[c.Edge.Chassis[round.Index]] {
-		ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
-		defer cancel()
-		if current, err := e.service.reader.Read(ctx); err == nil && current == round.Election {
-			return true
-		}
+func (a *serviceAuthority) election(ctx context.Context) *signal.Election {
+	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	current, err := a.reader.Read(ctx)
+	if err != nil {
+		return nil
+	}
+	return &current
+}
+
+// The current election must have been read after the projection was written.
+func (c Config) recheckService(round *serviceRound, current *signal.Election, routes map[string]edge.Advertisement, listeners map[string]bool) bool {
+	if round != nil && current != nil && *current == round.Election &&
+		c.candidate(routes) == round.Index && listeners[c.Edge.Chassis[round.Index]] {
+		return true
 	}
 	delete(routes, c.Edge.Service.IP)
 	return false
@@ -204,8 +225,10 @@ func (e *elector) issue(ctx context.Context, round *serviceRound, seq int64, cut
 	s.last, s.drainUntil = round.Election, now+permit
 	out, err := e.client.Update(ctx, l, metav1.UpdateOptions{})
 	if err != nil {
+		e.unanswered = l
 		return err
 	}
+	e.unanswered = nil
 	if !validLease(out, e.generation) || out.UID != e.uid || out.ResourceVersion == e.written ||
 		*out.Spec.HolderIdentity != e.identity || out.Annotations[grantKey] != string(raw) || out.Annotations[challengeKey] != s.challenge {
 		return errors.New("unconfirmed service grant")
@@ -253,6 +276,20 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 	return func() { cancel(); <-done }, nil
 }
 
+// silence is a request without any answer from the API server. It extends no
+// permit, but it is no reason to end one before its own deadline either.
+type silence struct{ error }
+
+func (s silence) Unwrap() error { return s.error }
+
+func unanswered(err error) error {
+	var answer apierrors.APIStatus
+	if err == nil || errors.As(err, &answer) {
+		return err
+	}
+	return silence{err}
+}
+
 func (l *listener) run(ctx context.Context) (err error) {
 	if err = l.detach(ctx); err != nil {
 		return err
@@ -275,11 +312,13 @@ func (l *listener) run(ctx context.Context) (err error) {
 		stop()
 		if err != nil {
 			l.nonce = ""
-			if closeErr := f.Set(0); closeErr != nil {
-				return errors.Join(err, closeErr)
+			if _, quiet := errors.AsType[silence](err); !quiet {
+				if closeErr := f.Set(0); closeErr != nil {
+					return errors.Join(err, closeErr)
+				}
 			}
 			if err.Error() != previous {
-				log.Printf("service closed: %v", err)
+				log.Printf("service not renewed: %v", err)
 				previous = err.Error()
 			}
 		} else if l.nonce != "" {
@@ -296,19 +335,39 @@ func (l *listener) run(ctx context.Context) (err error) {
 
 func (l *listener) realized(ctx context.Context, seq int64) error {
 	c, s := l.cfg, l.cfg.Edge.Service
-	data, err := southbound(ctx, c.Southbound, "get", "Port_Binding", s.Port(l.index), "chassis", "up",
-		"--", "get", "Chassis", c.Edge.Chassis[l.index], "_uuid")
+	data, err := southbound(ctx, c.Southbound,
+		sbSelect("Port_Binding", "logical_port,chassis", ovsdb.Equal("logical_port", s.Port(l.index)), ovsdb.Equal("up", true)),
+		sbSelect("Chassis", "name,_uuid", ovsdb.Equal("name", c.Edge.Chassis[l.index])))
 	if err != nil {
 		return err
 	}
-	fields := strings.Fields(data)
-	if len(fields) != 3 || fields[0] != fields[2] || fields[1] != "true" {
+	port, err := references(data[0], "logical_port", "chassis")
+	if err != nil {
+		return err
+	}
+	chassis, err := references(data[1], "name", "_uuid")
+	if err != nil {
+		return err
+	}
+	if id := port[s.Port(l.index)]; id == "" || id != chassis[c.Edge.Chassis[l.index]] {
 		return errors.New("wrong or down service binding")
 	}
 	if seq > 0 {
 		return applied(ctx, c.Southbound, c.Edge.Chassis[l.index], seq)
 	}
 	return nil
+}
+
+// The attachment and its realized binding. Nothing cancels the others on a
+// failure, because port may be in the middle of replacing the attachment.
+func (l *listener) ready(ctx context.Context, seq int64, also func() error) error {
+	var g errgroup.Group
+	g.Go(func() error { return l.port(ctx) })
+	g.Go(func() error { return l.realized(ctx, seq) })
+	if also != nil {
+		g.Go(also)
+	}
+	return g.Wait()
 }
 
 func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started time.Duration) error {
@@ -318,7 +377,11 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	if err != nil {
 		return err
 	}
-	routes, err := c.advertisements(ctx, l.index)
+	var routes map[string]edge.Advertisement
+	err = l.ready(ctx, 0, func() (err error) {
+		routes, err = c.advertisements(ctx, l.index)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -326,16 +389,16 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	if local != (speaker == l.index) || speaker < 0 {
 		return fmt.Errorf("local table and BGP disagree or missing (node %d local %t speaker %d)", l.index, local, speaker)
 	}
-	if err = l.port(ctx); err != nil {
-		return err
-	}
-	if err = l.realized(ctx, 0); err != nil {
-		return err
+	if !local {
+		// Before any request that may stay unanswered.
+		if err = l.filter.Set(0); err != nil {
+			return err
+		}
 	}
 	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Node: l.index, Speaker: speaker, Local: local}
 	slot, err := l.client.Get(ctx, reportName(l.index), metav1.GetOptions{})
 	if err != nil {
-		return err
+		return unanswered(err)
 	}
 	if slot.UID == "" || slot.ResourceVersion == "" || slot.DeletionTimestamp != nil || slot.Annotations[generationKey] != l.generation {
 		return errors.New("wrong gateway observation slot")
@@ -346,12 +409,10 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	}
 	slot.Annotations[reportKey] = string(raw)
 	if _, err = l.client.Update(ctx, slot, metav1.UpdateOptions{}); err != nil {
-		return err
+		return unanswered(err)
 	}
 	if local {
 		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
-	} else {
-		return l.filter.Set(0)
 	}
 	return nil
 }
@@ -363,7 +424,7 @@ func (l *listener) step(ctx context.Context) error {
 	}
 	lease, err := l.client.Get(ctx, leaseName, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return unanswered(err)
 	}
 	if !validLease(lease, l.generation) || lease.Annotations[challengeKey] == "" {
 		return errors.New("no active handoff writer")
@@ -381,10 +442,7 @@ func (l *listener) step(ctx context.Context) error {
 		return errors.New("mismatched service grant")
 	}
 	l.nonce = "" // at most one Set for this observation, including after a pause
-	if err = l.port(ctx); err != nil {
-		return err
-	}
-	if err = l.realized(ctx, grant.Sequence); err != nil {
+	if err = l.ready(ctx, grant.Sequence, nil); err != nil {
 		return err
 	}
 	if ok, err := signal.Local(l.cfg.Edge.Service.IP, l.cfg.Edge.Service.Device); err != nil || !ok {
@@ -399,12 +457,8 @@ func (l *listener) step(ctx context.Context) error {
 // Refresh the independent Service evidence before Sync and again before
 // Check. An unavailable or incomplete API read cannot extend a stale
 // listener. Ordinary CGNAT paths need no such permission.
-func (a *serviceAuthority) observeOwners(ctx context.Context, routes map[string]edge.Advertisement) {
-	ctx, cancel := context.WithTimeout(ctx, reportBudget)
+func (a *serviceAuthority) owners(ctx context.Context, budget time.Duration) map[string]*claims.Owner {
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	owners := a.routerServices(ctx)
-	for ip, ad := range routes {
-		ad.Frontend = owners[ip]
-		routes[ip] = ad
-	}
+	return a.routerServices(ctx)
 }

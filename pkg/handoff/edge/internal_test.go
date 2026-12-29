@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 func TestServiceOnInternalSwitches(t *testing.T) {
@@ -139,10 +140,14 @@ func TestServiceOnInternalSwitches(t *testing.T) {
 func TestOrdinaryPortIndex(t *testing.T) {
 	// The same UUID can appear in the membership index and a full Service
 	// query. The index must never replace a listener record or a router patch.
-	raw := []byte(`{"headings":["_uuid","tag","tag_request","parent_name","options"],"data":[[["uuid","listener"],["set",[]],["set",[]],["set",[]],["map",[]]]]}
- {"headings":["_uuid","name"],"data":[[["uuid","listener"],"vip"]]}`)
-	q := []query{ordinaryPorts, {lsp, "_uuid,name", "name=vip"}}
-	s, err := decode(q, raw)
+	raw := []byte(`[{"rows":[{"_uuid":["uuid","listener"],"tag":["set",[]],"tag_request":["set",[]],"parent_name":["set",[]],"options":["map",[]]}]},
+ {"rows":[{"_uuid":["uuid","listener"],"name":"vip"}]}]`)
+	q := []query{ordinaryPorts, {lsp, "_uuid,name", equal("name", "vip")}}
+	rows, err := ovsdb.Parse(raw, len(q))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := decode(q, rows)
 	if err != nil || s[ordinary]["listener"] == nil || s[lsp]["listener"].one("name") != "vip" {
 		t.Fatalf("incorrect port index: %v %v", s, err)
 	}

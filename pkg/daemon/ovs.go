@@ -347,18 +347,19 @@ func (c *Controller) configExternalBridge(provider, bridge, nic string, exchange
 				continue
 			}
 
-			if owned {
+			switch {
+			case owned:
 				klog.Infof("Removing unmanaged port %s from bridge %s", port, bridge)
 				if err = c.removeProviderNic(port, bridge); err != nil {
 					return fmt.Errorf("failed to remove port %s from OVS bridge %s: %w", port, bridge, err)
 				}
-			} else if c.handoff.matches(provider) {
+			case c.handoff.matches(provider):
 				// Unmanaged trunk ports would bypass LOCAL and expose the
 				// reserved VLANs. Only OVN patch ports may carry them.
 				if err := c.handoff.checkBridgePort(port); err != nil {
 					return err
 				}
-			} else {
+			default:
 				klog.Infof("Port %s on bridge %s has different vendor, skipping removal", port, bridge)
 			}
 		}

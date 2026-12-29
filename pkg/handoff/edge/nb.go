@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 const (
@@ -31,44 +32,50 @@ const (
 	partID  = "external_ids:fabric_handoff_part"
 )
 
-// One ovn-nbctl invocation for a consistent read. A missing referenced row
+// One OVSDB transaction for a consistent read. A missing referenced row
 // (including a workload port on either switch) causes verification to fail.
 type query struct {
-	table, columns, condition string
+	table, columns string
+	where          []ovsdb.Condition
 }
 
 // Normal ports can also appear as a fully inspected listener. Keep
 // their smaller membership index separate from the complete rows.
 const ordinary = "ordinary_ports"
 
-var ordinaryPorts = query{lsp, "_uuid,tag,tag_request,parent_name,options", `type=""`}
+var ordinaryPorts = query{ordinary, "_uuid,tag,tag_request,parent_name,options", equal("type", "")}
+
+func equal(column, value string) []ovsdb.Condition {
+	return []ovsdb.Condition{ovsdb.Equal(column, value)}
+}
 
 func (c Config) queries() []query {
+	owned := []ovsdb.Condition{{"external_ids", "includes", []any{"map", [][]string{{strings.TrimPrefix(ownerID, "external_ids:"), c.Name}}}}}
 	const (
 		ports    = "_uuid,name,type,enabled,addresses,options,tag,tag_request,parent_name,external_ids"
 		switches = "_uuid,name,ports,acls,load_balancer,load_balancer_group,forwarding_groups,other_config,external_ids"
 	)
 	queries := []query{
-		{global, "_uuid,nb_cfg", ""},
-		{ls, switches, ""},
-		{lsp, ports, "type=localnet"},
-		{lsp, ports, "type=router"},
+		{global, "_uuid,nb_cfg", nil},
+		{ls, switches, nil},
+		{lsp, ports, equal("type", "localnet")},
+		{lsp, ports, equal("type", "router")},
 		ordinaryPorts,
-		{router, "_uuid,name,enabled,ports,static_routes,policies,nat,load_balancer,load_balancer_group,options,external_ids", ""},
-		{lrp, "_uuid,name,enabled,networks,mac,peer,gateway_chassis,ha_chassis_group,options,external_ids", ""},
-		{gateway, "_uuid,name,chassis_name,priority,options,external_ids", ""},
-		{route, "_uuid,ip_prefix,nexthop,output_port,route_table,policy,bfd,options,external_ids", ""},
-		{nat, "_uuid,external_ip,logical_ip,type,gateway_port,logical_port,external_mac,options,external_ids", ""},
-		{lb, "_uuid,protocol,vips,external_ids", ""},
-		{lbGroup, "_uuid,load_balancer", ""},
-		{policy, "_uuid,priority,match,action,nexthop,nexthops,options,external_ids", ownerID + "=" + c.Name},
-		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", ownerID + "=" + c.Name},
+		{router, "_uuid,name,enabled,ports,static_routes,policies,nat,load_balancer,load_balancer_group,options,external_ids", nil},
+		{lrp, "_uuid,name,enabled,networks,mac,peer,gateway_chassis,ha_chassis_group,options,external_ids", nil},
+		{gateway, "_uuid,name,chassis_name,priority,options,external_ids", nil},
+		{route, "_uuid,ip_prefix,nexthop,output_port,route_table,policy,bfd,options,external_ids", nil},
+		{nat, "_uuid,external_ip,logical_ip,type,gateway_port,logical_port,external_mac,options,external_ids", nil},
+		{lb, "_uuid,protocol,vips,external_ids", nil},
+		{lbGroup, "_uuid,load_balancer", nil},
+		{policy, "_uuid,priority,match,action,nexthop,nexthops,options,external_ids", owned},
+		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", owned},
 	}
 	if c.Service != nil {
 		// Only the ordinary port membership and options are known. Read the exact listener
 		// records even before preparation to refuse adoption.
 		for i := range c.Chassis {
-			queries = append(queries, query{lsp, ports + ",port_security,dhcpv4_options,dhcpv6_options,dynamic_addresses,ha_chassis_group", "name=" + c.Service.Port(i)})
+			queries = append(queries, query{lsp, ports + ",port_security,dhcpv4_options,dhcpv6_options,dynamic_addresses,ha_chassis_group", equal("name", c.Service.Port(i))})
 		}
 	}
 	return queries
@@ -142,56 +149,57 @@ func (r row) read(column string, cell any) error {
 	return nil
 }
 
-func decode(queries []query, raw []byte) (snapshot, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
+func decode(queries []query, results [][]ovsdb.Row) (snapshot, error) {
+	if len(results) != len(queries) {
+		return nil, errors.New("incomplete northbound read")
+	}
 	out := snapshot{}
-	for _, q := range queries {
-		var table struct {
-			Headings []string `json:"headings"`
-			Data     [][]any  `json:"data"`
+	for i, q := range queries {
+		if out[q.table] == nil {
+			out[q.table] = map[string]row{}
 		}
-		if err := dec.Decode(&table); err != nil {
-			return nil, fmt.Errorf("read %s: %w", q.table, err)
-		}
-		if strings.Join(table.Headings, ",") != q.columns {
-			return nil, fmt.Errorf("wrong columns for %s", q.table)
-		}
-		key := q.table
-		if q == ordinaryPorts {
-			key = ordinary
-		}
-		if out[key] == nil {
-			out[key] = map[string]row{}
-		}
-		for _, data := range table.Data {
-			if len(data) != len(table.Headings) {
-				return nil, fmt.Errorf("short row in %s", q.table)
+		columns := strings.Split(q.columns, ",")
+		for _, data := range results[i] {
+			if len(data) != len(columns) {
+				return nil, fmt.Errorf("wrong columns for %s", q.table)
 			}
 			item := row{}
-			for i, value := range data {
-				if err := item.read(table.Headings[i], value); err != nil {
+			for _, column := range columns {
+				value, ok := data[column]
+				if !ok {
+					return nil, fmt.Errorf("missing column %s in %s", column, q.table)
+				}
+				if err := item.read(column, value); err != nil {
 					return nil, fmt.Errorf("read %s: %w", q.table, err)
 				}
 			}
 			id := item.one("_uuid")
-			if id == "" || out[key][id] != nil {
+			if id == "" || out[q.table][id] != nil {
 				return nil, fmt.Errorf("missing or duplicate UUID in %s", q.table)
 			}
-			out[key][id] = item
+			out[q.table][id] = item
 		}
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing OVSDB output")
-	}
 	return out, nil
+}
+
+// patience is in seconds. A round has its own deadline. Maintenance has none and
+// waits with the link closed, while every hypervisor of a large region may
+// recompute all its flows more than once. Giving up there leaves the interlock
+// behind although the write succeeded.
+func patience(ctx context.Context) string {
+	if _, ok := ctx.Deadline(); ok {
+		return "8"
+	}
+	return "60"
 }
 
 func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
 	if db == "" {
 		return nil, errors.New("an explicit OVN northbound address is required")
 	}
-	base := []string{"--timeout=8", "--db=" + db}
+	// Write to the leader of the preceding read at once.
+	base := []string{"--timeout=" + patience(ctx), "--no-shuffle-remotes", "--db=" + ovsdb.Ordered(db)}
 	if strings.HasPrefix(db, "ssl:") {
 		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
 	}
@@ -206,24 +214,30 @@ func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
 }
 
 func (c Config) read(ctx context.Context, db string) (snapshot, error) {
+	s, _, err := c.readSince(ctx, db, ovsdb.Version{})
+	return s, err
+}
+
+// A nil snapshot without an error means that nothing changed since then.
+func (c Config) readSince(ctx context.Context, db string, last ovsdb.Version) (snapshot, ovsdb.Version, error) {
 	if err := c.Validate(); err != nil {
-		return nil, err
+		return nil, last, err
 	}
 	queries := c.queries()
-	args := []string{"--format=json"}
-	for _, q := range queries {
-		args = append(args, "--", "--columns="+q.columns)
-		if q.condition == "" {
-			args = append(args, "list", q.table)
-		} else {
-			args = append(args, "find", q.table, q.condition)
+	selects := make([]ovsdb.Select, len(queries))
+	for i, q := range queries {
+		table := q.table
+		if table == ordinary {
+			table = lsp
 		}
+		selects[i] = ovsdb.Select{Table: table, Columns: strings.Split(q.columns, ","), Where: q.where}
 	}
-	out, err := nb(ctx, db, args...)
-	if err != nil {
-		return nil, err
+	results, version, err := ovsdb.ReadSince(ctx, db, ovsdb.Northbound, last, selects...)
+	if err != nil || results == nil {
+		return nil, version, err
 	}
-	return decode(queries, out)
+	s, err := decode(queries, results)
+	return s, version, err
 }
 
 func assignments(r row) []string {

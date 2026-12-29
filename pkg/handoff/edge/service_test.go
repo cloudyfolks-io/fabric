@@ -2,6 +2,7 @@ package edge
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -54,14 +55,15 @@ func serviceRoundtrip(t *testing.T, db string) {
 	routes, owners := serviceRoutes(c)
 	sync := func(want string) {
 		t.Helper()
-		if _, err := v.Sync(ctx, db, "writer", routes, owners); err != nil {
+		if err := v.Sync(ctx, db, "writer", routes, owners); err != nil {
 			t.Fatal(err)
 		}
-		if v.ServiceOwner() != want {
-			t.Fatalf("Sync yielded %q, want %q", v.ServiceOwner(), want)
+		if v.ServiceOwner() != "" {
+			t.Fatalf("Sync alone yielded service owner %q", v.ServiceOwner())
 		}
-		if _, err := v.Check(ctx, db, "writer", routes, owners); err != nil {
-			t.Fatal(err)
+		wrote := v.expected != v.plan.revision
+		if seq, err := fresh(t, v, db, "writer", routes, owners); err != nil || seq < v.Advanced() || wrote != (v.Advanced() > 0) {
+			t.Fatalf("sequence %d after a write %t that needs %d: %v", seq, wrote, v.Advanced(), err)
 		}
 		if v.ServiceOwner() != want {
 			t.Fatalf("Check yielded %q, want %q", v.ServiceOwner(), want)
@@ -74,9 +76,22 @@ func serviceRoundtrip(t *testing.T, db string) {
 	ip := c.Service.IP
 	sync("gw1")
 	sync("gw1")
+	// Changes since the evidence for Sync. One of a tenant leaves the
+	// service alone, one of the service leaves nobody to grant it to.
+	if err := v.Sync(ctx, db, "writer", routes, owners); err != nil {
+		t.Fatal(err)
+	}
+	for want, later := range map[string]map[string]Advertisement{"gw1": {ip: routes[ip]}, "": maps.Clone(routes)} {
+		if want == "" {
+			delete(later, ip)
+		}
+		if seq, err := fresh(t, v, db, "writer", later, owners); !errors.Is(err, ErrProjectionChanged) || seq <= 0 || v.ServiceOwner() != want {
+			t.Fatalf("change during a round: %d %v, service owner %q, want %q", seq, err, v.ServiceOwner(), want)
+		}
+	}
 	old, _ := v.state.named(lsp, c.Service.Port(0))
 	owners[c.Name+"-dc"] = "gw2"
-	if _, err := v.Check(ctx, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
+	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
 		t.Fatalf("changed DC owner accepted: %v", err)
 	}
 	sync("gw1")
@@ -87,7 +102,7 @@ func serviceRoundtrip(t *testing.T, db string) {
 		t.Fatal("listener switch port replaced")
 	}
 	run("lb-add", "conflict", ip+":443", "192.0.2.66:80", "tcp")
-	if _, err := v.Check(ctx, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
+	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
 		t.Fatalf("unrelated Service VIP accepted: %v", err)
 	}
 	v = read("")
@@ -96,7 +111,7 @@ func serviceRoundtrip(t *testing.T, db string) {
 	v = read("")
 	sync("gw3")
 	run("lr-route-add", tenants()[1].Router, ip+"/32", "100.70.0.1")
-	if _, err := v.Check(ctx, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
+	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
 		t.Fatalf("competing tenant VIP route accepted: %v", err)
 	}
 	v = read("")

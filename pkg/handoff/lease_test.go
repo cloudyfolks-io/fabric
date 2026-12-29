@@ -2,6 +2,7 @@ package handoff
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"testing"
@@ -20,7 +21,8 @@ type memoryLease struct {
 
 func newLease() *memoryLease {
 	return &memoryLease{row: coordination.Lease{ObjectMeta: metav1.ObjectMeta{
-		Name: leaseName, ResourceVersion: "1", UID: "one", Annotations: map[string]string{generationKey: "active"}}}}
+		Name: leaseName, ResourceVersion: "1", UID: "one", Annotations: map[string]string{generationKey: "active"},
+	}}}
 }
 
 func (m *memoryLease) candidate(name string) *elector {
@@ -39,7 +41,15 @@ func (m *memoryLease) Update(_ context.Context, l *coordination.Lease, _ metav1.
 	if m.row.ResourceVersion != l.ResourceVersion {
 		return nil, errors.New("conflict")
 	}
-	m.row = *l.DeepCopy()
+	// Like the API, which keeps microseconds.
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return nil, err
+	}
+	m.row = coordination.Lease{}
+	if err := json.Unmarshal(raw, &m.row); err != nil {
+		return nil, err
+	}
 	m.row.ResourceVersion = strconv.Itoa(v + 1)
 	m.now += m.delay
 	if m.fail {
@@ -93,6 +103,13 @@ func TestWriterTenure(t *testing.T) {
 	if first == "" || c.writer != first {
 		t.Fatal("writer must be stable during renewal")
 	}
+	c.abandon()
+	m.now += time.Second
+	expect(t, c, m.now+permit)
+	if c.writer == first {
+		t.Fatal("reused writer after a write without a certain outcome")
+	}
+	first = c.writer
 	m.now += permit
 	expect(t, c, m.now+permit)
 	if c.writer == first {
@@ -165,6 +182,80 @@ func TestDelayedAndUncertainGrants(t *testing.T) {
 			expect(t, c, 0)
 		})
 	}
+}
+
+// A lost answer must not cost six seconds without any gateway. Only the very
+// write that was sent counts, and only while nobody else has written.
+func TestLostAnswerKeepsTheTenure(t *testing.T) {
+	held := func(t *testing.T) (*memoryLease, *elector) {
+		m := newLease()
+		c := m.candidate("owner")
+		expect(t, c, 0)
+		m.now += reservation
+		expect(t, c, m.now+permit)
+		m.now += time.Second
+		m.fail = true
+		expect(t, c, 0)
+		m.fail = false
+		m.now += time.Second
+		return m, c
+	}
+	t.Run("renewal", func(t *testing.T) {
+		m, c := held(t)
+		writer := c.writer
+		next := m.candidate("next")
+		expect(t, next, 0)
+		expect(t, c, m.now+permit)
+		if c.writer != writer {
+			t.Fatal("changed writer within one tenure")
+		}
+		m.now += reservation
+		expect(t, next, 0) // the renewal restarts its observation
+	})
+	t.Run("expired", func(t *testing.T) {
+		m, c := held(t)
+		writer := c.writer
+		m.now += permit
+		expect(t, c, m.now+permit)
+		if c.writer == writer {
+			t.Fatal("reused writer after permit expiry")
+		}
+	})
+	t.Run("first write", func(t *testing.T) {
+		m := newLease()
+		c := m.candidate("owner")
+		expect(t, c, 0)
+		m.now += reservation
+		m.fail = true
+		expect(t, c, 0)
+		m.fail = false
+		expect(t, c, m.now+permit)
+		if c.writer == "" {
+			t.Fatal("no writer identity")
+		}
+	})
+	for name, change := range map[string]func(*memoryLease){
+		"other holder":    func(m *memoryLease) { other := "next"; m.row.Spec.HolderIdentity = &other },
+		"other time":      func(m *memoryLease) { s := metav1.NewMicroTime(time.Now().Add(time.Second)); m.row.Spec.RenewTime = &s },
+		"other term":      func(m *memoryLease) { *m.row.Spec.LeaseTransitions++ },
+		"other challenge": func(m *memoryLease) { m.row.Annotations[challengeKey] = "x" },
+		"other grant":     func(m *memoryLease) { m.row.Annotations[grantKey] = "x" },
+		"recreated":       func(m *memoryLease) { m.row.UID = "two" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, c := held(t)
+			change(m)
+			m.row.ResourceVersion += "0"
+			expect(t, c, 0)
+			m.now += reservation - 1
+			expect(t, c, 0)
+		})
+	}
+	// Without an unanswered write even our own identity is a stranger.
+	m, c := held(t)
+	expect(t, c, m.now+permit)
+	m.row.ResourceVersion += "0"
+	expect(t, c, 0)
 }
 
 type unchanged struct{ *memoryLease }
