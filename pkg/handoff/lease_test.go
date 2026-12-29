@@ -93,6 +93,13 @@ func TestWriterTenure(t *testing.T) {
 	if first == "" || c.writer != first {
 		t.Fatal("writer must be stable during renewal")
 	}
+	c.abandon()
+	m.now += time.Second
+	expect(t, c, m.now+permit)
+	if c.writer == first {
+		t.Fatal("reused writer after a write without a certain outcome")
+	}
+	first = c.writer
 	m.now += permit
 	expect(t, c, m.now+permit)
 	if c.writer == first {

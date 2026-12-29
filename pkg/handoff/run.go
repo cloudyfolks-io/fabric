@@ -478,6 +478,7 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	err = snapshot.Sync(ctx, nb, e.writer, routes, owners)
 	lap.done("write")
 	if err != nil {
+		e.abandon()
 		return fmt.Errorf("synchronize BGP routes: %w", err)
 	}
 	// NAT updates, withdrawals and redirect failover are independent of

@@ -390,6 +390,12 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	if local != (speaker == l.index) || speaker < 0 {
 		return fmt.Errorf("local table and BGP disagree or missing (node %d local %t speaker %d)", l.index, local, speaker)
 	}
+	if !local {
+		// Before any request that may stay unanswered.
+		if err = l.filter.Set(0); err != nil {
+			return err
+		}
+	}
 	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Node: l.index, Speaker: speaker, Local: local}
 	slot, err := l.client.Get(ctx, reportName(l.index), metav1.GetOptions{})
 	if err != nil {
@@ -408,8 +414,6 @@ func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started ti
 	}
 	if local {
 		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
-	} else {
-		return l.filter.Set(0)
 	}
 	return nil
 }
