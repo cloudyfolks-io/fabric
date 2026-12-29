@@ -30,6 +30,10 @@ const (
 	limit = 8 * time.Second        // for callers without a deadline
 	hedge = 100 * time.Millisecond // then stop waiting for the last leader alone
 	pause = 100 * time.Millisecond // between attempts to find a leader
+
+	// A server must tell its role within this time, or the others are asked
+	// again. A dead one would otherwise hide a leader elected meanwhile.
+	prompt = 500 * time.Millisecond
 )
 
 var keyFile, certFile, caFile = "/var/run/tls/key", "/var/run/tls/cert", "/var/run/tls/cacert"
@@ -320,12 +324,15 @@ func (s *session) leads(id int) (Version, error) {
 }
 
 func ask(ctx context.Context, server, database string, last Version, selects []Select) ([][]Row, Version, error) {
-	conn, err := dial(ctx, server)
+	early, cancel := context.WithTimeout(ctx, prompt)
+	defer cancel()
+	conn, err := dial(early, server)
 	if err != nil {
 		return nil, Version{}, err
 	}
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	inTime := context.AfterFunc(early, func() { _ = conn.Close() })
 	s := &session{conn, json.NewDecoder(conn)}
 	role := func(id int) request {
 		return transaction(id, "_Server", []Select{{Table: "Database", Columns: []string{"model", "connected", "leader", "cid", "index"},
@@ -341,6 +348,9 @@ func ask(ctx context.Context, server, database string, last Version, selects []S
 	version, err := s.leads(0)
 	if err != nil {
 		return nil, Version{}, err
+	}
+	if !inTime() {
+		return nil, Version{}, early.Err()
 	}
 	if version.known() && version == last {
 		return nil, version, nil

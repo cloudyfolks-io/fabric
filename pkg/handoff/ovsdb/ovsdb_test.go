@@ -225,7 +225,8 @@ func TestAnUnchangedDatabaseIsNotReadAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	_, _, err := ReadSince(ctx, cluster(t, other), Northbound, next, Select{Table: "T"})
-	require.ErrorContains(t, err, "not the leader")
+	require.Error(t, err)
+	require.EqualValues(t, 0, other.reads.Load(), "loaded a follower")
 	// Rows are never labelled with an entry that came after them.
 	busy := member("one", 9)
 	busy.commits = true
@@ -247,9 +248,17 @@ func TestRepeatsUntilALeaderIsElected(t *testing.T) {
 	name, _, err := read(t, remotes, 2*time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "a", name)
+	// A dead server must not hide the election.
+	next := &server{name: "next"}
+	remotes = cluster(t, &server{silent: true}, &server{name: "follower"}, next)
+	time.AfterFunc(600*time.Millisecond, func() { next.leader.Store(true) })
+	name, took, err := read(t, remotes, 4*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "next", name)
+	require.Less(t, took, 2*time.Second)
 	// The leader's own refusal is final.
 	bad := lead(&server{refusal: "unknown table"})
-	_, took, err := read(t, cluster(t, bad), 2*time.Second)
+	_, took, err = read(t, cluster(t, bad), 2*time.Second)
 	var refused *Refused
 	require.ErrorAs(t, err, &refused)
 	require.Less(t, took, time.Second)
