@@ -279,6 +279,17 @@ func TestASlowLeaderIsReached(t *testing.T) {
 	require.Less(t, took, 4*time.Second)
 }
 
+func TestALateElectionBesideADeadHostIsSeen(t *testing.T) {
+	// The followers are asked once per attempt, and each waits for the dead one.
+	late := &server{name: "late"}
+	remotes := cluster(t, &server{silent: true}, &server{name: "follower"}, late)
+	time.AfterFunc(5500*time.Millisecond, func() { late.leader.Store(true) })
+	name, took, err := read(t, remotes, limit)
+	require.NoError(t, err)
+	require.Equal(t, "late", name)
+	require.Less(t, took, 7*time.Second)
+}
+
 func TestParse(t *testing.T) {
 	const good = `[{"rows":[{"a":1}]},{"rows":[]}]`
 	rows, err := Parse([]byte(good), 2)

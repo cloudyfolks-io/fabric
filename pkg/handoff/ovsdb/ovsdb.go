@@ -33,9 +33,10 @@ const (
 	pause = 100 * time.Millisecond // between attempts to find a leader
 
 	// A server must tell its role within this time, or the others are asked
-	// again. A dead one would otherwise hide a leader elected meanwhile. It
-	// doubles with each attempt, for a leader that is only slow.
-	prompt = 500 * time.Millisecond
+	// again. A dead one would otherwise hide a leader elected meanwhile. Later
+	// attempts are more patient, for a leader that is only slow.
+	prompt  = 500 * time.Millisecond
+	patient = time.Second
 )
 
 var keyFile, certFile, caFile = "/var/run/tls/key", "/var/run/tls/cert", "/var/run/tls/cacert"
@@ -97,7 +98,7 @@ func ReadSince(ctx context.Context, remotes, database string, last Version, sele
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	for patience := prompt; ; patience *= 2 {
+	for patience := prompt; ; patience = patient {
 		rows, version, err := race(ctx, patience, remotes, database, last, selects)
 		var refused *Refused
 		if err == nil || errors.As(err, &refused) {
