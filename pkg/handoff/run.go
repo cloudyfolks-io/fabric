@@ -228,7 +228,7 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	if dir == "" {
 		dir = "/var/run/openvswitch"
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "fabric-handoff.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(dir, "fabric-handoff.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
@@ -236,8 +236,10 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("lock gateway: %w", err)
 	}
-	u := uplink{nic: c.Uplink, bridge: "br-" + c.Edge.Provider, dc: strconv.Itoa(c.Edge.DCVLAN),
-		transit: strconv.Itoa(c.Edge.TransitVLAN), control: strconv.Itoa(c.ControlVLAN)}
+	u := uplink{
+		nic: c.Uplink, bridge: "br-" + c.Edge.Provider, dc: strconv.Itoa(c.Edge.DCVLAN),
+		transit: strconv.Itoa(c.Edge.TransitVLAN), control: strconv.Itoa(c.ControlVLAN),
+	}
 	if err = u.close(ctx); err != nil {
 		return fmt.Errorf("close before attaching filters: %w", err)
 	}
@@ -481,6 +483,7 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 		e.abandon()
 		return fmt.Errorf("synchronize BGP routes: %w", err)
 	}
+	e.floor = max(e.floor, snapshot.Advanced())
 	// NAT updates, withdrawals and redirect failover are independent of
 	// our writer lock. Recheck all sources before extending the gate. None
 	// of these reads may start before Sync has returned.
@@ -505,6 +508,8 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 	if err != nil && !e.outdated {
 		return fmt.Errorf("verify BGP routes: %w", err)
 	}
+	// A new database leader can expose our write before its number.
+	seq = max(seq, e.floor)
 	// The writer must also see the selected chassis acknowledge this
 	// exact projection. Its own local controller is insufficient.
 	var remote chan error

@@ -175,8 +175,10 @@ func TestSilenceIsNoAnswer(t *testing.T) {
 		require.ErrorIs(t, unanswered(err), err)
 	}
 	lease := schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}
-	for _, err := range []error{apierrors.NewNotFound(lease, leaseName), apierrors.NewConflict(lease, leaseName, errors.New("changed")),
-		apierrors.NewForbidden(lease, leaseName, errors.New("denied"))} {
+	for _, err := range []error{
+		apierrors.NewNotFound(lease, leaseName), apierrors.NewConflict(lease, leaseName, errors.New("changed")),
+		apierrors.NewForbidden(lease, leaseName, errors.New("denied")),
+	} {
 		require.False(t, errors.As(unanswered(fmt.Errorf("get: %w", err)), &quiet), "%v", err)
 	}
 	l := &listener{client: observedLeases{newLease(), nil}, generation: "other"}

@@ -32,7 +32,8 @@ type server struct {
 	reads, bumps   atomic.Int32
 	cluster        string
 	index          atomic.Int64
-	commits        bool // another entry right before each read
+	delay          time.Duration // of every answer about its role
+	commits        bool          // another entry right before each read
 }
 
 func (s *server) serve(t *testing.T, l net.Listener) string {
@@ -69,8 +70,9 @@ func (s *server) talk(conn net.Conn) {
 		if r.Method == "" {
 			continue // the answer to our echo
 		}
-		var result any = []any{map[string]any{"rows": []any{map[string]any{"name": s.name, "n": 12345678901234567}}}}
+		var result any = []any{map[string]any{"rows": []any{map[string]any{"name": s.name, "n": 12345678901234567, "nb_cfg": 8}}}}
 		if r.Params[0] == "_Server" {
+			time.Sleep(s.delay)
 			model := s.model
 			if model == "" {
 				model = "clustered"
@@ -79,8 +81,10 @@ func (s *server) talk(conn net.Conn) {
 			if n := s.index.Load(); n > 0 {
 				index = n
 			}
-			result = []any{map[string]any{"rows": []any{map[string]any{"model": model, "connected": true, "leader": s.leader.Load(),
-				"cid": []any{"uuid", s.cluster}, "index": index}}}}
+			result = []any{map[string]any{"rows": []any{map[string]any{
+				"model": model, "connected": true, "leader": s.leader.Load(),
+				"cid": []any{"uuid", s.cluster}, "index": index,
+			}}}}
 		} else {
 			s.reads.Add(1)
 			if op := r.Params[1].(map[string]any); op["op"] == "mutate" {
@@ -184,10 +188,13 @@ func TestADeadHostCostsNoRound(t *testing.T) {
 
 func TestAdvance(t *testing.T) {
 	follower, leader := &server{name: "a"}, lead(&server{name: "b"})
-	require.NoError(t, Advance(t.Context(), cluster(t, follower, leader)))
+	seq, err := Advance(t.Context(), cluster(t, follower, leader))
+	require.NoError(t, err)
+	require.EqualValues(t, 8, seq)
 	require.Zero(t, follower.bumps.Load())
 	require.EqualValues(t, 1, leader.bumps.Load())
-	require.Error(t, Advance(t.Context(), cluster(t, lead(&server{refusal: "constraint violation"}))))
+	_, err = Advance(t.Context(), cluster(t, lead(&server{refusal: "constraint violation"})))
+	require.Error(t, err)
 }
 
 func TestAnUnchangedDatabaseIsNotReadAgain(t *testing.T) {
@@ -265,13 +272,22 @@ func TestRepeatsUntilALeaderIsElected(t *testing.T) {
 	require.EqualValues(t, 1, bad.reads.Load())
 }
 
+func TestASlowLeaderIsReached(t *testing.T) {
+	name, took, err := read(t, cluster(t, lead(&server{name: "slow", delay: 700 * time.Millisecond})), 8*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "slow", name)
+	require.Less(t, took, 4*time.Second)
+}
+
 func TestParse(t *testing.T) {
 	const good = `[{"rows":[{"a":1}]},{"rows":[]}]`
 	rows, err := Parse([]byte(good), 2)
 	require.NoError(t, err)
 	require.Len(t, rows[0], 1)
-	for _, bad := range []string{good[:9], good + "{}", "[]", "null", `[{"rows":[]}]`, `[{"rows":[]},null]`, `[{"rows":[]},{}]`,
-		`[{"rows":[]},{"rows":[]},{"rows":[]}]`, `[{"rows":[]},{"error":"x"}]`, `[{"rows":[]},{"rows":[]},{"error":"timed out"}]`} {
+	for _, bad := range []string{
+		good[:9], good + "{}", "[]", "null", `[{"rows":[]}]`, `[{"rows":[]},null]`, `[{"rows":[]},{}]`,
+		`[{"rows":[]},{"rows":[]},{"rows":[]}]`, `[{"rows":[]},{"error":"x"}]`, `[{"rows":[]},{"rows":[]},{"error":"timed out"}]`,
+	} {
 		_, err := Parse([]byte(bad), 2)
 		require.Error(t, err, bad)
 	}
@@ -322,8 +338,10 @@ func TestTLSRequiresTheConfiguredCA(t *testing.T) {
 		}
 		pair, err := tls.X509KeyPair(cert, key)
 		require.NoError(t, err)
-		l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair},
-			ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool})
+		l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+			MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair},
+			ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool,
+		})
 		require.NoError(t, err)
 		s := lead(&server{name: "tls"})
 		name, _, err := read(t, "ssl:"+s.serve(t, l), 500*time.Millisecond)

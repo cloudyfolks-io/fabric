@@ -38,8 +38,10 @@ type Snapshot struct {
 	expected string
 	// The projection of the last successful Sync, from evidence that its
 	// caller had just read. Nil before.
-	synced  *projection
-	version ovsdb.Version
+	synced *projection
+	// The sequence number that follows the write of that Sync, if it wrote.
+	advanced int64
+	version  ovsdb.Version
 }
 
 // project intersects BGP, live chassisredirect bindings, the CGNAT transit
@@ -199,7 +201,7 @@ func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[strin
 	next.revision = rand.Text()
 	err := v.write(ctx, db, "--wait=none", next)
 	if err == nil {
-		err = ovsdb.Advance(ctx, db)
+		v.advanced, err = ovsdb.Advance(ctx, db)
 	}
 	if err != nil {
 		v.expected = ""
@@ -274,6 +276,10 @@ func (v *Snapshot) updateArgs(next projection) []string {
 	return append(args, "--", "remove", ls, v.sw.one("_uuid"), "acls", strings.Join(v.sw["acls"], ","),
 		"--", "add", ls, v.sw.one("_uuid"), "acls", strings.Join(encoded.transitACLs, ","))
 }
+
+// Advanced is the least sequence number that covers the write of the last Sync,
+// or zero without one. The number from any later Check can be older.
+func (v *Snapshot) Advanced() int64 { return v.advanced }
 
 func (v *Snapshot) write(ctx context.Context, db, wait string, next projection) error {
 	v.expected = ""

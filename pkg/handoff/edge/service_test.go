@@ -61,8 +61,9 @@ func serviceRoundtrip(t *testing.T, db string) {
 		if v.ServiceOwner() != "" {
 			t.Fatalf("Sync alone yielded service owner %q", v.ServiceOwner())
 		}
-		if _, err := fresh(t, v, db, "writer", routes, owners); err != nil {
-			t.Fatal(err)
+		wrote := v.expected != v.plan.revision
+		if seq, err := fresh(t, v, db, "writer", routes, owners); err != nil || seq < v.Advanced() || wrote != (v.Advanced() > 0) {
+			t.Fatalf("sequence %d after a write %t that needs %d: %v", seq, wrote, v.Advanced(), err)
 		}
 		if v.ServiceOwner() != want {
 			t.Fatalf("Check yielded %q, want %q", v.ServiceOwner(), want)

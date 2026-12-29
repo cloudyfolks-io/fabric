@@ -122,10 +122,12 @@ func (u uplink) parse(data string) (portState, error) {
 			return portState{}, errors.New("unexpected physical trunk")
 		}
 	}
-	guard := []string{"wait-until", "Bridge", u.bridge, "ports=" + strings.ReplaceAll(strings.Trim(lines[4], "[]"), " ", ""), "flood_vlans=" + u.transit,
+	guard := []string{
+		"wait-until", "Bridge", u.bridge, "ports=" + strings.ReplaceAll(strings.Trim(lines[4], "[]"), " ", ""), "flood_vlans=" + u.transit,
 		"--", "wait-until", "Port", lines[15], "trunks=" + strings.Join(local, ","), "vlan_mode=trunk", "tag=[]",
 		"--", "wait-until", "Port", lines[11], "trunks=" + strings.Join(physical, ","), "vlan_mode=trunk", "tag=[]", "external_ids:fabric-handoff-dc=" + u.dc,
-		"--", "add", "Port", lines[11], "trunks", u.dc}
+		"--", "add", "Port", lines[11], "trunks", u.dc,
+	}
 	return portState{chassis: lines[1], tagged: slices.Contains(physical, u.dc), guard: guard}, nil
 }
 

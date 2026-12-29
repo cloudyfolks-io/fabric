@@ -183,14 +183,15 @@ func decode(queries []query, results [][]ovsdb.Row) (snapshot, error) {
 	return out, nil
 }
 
-// patience is in seconds. Maintenance waits for every hypervisor with the link
-// closed, and in a large region each may recompute all its flows more than once.
-// A failure there leaves the interlock behind although the write succeeded.
-func patience(args []string) string {
-	if slices.Contains(args, "--wait=hv") {
-		return "60"
+// patience is in seconds. A round has its own deadline. Maintenance has none and
+// waits with the link closed, while every hypervisor of a large region may
+// recompute all its flows more than once. Giving up there leaves the interlock
+// behind although the write succeeded.
+func patience(ctx context.Context) string {
+	if _, ok := ctx.Deadline(); ok {
+		return "8"
 	}
-	return "8"
+	return "60"
 }
 
 func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
@@ -198,7 +199,7 @@ func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
 		return nil, errors.New("an explicit OVN northbound address is required")
 	}
 	// Write to the leader of the preceding read at once.
-	base := []string{"--timeout=" + patience(args), "--no-shuffle-remotes", "--db=" + ovsdb.Ordered(db)}
+	base := []string{"--timeout=" + patience(ctx), "--no-shuffle-remotes", "--db=" + ovsdb.Ordered(db)}
 	if strings.HasPrefix(db, "ssl:") {
 		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
 	}
