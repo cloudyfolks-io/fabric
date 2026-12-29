@@ -886,3 +886,11 @@ func TestGatewayPreference(t *testing.T) {
 		t.Fatal("foreign preference accepted")
 	}
 }
+
+func TestMaintenanceOutlastsARecompute(t *testing.T) {
+	for wait, want := range map[string]string{"--wait=hv": "60", "--wait=sb": "8", "--wait=none": "8"} {
+		if got := patience([]string{wait, "--", "sync"}); got != want {
+			t.Fatalf("%s gives up after %s s, want %s", wait, got, want)
+		}
+	}
+}

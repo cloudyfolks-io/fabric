@@ -183,12 +183,22 @@ func decode(queries []query, results [][]ovsdb.Row) (snapshot, error) {
 	return out, nil
 }
 
+// patience is in seconds. Maintenance waits for every hypervisor with the link
+// closed, and in a large region each may recompute all its flows more than once.
+// A failure there leaves the interlock behind although the write succeeded.
+func patience(args []string) string {
+	if slices.Contains(args, "--wait=hv") {
+		return "60"
+	}
+	return "8"
+}
+
 func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
 	if db == "" {
 		return nil, errors.New("an explicit OVN northbound address is required")
 	}
 	// Write to the leader of the preceding read at once.
-	base := []string{"--timeout=8", "--no-shuffle-remotes", "--db=" + ovsdb.Ordered(db)}
+	base := []string{"--timeout=" + patience(args), "--no-shuffle-remotes", "--db=" + ovsdb.Ordered(db)}
 	if strings.HasPrefix(db, "ssl:") {
 		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
 	}
