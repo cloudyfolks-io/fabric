@@ -130,9 +130,9 @@ func TestHandoffAdmissionPorts(t *testing.T) {
 		func(s *fabricv1.VpcSpec) { s.DynamicRouting.VrfID = 0 },
 		func(s *fabricv1.VpcSpec) { s.EnableExternal = false },
 	} {
-		copy := vpc.DeepCopy()
-		mutate(&copy.Spec)
-		require.Error(t, h.checkVpc(copy))
+		changed := vpc.DeepCopy()
+		mutate(&changed.Spec)
+		require.Error(t, h.checkVpc(changed))
 	}
 	vpc.Spec.ExtraExternalSubnets = []string{"carrier"}
 	require.Error(t, h.checkVpc(vpc))

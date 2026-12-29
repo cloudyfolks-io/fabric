@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -45,7 +46,7 @@ func readProviderHandoff(node string) (*providerHandoff, error) {
 	}
 	if len(validation.IsDNS1123Subdomain(h.provider)) > 0 || !validHandoffVLAN(h.transit) || !validHandoffVLAN(h.dc) ||
 		!validHandoffVLAN(h.control) || h.transit == h.dc || h.control == h.dc || h.control == h.transit {
-		return nil, fmt.Errorf("gateway handoff requires a provider and three distinct VLANs in 1..4094")
+		return nil, errors.New("gateway handoff requires a provider and three distinct VLANs in 1..4094")
 	}
 	for name := range strings.SplitSeq(gateways, ",") {
 		if len(validation.IsDNS1123Subdomain(name)) > 0 {
@@ -91,7 +92,7 @@ func (h *providerHandoff) checkProvider(pn *fabricv1.ProviderNetwork, nic string
 		return fmt.Errorf("VLAN %s of provider %s is reserved for the DC handoff", h.dc, pn.Name)
 	}
 	if pn.Spec.ExchangeLinkName || (pn.Spec.AutoCreateVlanSubinterfaces && strings.Contains(nic, ".")) {
-		return fmt.Errorf("gateway handoff requires a stable, untagged parent interface")
+		return errors.New("gateway handoff requires a stable, untagged parent interface")
 	}
 	for _, name := range pn.Spec.VlanInterfaces {
 		id, err := util.ExtractVlanIDFromInterface(name)
@@ -110,7 +111,7 @@ func (h *providerHandoff) checkProvider(pn *fabricv1.ProviderNetwork, nic string
 		return err
 	}
 	if (datapath != "" && datapath != "system") || (offload != "" && offload != "false") {
-		return fmt.Errorf("gateway handoff requires a kernel OVS datapath without hardware offload")
+		return errors.New("gateway handoff requires a kernel OVS datapath without hardware offload")
 	}
 	links, err := netlink.LinkList()
 	if err != nil {
@@ -201,8 +202,10 @@ func (p providerTrunks) restrictLocal(cmd []string, bridge string) []string {
 }
 
 func (p providerTrunks) addPort(bridge, nic string) []string {
-	cmd := []string{ovs.MayExist, "add-port", bridge, nic,
-		"--", "set", "port", nic, "trunks=" + strings.Join(p.physical, ","), "external_ids:vendor=" + util.VendorTag}
+	cmd := []string{
+		ovs.MayExist, "add-port", bridge, nic,
+		"--", "set", "port", nic, "trunks=" + strings.Join(p.physical, ","), "external_ids:vendor=" + util.VendorTag,
+	}
 	if p.local == nil {
 		return cmd
 	}

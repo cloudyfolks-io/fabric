@@ -166,7 +166,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	wanted := planRouter(in)
 	for _, leg := range wanted.ExtraExternalSubnets {
-		if route.Reserved(leg) && !(route.IsTransit(leg) && wanted.DynamicRouting.IsEnabled() && wanted.DynamicRouting.ExternalSubnet == leg) {
+		if route.Reserved(leg) && (!route.IsTransit(leg) || !wanted.DynamicRouting.IsEnabled() || wanted.DynamicRouting.ExternalSubnet != leg) {
 			return refuse(netv1.ReasonConflict, "only dynamic routing may attach to the handoff transit")
 		}
 	}
