@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -395,6 +396,21 @@ func fixtureWithService(t *testing.T, c Config, bindings []binding, service serv
 		sw["acls"] = append(sw["acls"], strings.TrimPrefix(a, "@"))
 	}
 	return s
+}
+
+// With a chassis MAC mapping the receiving gateway sees the MAC of an
+// arbitrary router as the source of the edge's frames. The rule for the wire
+// must not depend on it. The rule for the edge's own port must.
+func TestWireAcceptsRewrittenEdgeMAC(t *testing.T) {
+	c := sample()
+	b := tenants()[0]
+	want := fmt.Sprintf(`((inport == "transit-edge" && eth.src == %s) || inport == "localnet.transit") && eth.dst == %s && ip4.dst == %s`, c.TransitMAC, b.MAC, b.IP)
+	for _, obj := range c.build("localnet.transit", projection{bindings: tenants()}).parts {
+		if obj.table == acl && obj.fields.one("match") == want {
+			return
+		}
+	}
+	t.Fatalf("missing rule %s", want)
 }
 
 func TestVerifyIsolation(t *testing.T) {

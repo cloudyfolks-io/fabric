@@ -176,8 +176,12 @@ func (c Config) build(wire string, active projection) plan {
 	for _, b := range active.bindings {
 		allow(fmt.Sprintf("(inport == %q || inport == %q) && eth.src == %s && eth.dst == %s && ip4.src == %s",
 			b.Peer, wire, b.MAC, c.TransitMAC, b.IP))
-		allow(fmt.Sprintf("(inport == %q || inport == %q) && eth.src == %s && eth.dst == %s && ip4.dst == %s",
-			toEdge, wire, c.TransitMAC, b.MAC, b.IP))
+		// The edge has no redirect binding on this switch. With a chassis
+		// MAC mapping OVN sends its frames to the wire with the MAC of the
+		// host, and the receiver replaces that with the MAC of any router
+		// here. The sending gateway has already checked the real source.
+		allow(fmt.Sprintf("((inport == %q && eth.src == %s) || inport == %q) && eth.dst == %s && ip4.dst == %s",
+			toEdge, c.TransitMAC, wire, b.MAC, b.IP))
 		addRoute(b.IP+"/32", b.NextHop, inner)
 		match := outbound + " && ip4.src == " + b.IP
 		if gw := c.gateway(netip.MustParseAddr(b.IP)); gw != c.Pools[0].Gateway {
