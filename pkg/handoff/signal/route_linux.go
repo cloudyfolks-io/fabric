@@ -64,10 +64,10 @@ func localClaim(link netlink.Link, device string, addresses []netlink.Addr, rout
 		if r.Table != 198 || r.Protocol != 248 || r.Type != unix.RTN_UNICAST || r.Scope != netlink.SCOPE_UNIVERSE ||
 			r.LinkIndex != a.Index || r.ILinkIndex != 0 || r.Flags != 0 || r.Tos != 0 || r.NHID != 0 ||
 			r.Gw != nil || r.Src != nil || r.Via != nil || r.Encap != nil || r.NewDst != nil || len(r.MultiPath) != 0 {
-			return false, errors.New("unexpected public route table, origin, type or next hop")
+			return false, fmt.Errorf("%w: unexpected public route table, origin, type or next hop", ErrConflict)
 		}
 		return true, nil
 	default:
-		return false, errors.New("multiple local routes for the public Service")
+		return false, fmt.Errorf("%w: multiple local routes for the public Service", ErrConflict)
 	}
 }

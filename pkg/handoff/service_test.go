@@ -159,115 +159,198 @@ func (p *panel) ask() bool {
 	return granted
 }
 
+func (p *panel) turn(want bool, why string, answers ...int) {
+	p.t.Helper()
+	require.Equal(p.t, want, p.round(answers...), why)
+	p.votes.now += time.Second
+}
+
 func TestDeadGatewayIsLeftOut(t *testing.T) {
 	// Until the third gateway has been silent for a full permit.
 	left := func(t *testing.T) *panel {
 		p := newPanel(t, 3)
-		require.True(t, p.round(0, 1, 2))
-		p.votes.now += time.Second
-		for range 3 {
-			require.False(t, p.round(0, 1), "left out a gateway that may still hold a permit")
-			p.votes.now += time.Second
+		p.turn(true, "healthy", 0, 1, 2)
+		for range 2 {
+			p.turn(false, "left out a gateway that may still hold a permit", 0, 1)
 		}
-		require.True(t, p.round(0, 1))
-		p.votes.now += time.Second
+		p.turn(true, "kept waiting for a dead gateway", 0, 1)
 		return p
 	}
 	t.Run("return", func(t *testing.T) {
 		p := left(t)
-		require.True(t, p.round(0, 1))
-		p.votes.now += time.Second
-		require.True(t, p.round(0, 1, 2))
-		p.votes.now += time.Second
-		require.False(t, p.round(0, 1), "a gateway that reported must answer again")
-	})
-	t.Run("late answer", func(t *testing.T) {
-		p := left(t)
-		p.write(2, serviceReport{Challenge: "previous", Nonce: "n", Node: 2})
-		require.False(t, p.round(0, 1), "ignored a live gateway")
-	})
-	t.Run("objection", func(t *testing.T) {
-		p := left(t)
-		expect(t, p.e, p.votes.now+permit)
-		for i := range 2 {
-			p.write(i, serviceReport{Challenge: p.e.service.challenge, Nonce: "n", Node: i, Local: i == 0})
+		for range 3 {
+			// It fails again and again. Nothing depends on it.
+			p.turn(true, "", 0, 1, 2)
+			p.turn(true, "withdrew the address for an unstable gateway", 0, 1)
 		}
-		p.write(2, serviceReport{Challenge: p.e.service.challenge, Nonce: "n", Node: 2, Speaker: -1, Local: true})
-		require.False(t, p.ask())
+		for range probation/time.Second + 2 {
+			p.turn(true, "", 0, 1, 2)
+		}
+		p.turn(false, "a gateway that returned must answer again", 0, 1)
 	})
+	t.Run("late answers", func(t *testing.T) {
+		p := left(t)
+		for range probation/time.Second + 2 {
+			p.turn(true, "", 0, 1)
+			p.write(2, serviceReport{Challenge: p.e.service.challenge, Nonce: "n", Node: 2})
+		}
+		p.turn(false, "ignored a gateway that answers each question", 0, 1)
+	})
+	for name, r := range map[string]serviceReport{
+		"objection":       {Node: 2, Speaker: -1, Local: true},
+		"broken listener": {Node: 2, Speaker: 2, Local: true},
+		"other listener":  {Nonce: "n", Node: 2, Speaker: 1},
+		"second listener": {Nonce: "n", Node: 2, Speaker: 2, Local: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := left(t)
+			expect(t, p.e, p.votes.now+permit)
+			for i := range 2 {
+				p.write(i, serviceReport{Challenge: p.e.service.challenge, Nonce: "n", Node: i, Local: i == 0})
+			}
+			r.Challenge = p.e.service.challenge
+			p.write(2, r)
+			require.False(t, p.ask())
+			p.votes.now += time.Second
+			// The same after its question is over, as from a slow host.
+			p = left(t)
+			for range 5 {
+				r.Challenge = p.e.service.challenge
+				p.write(2, r)
+				p.turn(false, "ignored a late objection", 0, 1)
+			}
+			p.turn(false, "", 0, 1)
+			p.turn(false, "", 0, 1)
+			p.turn(true, "an objection outlived its host", 0, 1)
+		})
+	}
 	t.Run("majority", func(t *testing.T) {
 		p := left(t)
 		for range 6 {
-			require.False(t, p.round(0), "continued alone")
-			p.votes.now += time.Second
+			p.turn(false, "continued alone", 0)
 		}
 	})
 	t.Run("listener", func(t *testing.T) {
 		p := newPanel(t, 3)
 		for range 6 {
-			require.False(t, p.round(1, 2), "granted without the listener itself")
-			p.votes.now += time.Second
+			p.turn(false, "granted without the listener itself", 1, 2)
 		}
 	})
 	t.Run("new tenure", func(t *testing.T) {
 		p := left(t)
 		p.votes.now += permit
-		require.False(t, p.round(0, 1), "kept a wait across an expired tenure")
+		p.turn(false, "kept a wait across an expired tenure", 0, 1)
 	})
 	t.Run("lost path", func(t *testing.T) {
-		p := left(t)
+		p := newPanel(t, 3)
+		p.turn(true, "", 0, 1, 2)
+		p.turn(false, "", 0, 1)
+		p.votes.now += time.Second
 		require.Nil(t, p.c.selectService(t.Context(), p.e, map[string]edge.Advertisement{}, nil))
-		require.False(t, p.round(0, 1), "counted silence without a question")
+		p.turn(false, "counted silence without a path", 0, 1)
+		p = left(t)
+		require.Nil(t, p.c.selectService(t.Context(), p.e, map[string]edge.Advertisement{}, nil))
+		p.turn(true, "forgot a dead gateway", 0, 1)
 	})
 	t.Run("two of five", func(t *testing.T) {
 		p := newPanel(t, 5)
 		for range 3 {
-			require.False(t, p.round(0, 1, 2))
-			p.votes.now += time.Second
+			p.turn(false, "", 0, 1, 2)
 		}
-		require.True(t, p.round(0, 1, 2))
+		p.turn(true, "", 0, 1, 2)
 		for range 4 {
-			p.votes.now += time.Second
-			require.False(t, p.round(0, 1))
+			p.turn(false, "continued with two of five", 0, 1)
 		}
 	})
-	// A slow writer asks seldom. One short question is not three seconds.
+	// A slow writer asks seldom. Time alone is not silence.
 	t.Run("seldom", func(t *testing.T) {
 		p := newPanel(t, 3)
 		require.True(t, p.round(0, 1, 2))
+		for range 2 {
+			p.votes.now += permit - 1
+			require.False(t, p.round(0, 1), "one missed question")
+		}
 		p.votes.now += permit - 1
-		require.False(t, p.round(0, 1))
+		require.True(t, p.round(0, 1))
 	})
 }
 
-func TestFindingObjectsToASecondClaim(t *testing.T) {
-	fault := errors.New("collector down")
+// The slot of the second gateway, and a filter that only counts.
+func TestListenerObjectsToASecondClaim(t *testing.T) {
+	fault := errors.New("no database")
 	for _, test := range []struct {
-		name           string
-		speaker        int
-		local          bool
-		broken         error
-		report, usable bool
+		name string
+		finding
+		writes, objects, shuts, arms bool
 	}{
-		{"listener", 1, true, nil, true, true},
-		{"other listener", 0, false, nil, true, true},
-		{"route without BGP", -1, true, nil, true, false},
-		{"route, other speaker", 0, true, nil, true, false},
-		{"route, broken gateway", -1, true, fault, true, false},
-		{"BGP without route", 1, false, nil, true, false},
-		{"no path at all", -1, false, nil, false, false},
-		{"broken gateway", -1, false, fault, false, false},
+		{name: "listener", finding: finding{speaker: 1, local: true}, writes: true, arms: true},
+		{name: "other listener", finding: finding{speaker: 0}, writes: true, shuts: true},
+		{name: "route without BGP", finding: finding{speaker: -1, local: true}, writes: true, objects: true, shuts: true},
+		{name: "route, other speaker", finding: finding{speaker: 0, local: true}, writes: true, objects: true, shuts: true},
+		{name: "BGP without route", finding: finding{speaker: 1}, writes: true, objects: true, shuts: true},
+		{name: "two speakers", finding: finding{speaker: -1, contested: true}, writes: true, objects: true, shuts: true},
+		{name: "unregistered route", finding: finding{speaker: 0, contested: true, broken: signal.ErrConflict}, writes: true, objects: true, shuts: true},
+		{name: "broken listener", finding: finding{speaker: 1, local: true, broken: fault}, writes: true, objects: true, shuts: true},
+		{name: "broken, BGP names it", finding: finding{speaker: 1, broken: fault}, writes: true, objects: true, shuts: true},
+		{name: "no path at all", finding: finding{speaker: -1}},
+		{name: "broken elsewhere", finding: finding{speaker: 0, broken: fault}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			report, err := finding(1, test.speaker, test.local, test.broken)
-			require.Equal(t, test.report, report)
-			require.Equal(t, test.usable, err == nil)
-			r := serviceReport{Challenge: "c", Nonce: "n", Node: 1, Speaker: test.speaker, Local: test.local}
-			for owner := range 3 {
-				require.Equal(t, test.usable && owner == test.speaker, r.valid("c", 1, owner))
+			own := newLease()
+			l := &listener{client: timely{own}, generation: "active", index: 1, challenge: "c"}
+			shuts := 0
+			l.shut = func() error { shuts++; return nil }
+			lease := newLease().row
+			holder := "writer"
+			lease.Spec.HolderIdentity = &holder
+			// The observation used up its time.
+			ctx, cancel := context.WithCancel(t.Context())
+			if test.broken != nil {
+				cancel()
 			}
+			defer cancel()
+			err := l.conclude(ctx, &lease, time.Second, test.finding)
+			require.Equal(t, test.objects || !test.writes, err != nil)
+			require.Equal(t, test.shuts, shuts > 0)
+			require.Equal(t, test.arms, l.nonce != "")
+			raw, written := own.row.Annotations[reportKey]
+			require.Equal(t, test.writes, written)
+			if !written {
+				return
+			}
+			var r serviceReport
+			require.NoError(t, json.Unmarshal([]byte(raw), &r))
+			for owner := range 3 {
+				require.Equal(t, !test.objects && owner == test.speaker, r.valid("c", 1, owner))
+			}
+			if test.arms {
+				require.Equal(t, r.Nonce, l.nonce)
+				require.Equal(t, time.Second+servicePermit, l.deadline)
+			}
+			// Closed before the request, because nothing else closes it then.
+			own.fail, shuts, l.nonce = true, 0, ""
+			require.Error(t, l.conclude(t.Context(), &lease, time.Second, test.finding))
+			require.Equal(t, test.shuts, shuts > 0)
+			require.Empty(t, l.nonce)
 		})
 	}
+}
+
+// timely fails like a client whose context is over.
+type timely struct{ *memoryLease }
+
+func (m timely) Get(ctx context.Context, name string, o metav1.GetOptions) (*coordination.Lease, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return m.memoryLease.Get(ctx, name, o)
+}
+
+func (m timely) Update(ctx context.Context, l *coordination.Lease, o metav1.UpdateOptions) (*coordination.Lease, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return m.memoryLease.Update(ctx, l, o)
 }
 
 func TestServiceLeaseCASAndLostReply(t *testing.T) {
