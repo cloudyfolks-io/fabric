@@ -200,7 +200,7 @@ func maintain(ctx context.Context, client leaseClient, generation string, hold t
 }
 
 // A permit lasts three seconds from the start of its round, and the service
-// permit two from an observation inside it. Start healthy rounds a second
+// permit almost as long from an observation inside it. Start healthy rounds a second
 // apart, so the next one has the rest of the permit to finish in.
 const (
 	cadence   = time.Second

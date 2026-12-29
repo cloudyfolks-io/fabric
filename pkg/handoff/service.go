@@ -25,11 +25,15 @@ import (
 )
 
 const (
-	challengeKey  = "fabric.cloudyfolks.io/service-challenge"
-	reportKey     = "fabric.cloudyfolks.io/service-report"
-	grantKey      = "fabric.cloudyfolks.io/service-grant"
-	servicePermit = 2 * time.Second
-	reportBudget  = 700 * time.Millisecond
+	challengeKey = "fabric.cloudyfolks.io/service-challenge"
+	reportKey    = "fabric.cloudyfolks.io/service-report"
+	grantKey     = "fabric.cloudyfolks.io/service-grant"
+	reportBudget = 700 * time.Millisecond
+
+	// Counted from before the listener's observation. issue() drains a full
+	// permit from after that observation has reached the writer. Stay below
+	// it by more than any difference between two boot clocks.
+	servicePermit = permit - 200*time.Millisecond
 )
 
 func newChallenge() string        { return rand.Text() }
