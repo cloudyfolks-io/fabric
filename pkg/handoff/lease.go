@@ -43,6 +43,8 @@ type elector struct {
 	since                time.Duration
 	writer               string
 	lastPermit           time.Duration
+	// A write without an answer. It may still have succeeded.
+	unanswered *coordination.Lease
 	// The previous round ended with a permit. Only a hint to read ahead.
 	held bool
 	// The last verified northbound graph, valid while the leader still
@@ -63,9 +65,28 @@ func (e *elector) observe(ctx context.Context) (*coordination.Lease, time.Durati
 		return nil, 0, err
 	}
 	if e.uid != l.UID || e.observed != l.ResourceVersion || now < e.since {
-		e.uid, e.observed, e.since, e.written = l.UID, l.ResourceVersion, now, ""
+		written := ""
+		if now >= e.since && e.sent(l) {
+			// Our own last write did succeed. Nobody can have held the Lease
+			// since, because every other writer replaces the holder.
+			written = l.ResourceVersion
+		}
+		e.uid, e.observed, e.since, e.written = l.UID, l.ResourceVersion, now, written
+		e.unanswered = nil
 	}
 	return l, now, nil
+}
+
+// sent recognizes the exact content of the unanswered write. The identity is
+// random for each process, the challenge and the nonce for each round.
+func (e *elector) sent(l *coordination.Lease) bool {
+	u := e.unanswered
+	if u == nil || u.UID != l.UID || l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != e.identity ||
+		u.Spec.RenewTime == nil || l.Spec.RenewTime == nil || !u.Spec.RenewTime.Time.Truncate(time.Microsecond).Equal(l.Spec.RenewTime.Time) ||
+		u.Spec.LeaseTransitions == nil || l.Spec.LeaseTransitions == nil || *u.Spec.LeaseTransitions != *l.Spec.LeaseTransitions {
+		return false
+	}
+	return u.Annotations[challengeKey] == l.Annotations[challengeKey] && u.Annotations[grantKey] == l.Annotations[grantKey]
 }
 
 // Give the current OVN redirect owner first choice. If its uplink or local
@@ -118,8 +139,10 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 	cutoff := now + permit
 	out, err := e.client.Update(ctx, l, metav1.UpdateOptions{})
 	if err != nil {
+		e.unanswered = l
 		return 0, fmt.Errorf("reserve handoff: %w", err)
 	}
+	e.unanswered = nil
 	if out.UID != e.uid || out.ResourceVersion == "" || out.ResourceVersion == e.observed || out.DeletionTimestamp != nil || locked(out) ||
 		out.Annotations[generationKey] != e.generation || out.Spec.HolderIdentity == nil || *out.Spec.HolderIdentity != e.identity {
 		return 0, errors.New("lease update was not confirmed")

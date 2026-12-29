@@ -535,7 +535,7 @@ func (c Config) renew(ctx context.Context, e *elector, u uplink, f *fence.Filter
 			err = <-remote
 		}
 		if err == nil {
-			check, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			check, cancel := context.WithTimeout(ctx, reportBudget)
 			defer cancel()
 			err = e.issue(check, round, seq, cutoff)
 		}

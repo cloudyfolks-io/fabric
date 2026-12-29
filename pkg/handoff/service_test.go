@@ -141,6 +141,13 @@ func TestServiceLeaseCASAndLostReply(t *testing.T) {
 			require.Equal(t, *round, grant.serviceRound)
 			require.Equal(t, seq, grant.Sequence)
 			m.fail = false
+			if fault == "unknown outcome" {
+				// The next round continues, but the drain still counts.
+				m.now += time.Second
+				expect(t, e, m.now+permit)
+				require.NotContains(t, m.row.Annotations, grantKey)
+				m.now -= time.Second
+			}
 			round.Transitions++
 			m.now += servicePermit
 			require.ErrorContains(t, e.issue(t.Context(), round, seq, cutoff), "draining")

@@ -220,8 +220,10 @@ func (e *elector) issue(ctx context.Context, round *serviceRound, seq int64, cut
 	s.last, s.drainUntil = round.Election, now+permit
 	out, err := e.client.Update(ctx, l, metav1.UpdateOptions{})
 	if err != nil {
+		e.unanswered = l
 		return err
 	}
+	e.unanswered = nil
 	if !validLease(out, e.generation) || out.UID != e.uid || out.ResourceVersion == e.written ||
 		*out.Spec.HolderIdentity != e.identity || out.Annotations[grantKey] != string(raw) || out.Annotations[challengeKey] != s.challenge {
 		return errors.New("unconfirmed service grant")
