@@ -27,8 +27,7 @@ func command(ctx context.Context, tool string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, tool, args...) //nolint:gosec // The tools are constants of this package, and no shell is involved.
 	out, err := cmd.Output()
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			return "", fmt.Errorf("%s: %w: %.400s", tool, err, exit.Stderr)
 		}
 		return "", err

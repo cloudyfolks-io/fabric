@@ -148,7 +148,7 @@ func closeHandoffUplinks() error {
 	if err != nil {
 		return err
 	}
-	for _, port := range strings.Fields(ports) {
+	for port := range strings.FieldsSeq(ports) {
 		dc, err := ovs.Get("Port", port, "external_ids", handoffDCKey, false)
 		if err != nil {
 			return err

@@ -312,8 +312,7 @@ func (l *listener) run(ctx context.Context) (err error) {
 		stop()
 		if err != nil {
 			l.nonce = ""
-			var quiet silence
-			if !errors.As(err, &quiet) {
+			if _, quiet := errors.AsType[silence](err); !quiet {
 				if closeErr := f.Set(0); closeErr != nil {
 					return errors.Join(err, closeErr)
 				}

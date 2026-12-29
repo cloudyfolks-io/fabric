@@ -171,7 +171,7 @@ func (s snapshot) conflictingAddress(ip, edgeName string) bool {
 			if port.one(ownerID) == edgeName {
 				continue
 			}
-			for _, address := range strings.Fields(port.one("options:arp_proxy")) {
+			for address := range strings.FieldsSeq(port.one("options:arp_proxy")) {
 				if address == ip {
 					return true
 				}
