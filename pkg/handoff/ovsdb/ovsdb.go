@@ -173,8 +173,7 @@ func race(ctx context.Context, patience time.Duration, remotes, database string,
 				leaders.Store(remotes, a.server)
 				return a.rows, a.version, nil
 			}
-			var refused *Refused
-			if errors.As(a.err, &refused) {
+			if _, refused := errors.AsType[*Refused](a.err); refused {
 				return nil, Version{}, a.err
 			}
 			faults = append(faults, fmt.Errorf("%s: %w", a.server, a.err))
