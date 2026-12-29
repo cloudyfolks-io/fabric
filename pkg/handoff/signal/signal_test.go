@@ -181,6 +181,15 @@ func TestEndpointAgreement(t *testing.T) {
 		"terminating": func(_ *corev1.Endpoints, l *discoveryv1.EndpointSliceList) {
 			l.Items[0].Endpoints[1].Conditions.Terminating = new(true)
 		},
+		"terminating holder": func(e *corev1.Endpoints, l *discoveryv1.EndpointSliceList) {
+			e.Subsets[0].Addresses = nil
+			l.Items[0].Endpoints[1].Conditions = discoveryv1.EndpointConditions{Ready: new(false), Serving: new(true), Terminating: new(true)}
+		},
+		"terminating elsewhere": func(e *corev1.Endpoints, l *discoveryv1.EndpointSliceList) {
+			e.Subsets[0].NotReadyAddresses = nil
+			l.Items[0].Endpoints[0].Conditions.Terminating = new(true)
+			l.Items[0].Endpoints[0].Addresses = []string{"10.0.10.10"}
+		},
 		"port disagreement": func(_ *corev1.Endpoints, l *discoveryv1.EndpointSliceList) {
 			l.Items[0].Ports[1].Port = new(int32(8443))
 		},
@@ -210,6 +219,33 @@ func TestEndpointAgreement(t *testing.T) {
 				t.Fatal("inconsistent endpoints accepted")
 			}
 		})
+	}
+}
+
+// Kubernetes evicts the pod of a dead host, but cannot remove it before the
+// host returns. Its replacement has the same fixed address.
+func TestDeadHostKeepsTheOtherListener(t *testing.T) {
+	reg := registration()
+	svcs, ep, l := validObjects()
+	ports, err := reg.ports(svcs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := &l.Items[0].Endpoints[0]
+	replacement := *dead.DeepCopy()
+	dead.Conditions.Terminating = new(true)
+	legacy := ep.Subsets[0].NotReadyAddresses
+	ep.Subsets[0].NotReadyAddresses = nil
+	if err = reg.checkEndpoints(ep, l, ports, 0); err != nil {
+		t.Fatal(err)
+	}
+	if reg.checkEndpoints(ep, l, ports, 1) == nil {
+		t.Fatal("dead listener admitted")
+	}
+	l.Items[0].Endpoints = append(l.Items[0].Endpoints, replacement)
+	ep.Subsets[0].NotReadyAddresses = legacy
+	if err = reg.checkEndpoints(ep, l, ports, 0); err != nil {
+		t.Fatal(err)
 	}
 }
 
