@@ -391,21 +391,26 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 	return func() { cancel(); <-done }, nil
 }
 
-// supervise replaces a listener that ended. From its end until the next one is
-// attached this host objects, also while attempt after attempt fails at once.
+// supervise replaces a listener that ended. From its last report until the next
+// one is attached this host objects, also while OVS hangs in the cleanup and
+// while attempt after attempt fails at once.
 func supervise(ctx context.Context, pause time.Duration, next func() *listener) {
 	var objecting func()
-	defer func() {
+	attached := func() {
 		if objecting != nil {
 			objecting()
 		}
-	}()
-	for ctx.Err() == nil {
-		l := next()
+		objecting = nil
+	}
+	detached := func() {
 		if objecting == nil {
-			objecting = l.protesting(ctx, pause)
+			objecting = next().protesting(ctx, pause)
 		}
-		if err := l.run(ctx, func() { objecting(); objecting = nil }); err != nil && ctx.Err() == nil {
+	}
+	defer attached()
+	for ctx.Err() == nil {
+		detached()
+		if err := next().run(ctx, attached, detached); err != nil && ctx.Err() == nil {
 			log.Printf("service attachment closed, retrying: %v", err)
 		}
 		select {
@@ -429,7 +434,7 @@ func unanswered(err error) error {
 	return silence{err}
 }
 
-func (l *listener) run(ctx context.Context, attached func()) (err error) {
+func (l *listener) run(ctx context.Context, attached, detached func()) (err error) {
 	// Each step until then may wait for a hanging OVS.
 	if err = l.detach(ctx); err != nil {
 		return err
@@ -441,6 +446,7 @@ func (l *listener) run(ctx context.Context, attached func()) (err error) {
 	l.filter = f
 	l.shut = func() error { return f.Set(0) }
 	defer func() {
+		detached()
 		err = errors.Join(err, f.Close(), l.detach(context.WithoutCancel(ctx)))
 	}()
 	if err = l.attach(ctx); err != nil {
