@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // Only add a VLAN to the exact operator-labelled port and bridge just
@@ -172,8 +174,17 @@ func (c Config) eligible(ctx context.Context, sb, local string, listeners map[st
 			args = append(args, "--", "--columns=logical_port,chassis", "find", "Port_Binding", "logical_port="+strconv.Quote(svc.Port(i)), `type=""`, "up=true")
 		}
 	}
-	data, err := southbound(ctx, sb, args...)
-	if err != nil {
+	var data, links string
+	g, both := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		data, err = southbound(both, sb, args...)
+		return err
+	})
+	g.Go(func() (err error) {
+		links, err = ovs(both, "--format=json", "--columns=options,bfd_status", "find", "Interface", "type=geneve")
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 	d := json.NewDecoder(strings.NewReader(data))
@@ -204,10 +215,6 @@ func (c Config) eligible(ctx context.Context, sb, local string, listeners map[st
 	}
 	if _, err = d.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing southbound data")
-	}
-	links, err := ovs(ctx, "--format=json", "--columns=options,bfd_status", "find", "Interface", "type=geneve")
-	if err != nil {
-		return nil, err
 	}
 	up, err := c.connected(local, ids, peers.Data, links)
 	if err != nil {

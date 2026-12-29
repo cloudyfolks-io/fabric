@@ -54,13 +54,13 @@ func serviceRoundtrip(t *testing.T, db string) {
 	routes, owners := serviceRoutes(c)
 	sync := func(want string) {
 		t.Helper()
-		if _, err := v.Sync(ctx, db, "writer", routes, owners); err != nil {
+		if err := v.Sync(ctx, db, "writer", routes, owners); err != nil {
 			t.Fatal(err)
 		}
-		if v.ServiceOwner() != want {
-			t.Fatalf("Sync yielded %q, want %q", v.ServiceOwner(), want)
+		if v.ServiceOwner() != "" {
+			t.Fatalf("Sync alone yielded service owner %q", v.ServiceOwner())
 		}
-		if _, err := v.Check(ctx, db, "writer", routes, owners); err != nil {
+		if _, err := fresh(t, v, db, "writer", routes, owners); err != nil {
 			t.Fatal(err)
 		}
 		if v.ServiceOwner() != want {
@@ -76,7 +76,7 @@ func serviceRoundtrip(t *testing.T, db string) {
 	sync("gw1")
 	old, _ := v.state.named(lsp, c.Service.Port(0))
 	owners[c.Name+"-dc"] = "gw2"
-	if _, err := v.Check(ctx, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
+	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
 		t.Fatalf("changed DC owner accepted: %v", err)
 	}
 	sync("gw1")
@@ -87,7 +87,7 @@ func serviceRoundtrip(t *testing.T, db string) {
 		t.Fatal("listener switch port replaced")
 	}
 	run("lb-add", "conflict", ip+":443", "192.0.2.66:80", "tcp")
-	if _, err := v.Check(ctx, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
+	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
 		t.Fatalf("unrelated Service VIP accepted: %v", err)
 	}
 	v = read("")
@@ -96,7 +96,7 @@ func serviceRoundtrip(t *testing.T, db string) {
 	v = read("")
 	sync("gw3")
 	run("lr-route-add", tenants()[1].Router, ip+"/32", "100.70.0.1")
-	if _, err := v.Check(ctx, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
+	if _, err := fresh(t, v, db, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || v.ServiceOwner() != "" {
 		t.Fatalf("competing tenant VIP route accepted: %v", err)
 	}
 	v = read("")

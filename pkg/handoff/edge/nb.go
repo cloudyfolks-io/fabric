@@ -31,19 +31,29 @@ const (
 	partID  = "external_ids:fabric_handoff_part"
 )
 
-// One ovn-nbctl invocation for a consistent read. A missing referenced row
+// One OVSDB transaction for a consistent read. A missing referenced row
 // (including a workload port on either switch) causes verification to fail.
+// The condition is a single OVSDB clause, or empty for the whole table.
 type query struct {
 	table, columns, condition string
+}
+
+func where(column, function string, value any) string {
+	raw, err := json.Marshal([]any{column, function, value})
+	if err != nil {
+		panic(err) // strings and string pairs only
+	}
+	return string(raw)
 }
 
 // Normal ports can also appear as a fully inspected listener. Keep
 // their smaller membership index separate from the complete rows.
 const ordinary = "ordinary_ports"
 
-var ordinaryPorts = query{lsp, "_uuid,tag,tag_request,parent_name,options", `type=""`}
+var ordinaryPorts = query{lsp, "_uuid,tag,tag_request,parent_name,options", `["type","==",""]`}
 
 func (c Config) queries() []query {
+	owned := where("external_ids", "includes", []any{"map", [][]string{{strings.TrimPrefix(ownerID, "external_ids:"), c.Name}}})
 	const (
 		ports    = "_uuid,name,type,enabled,addresses,options,tag,tag_request,parent_name,external_ids"
 		switches = "_uuid,name,ports,acls,load_balancer,load_balancer_group,forwarding_groups,other_config,external_ids"
@@ -51,8 +61,8 @@ func (c Config) queries() []query {
 	queries := []query{
 		{global, "_uuid,nb_cfg", ""},
 		{ls, switches, ""},
-		{lsp, ports, "type=localnet"},
-		{lsp, ports, "type=router"},
+		{lsp, ports, where("type", "==", "localnet")},
+		{lsp, ports, where("type", "==", "router")},
 		ordinaryPorts,
 		{router, "_uuid,name,enabled,ports,static_routes,policies,nat,load_balancer,load_balancer_group,options,external_ids", ""},
 		{lrp, "_uuid,name,enabled,networks,mac,peer,gateway_chassis,ha_chassis_group,options,external_ids", ""},
@@ -61,14 +71,14 @@ func (c Config) queries() []query {
 		{nat, "_uuid,external_ip,logical_ip,type,gateway_port,logical_port,external_mac,options,external_ids", ""},
 		{lb, "_uuid,protocol,vips,external_ids", ""},
 		{lbGroup, "_uuid,load_balancer", ""},
-		{policy, "_uuid,priority,match,action,nexthop,nexthops,options,external_ids", ownerID + "=" + c.Name},
-		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", ownerID + "=" + c.Name},
+		{policy, "_uuid,priority,match,action,nexthop,nexthops,options,external_ids", owned},
+		{acl, "_uuid,priority,direction,match,action,tier,options,external_ids", owned},
 	}
 	if c.Service != nil {
 		// Only the ordinary port membership and options are known. Read the exact listener
 		// records even before preparation to refuse adoption.
 		for i := range c.Chassis {
-			queries = append(queries, query{lsp, ports + ",port_security,dhcpv4_options,dhcpv6_options,dynamic_addresses,ha_chassis_group", "name=" + c.Service.Port(i)})
+			queries = append(queries, query{lsp, ports + ",port_security,dhcpv4_options,dhcpv6_options,dynamic_addresses,ha_chassis_group", where("name", "==", c.Service.Port(i))})
 		}
 	}
 	return queries
@@ -145,17 +155,30 @@ func (r row) read(column string, cell any) error {
 func decode(queries []query, raw []byte) (snapshot, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
+	var results []*struct {
+		Error, Details string
+		Rows           []map[string]any
+	}
+	if err := dec.Decode(&results); err != nil {
+		return nil, fmt.Errorf("read northbound: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing OVSDB output")
+	}
+	// A failed operation is reported in its place and later ones are null.
+	// A failure of the entire transaction is an extra element.
+	for i, r := range results {
+		if r != nil && r.Error != "" {
+			return nil, fmt.Errorf("read northbound, operation %d: %s: %s", i, r.Error, r.Details)
+		}
+	}
+	if len(results) != len(queries) {
+		return nil, fmt.Errorf("expected %d northbound results, got %d", len(queries), len(results))
+	}
 	out := snapshot{}
-	for _, q := range queries {
-		var table struct {
-			Headings []string `json:"headings"`
-			Data     [][]any  `json:"data"`
-		}
-		if err := dec.Decode(&table); err != nil {
-			return nil, fmt.Errorf("read %s: %w", q.table, err)
-		}
-		if strings.Join(table.Headings, ",") != q.columns {
-			return nil, fmt.Errorf("wrong columns for %s", q.table)
+	for i, q := range queries {
+		if results[i] == nil || results[i].Rows == nil {
+			return nil, fmt.Errorf("missing result for %s", q.table)
 		}
 		key := q.table
 		if q == ordinaryPorts {
@@ -164,13 +187,18 @@ func decode(queries []query, raw []byte) (snapshot, error) {
 		if out[key] == nil {
 			out[key] = map[string]row{}
 		}
-		for _, data := range table.Data {
-			if len(data) != len(table.Headings) {
-				return nil, fmt.Errorf("short row in %s", q.table)
+		columns := strings.Split(q.columns, ",")
+		for _, data := range results[i].Rows {
+			if len(data) != len(columns) {
+				return nil, fmt.Errorf("wrong columns for %s", q.table)
 			}
 			item := row{}
-			for i, value := range data {
-				if err := item.read(table.Headings[i], value); err != nil {
+			for _, column := range columns {
+				value, ok := data[column]
+				if !ok {
+					return nil, fmt.Errorf("missing column %s in %s", column, q.table)
+				}
+				if err := item.read(column, value); err != nil {
 					return nil, fmt.Errorf("read %s: %w", q.table, err)
 				}
 			}
@@ -181,45 +209,58 @@ func decode(queries []query, raw []byte) (snapshot, error) {
 			out[key][id] = item
 		}
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing OVSDB output")
+	return out, nil
+}
+
+func ovsdb(ctx context.Context, tool, db string, args ...string) ([]byte, error) {
+	if db == "" {
+		return nil, errors.New("an explicit OVN northbound address is required")
+	}
+	base := []string{"--timeout=8"}
+	if strings.HasPrefix(db, "ssl:") {
+		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
+	}
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, tool, append(base, args...)...) // #nosec G204 -- no shell, explicit executable and validated identifiers.
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", tool, err, strings.TrimSpace(stderr.String()))
 	}
 	return out, nil
 }
 
 func nb(ctx context.Context, db string, args ...string) ([]byte, error) {
-	if db == "" {
-		return nil, errors.New("an explicit OVN northbound address is required")
-	}
-	base := []string{"--timeout=8", "--db=" + db}
-	if strings.HasPrefix(db, "ssl:") {
-		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
-	}
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "ovn-nbctl", append(base, args...)...) // #nosec G204 -- no shell, explicit executable and validated identifiers.
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("ovn-nbctl: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return out, nil
+	return ovsdb(ctx, "ovn-nbctl", db, append([]string{"--db=" + db}, args...)...)
 }
 
+// Send one read-only transaction to the cluster leader. ovn-nbctl first
+// copies every row of these tables to a local replica and then prints it,
+// which takes most of a permit in a region with hundreds of networks.
 func (c Config) read(ctx context.Context, db string) (snapshot, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	queries := c.queries()
-	args := []string{"--format=json"}
-	for _, q := range queries {
-		args = append(args, "--", "--columns="+q.columns)
-		if q.condition == "" {
-			args = append(args, "list", q.table)
-		} else {
-			args = append(args, "find", q.table, q.condition)
-		}
+	type operation struct {
+		Op      string            `json:"op"`
+		Table   string            `json:"table"`
+		Where   []json.RawMessage `json:"where"`
+		Columns []string          `json:"columns"`
 	}
-	out, err := nb(ctx, db, args...)
+	transaction := []any{"OVN_Northbound"}
+	for _, q := range queries {
+		op := operation{"select", q.table, []json.RawMessage{}, strings.Split(q.columns, ",")}
+		if q.condition != "" {
+			op.Where = append(op.Where, json.RawMessage(q.condition))
+		}
+		transaction = append(transaction, op)
+	}
+	raw, err := json.Marshal(transaction)
+	if err != nil {
+		return nil, err
+	}
+	out, err := ovsdb(ctx, "ovsdb-client", db, "--leader-only", "transact", db, string(raw))
 	if err != nil {
 		return nil, err
 	}

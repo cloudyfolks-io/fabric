@@ -60,9 +60,9 @@ func TestServiceRequiresMatchingFreshEvidence(t *testing.T) {
 	grant := c.selectService(t.Context(), e, r, up)
 	require.NotNil(t, grant)
 	require.Equal(t, "gw2", grant.Nonce)
-	require.True(t, c.recheckService(t.Context(), e, grant, r, up))
+	require.True(t, c.recheckService(grant, e.service.election(t.Context()), r, up))
 	reader.term.Transitions++
-	require.False(t, c.recheckService(t.Context(), e, grant, r, up))
+	require.False(t, c.recheckService(grant, e.service.election(t.Context()), r, up))
 	require.NotContains(t, r, ip)
 	require.Contains(t, r, "192.0.2.3")
 
