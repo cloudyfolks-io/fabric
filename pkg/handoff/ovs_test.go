@@ -34,10 +34,25 @@ func TestUplinkGuard(t *testing.T) {
 		index int
 		value string
 	}{
-		{0, "br-other"}, {2, "other:br-public"}, {3, `{hw-offload="true"}`}, {4, "[nic, patch]"},
-		{5, "netdev"}, {6, "[20, 31]"}, {7, "[]"}, {7, "[0, 20]"}, {7, "[0, 20, 31, 32]"},
-		{8, "native-tagged"}, {9, "101"}, {10, "102"}, {12, "[]"}, {12, "[0, 20, 31]"},
-		{7, "[0, 31]"}, {12, "[0]"}, {12, "[0, 20, 101]"}, {13, "access"}, {14, "31"},
+		{0, "br-other"},
+		{2, "other:br-public"},
+		{3, `{hw-offload="true"}`},
+		{4, "[nic, patch]"},
+		{5, "netdev"},
+		{6, "[20, 31]"},
+		{7, "[]"},
+		{7, "[0, 20]"},
+		{7, "[0, 20, 31, 32]"},
+		{8, "native-tagged"},
+		{9, "101"},
+		{10, "102"},
+		{12, "[]"},
+		{12, "[0, 20, 31]"},
+		{7, "[0, 31]"},
+		{12, "[0]"},
+		{12, "[0, 20, 101]"},
+		{13, "access"},
+		{14, "31"},
 	} {
 		_, err := parse(unsafe.index, unsafe.value)
 		require.Errorf(t, err, "field %d=%q", unsafe.index, unsafe.value)

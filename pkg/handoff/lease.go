@@ -45,6 +45,8 @@ type elector struct {
 	lastPermit           time.Duration
 	// A write without an answer. It may still have succeeded.
 	unanswered *coordination.Lease
+	// The highest sequence number that any own write needs.
+	floor int64
 	// The last permit covers a graph that is no longer the wanted one.
 	outdated bool
 	// The previous round ended with a permit. Only a hint to read ahead.

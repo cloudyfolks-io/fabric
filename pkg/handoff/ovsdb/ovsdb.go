@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +33,8 @@ const (
 	pause = 100 * time.Millisecond // between attempts to find a leader
 
 	// A server must tell its role within this time, or the others are asked
-	// again. A dead one would otherwise hide a leader elected meanwhile.
+	// again. A dead one would otherwise hide a leader elected meanwhile. It
+	// doubles with each attempt, for a leader that is only slow.
 	prompt = 500 * time.Millisecond
 )
 
@@ -95,8 +97,8 @@ func ReadSince(ctx context.Context, remotes, database string, last Version, sele
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	for {
-		rows, version, err := race(ctx, remotes, database, last, selects)
+	for patience := prompt; ; patience *= 2 {
+		rows, version, err := race(ctx, patience, remotes, database, last, selects)
 		var refused *Refused
 		if err == nil || errors.As(err, &refused) {
 			return rows, version, err
@@ -111,15 +113,25 @@ func ReadSince(ctx context.Context, remotes, database string, last Version, sele
 
 // Advance increments the sequence number of the northbound database, as the
 // OVN tools do before they wait. Whoever has reached the new number has seen
-// every change committed before the call. Repeating it is harmless.
-func Advance(ctx context.Context, remotes string) error {
+// every change committed before the call. Repeating it is harmless. A later
+// read may still return an older number, from a new leader that does not yet
+// know this entry to be committed.
+func Advance(ctx context.Context, remotes string) (int64, error) {
 	rows, err := Read(ctx, remotes, Northbound,
 		Select{Table: "NB_Global", mutations: []Condition{{"nb_cfg", "+=", 1}}},
 		Select{Table: "NB_Global", Columns: []string{"nb_cfg"}})
-	if err == nil && len(rows[1]) != 1 {
-		err = errors.New("missing or duplicate NB_Global row")
+	if err != nil {
+		return 0, err
 	}
-	return err
+	if len(rows[1]) != 1 {
+		return 0, errors.New("missing or duplicate NB_Global row")
+	}
+	number, _ := rows[1][0]["nb_cfg"].(json.Number)
+	seq, err := number.Int64()
+	if err != nil || seq <= 0 {
+		return 0, fmt.Errorf("invalid sequence number %q", number)
+	}
+	return seq, nil
 }
 
 // Refused is the leader's own answer. Asking again would not change it.
@@ -127,7 +139,7 @@ type Refused struct{ Reason string }
 
 func (r *Refused) Error() string { return "OVSDB refused the transaction: " + r.Reason }
 
-func race(ctx context.Context, remotes, database string, last Version, selects []Select) ([][]Row, Version, error) {
+func race(ctx context.Context, patience time.Duration, remotes, database string, last Version, selects []Select) ([][]Row, Version, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type answer struct {
@@ -142,7 +154,7 @@ func race(ctx context.Context, remotes, database string, last Version, selects [
 	start := func(upTo int) {
 		for ; started < min(upTo, len(servers)); started++ {
 			go func(server string) {
-				rows, version, err := ask(ctx, server, database, last, selects)
+				rows, version, err := ask(ctx, patience, server, database, last, selects)
 				answers <- answer{server, rows, version, err}
 			}(servers[started])
 		}
@@ -281,7 +293,7 @@ func (s *session) result(id int) (json.RawMessage, error) {
 		if m.Method != "" {
 			continue
 		}
-		if string(m.ID) != fmt.Sprint(id) {
+		if string(m.ID) != strconv.Itoa(id) {
 			return nil, fmt.Errorf("unexpected OVSDB reply %s", m.ID)
 		}
 		if len(m.Error) != 0 && string(m.Error) != "null" {
@@ -323,8 +335,8 @@ func (s *session) leads(id int) (Version, error) {
 	return v, nil
 }
 
-func ask(ctx context.Context, server, database string, last Version, selects []Select) ([][]Row, Version, error) {
-	early, cancel := context.WithTimeout(ctx, prompt)
+func ask(ctx context.Context, patience time.Duration, server, database string, last Version, selects []Select) ([][]Row, Version, error) {
+	early, cancel := context.WithTimeout(ctx, patience)
 	defer cancel()
 	conn, err := dial(early, server)
 	if err != nil {
@@ -335,8 +347,10 @@ func ask(ctx context.Context, server, database string, last Version, selects []S
 	inTime := context.AfterFunc(early, func() { _ = conn.Close() })
 	s := &session{conn, json.NewDecoder(conn)}
 	role := func(id int) request {
-		return transaction(id, "_Server", []Select{{Table: "Database", Columns: []string{"model", "connected", "leader", "cid", "index"},
-			Where: []Condition{Equal("name", database)}}})
+		return transaction(id, "_Server", []Select{{
+			Table: "Database", Columns: []string{"model", "connected", "leader", "cid", "index"},
+			Where: []Condition{Equal("name", database)},
+		}})
 	}
 	// Do not load a follower with the transaction itself. Then ask again
 	// behind it, so that the rows cannot predate a lost leadership.

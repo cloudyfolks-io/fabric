@@ -20,7 +20,8 @@ type memoryLease struct {
 
 func newLease() *memoryLease {
 	return &memoryLease{row: coordination.Lease{ObjectMeta: metav1.ObjectMeta{
-		Name: leaseName, ResourceVersion: "1", UID: "one", Annotations: map[string]string{generationKey: "active"}}}}
+		Name: leaseName, ResourceVersion: "1", UID: "one", Annotations: map[string]string{generationKey: "active"},
+	}}}
 }
 
 func (m *memoryLease) candidate(name string) *elector {

@@ -342,22 +342,28 @@ func fixtureWithService(t *testing.T, c Config, bindings []binding, service serv
 	}
 	sw := row{"_uuid": {"ts"}, "name": {c.TransitSwitch}, "ports": {"wire"}}
 	s[ls]["ts"] = sw
-	s[lsp]["wire"] = row{"_uuid": {"wire"}, "name": {"localnet.transit"}, "type": {"localnet"}, "addresses": {"unknown"},
-		"tag": {"31"}, "tag_request": {"31"}, "options:network_name": {c.Provider}, "external_ids:vendor": {"fabric"}}
+	s[lsp]["wire"] = row{
+		"_uuid": {"wire"}, "name": {"localnet.transit"}, "type": {"localnet"}, "addresses": {"unknown"},
+		"tag": {"31"}, "tag_request": {"31"}, "options:network_name": {c.Provider}, "external_ids:vendor": {"fabric"},
+	}
 	for i, b := range bindings {
 		idx := strconv.Itoa(i)
 		v, p, peer := "v"+idx, "p"+idx, "peer"+idx
 		sw["ports"] = append(sw["ports"], peer)
-		s[lsp][peer] = row{"_uuid": {peer}, "name": {c.TransitSwitch + "-" + b.Router}, "type": {"router"},
-			"addresses": {"router"}, "options:router-port": {b.Port}, "options:nat-addresses": {"router"}}
+		s[lsp][peer] = row{
+			"_uuid": {peer}, "name": {c.TransitSwitch + "-" + b.Router}, "type": {"router"},
+			"addresses": {"router"}, "options:router-port": {b.Port}, "options:nat-addresses": {"router"},
+		}
 		s[lrp][p] = row{"_uuid": {p}, "name": {b.Port}, "networks": {b.NextHop + "/16"}, "mac": {b.MAC}}
 		for _, ch := range c.Chassis {
 			s[gateway][p+ch] = row{"_uuid": {p + ch}, "chassis_name": {ch}}
 			s[lrp][p]["gateway_chassis"] = append(s[lrp][p]["gateway_chassis"], p+ch)
 		}
 		s[lrp]["lan"+idx] = row{"_uuid": {"lan" + idx}, "name": {b.Router + "-lan"}, "options:dynamic-routing-redistribute": {"nat,lb"}}
-		s[router][v] = row{"_uuid": {v}, "name": {b.Router}, "ports": {p, "lan" + idx}, "static_routes": {"r" + idx},
-			"options:dynamic-routing": {"true"}, "options:dynamic-routing-vrf-id": {strconv.Itoa(i + 177)}, "options:dynamic-routing-redistribute-local-only": {"true"}}
+		s[router][v] = row{
+			"_uuid": {v}, "name": {b.Router}, "ports": {p, "lan" + idx}, "static_routes": {"r" + idx},
+			"options:dynamic-routing": {"true"}, "options:dynamic-routing-vrf-id": {strconv.Itoa(i + 177)}, "options:dynamic-routing-redistribute-local-only": {"true"},
+		}
 		if b.LoadBalancer {
 			s[lb]["a"+idx] = row{"_uuid": {"a" + idx}, "protocol": {"tcp"}, "vips:" + b.IP + ":443": {"10.0.0.10:443"}}
 			s[router][v]["load_balancer"] = []string{"a" + idx}
@@ -888,9 +894,9 @@ func TestGatewayPreference(t *testing.T) {
 }
 
 func TestMaintenanceOutlastsARecompute(t *testing.T) {
-	for wait, want := range map[string]string{"--wait=hv": "60", "--wait=sb": "8", "--wait=none": "8"} {
-		if got := patience([]string{wait, "--", "sync"}); got != want {
-			t.Fatalf("%s gives up after %s s, want %s", wait, got, want)
-		}
+	round, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if a, b := patience(round), patience(context.WithoutCancel(round)); a != "8" || b != "60" {
+		t.Fatalf("a round gives up after %s s and maintenance after %s s", a, b)
 	}
 }
