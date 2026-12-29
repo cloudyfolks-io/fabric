@@ -747,6 +747,10 @@ func (suite *OvnClientTestSuite) Test_SgBaseACLPriority() {
 	suite.testSgBaseACLPriority()
 }
 
+func (suite *OvnClientTestSuite) Test_MigrateACLTier() {
+	suite.testMigrateACLTier()
+}
+
 func (suite *OvnClientTestSuite) Test_UpdateSgAcl() {
 	suite.testUpdateSgACL()
 }
