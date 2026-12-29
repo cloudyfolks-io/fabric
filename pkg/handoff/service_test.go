@@ -61,6 +61,8 @@ func TestServiceRequiresMatchingFreshEvidence(t *testing.T) {
 	require.NotNil(t, grant)
 	require.Equal(t, "gw2", grant.Nonce)
 	require.True(t, c.recheckService(grant, e.service.election(t.Context()), r, up))
+	require.False(t, c.recheckService(grant, nil, fresh(), up), "accepted an unread election")
+	require.False(t, c.recheckService(nil, e.service.election(t.Context()), fresh(), up))
 	reader.term.Transitions++
 	require.False(t, c.recheckService(grant, e.service.election(t.Context()), r, up))
 	require.NotContains(t, r, ip)

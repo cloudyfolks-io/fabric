@@ -1,11 +1,12 @@
 package handoff
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 func TestUplinkGuard(t *testing.T) {
@@ -95,9 +96,11 @@ func TestGatewayConnectivity(t *testing.T) {
 }
 
 func TestRedirectReferences(t *testing.T) {
-	const input = `{"headings":["logical_port","chassis"],"data":[["cr-live",["uuid","B"]],["cr-absent",["set",[]]]]}`
+	const input = `[{"rows":[{"logical_port":"cr-live","chassis":["uuid","B"]},{"logical_port":"cr-absent","chassis":["set",[]]}]}]`
 	read := func(s string) (map[string]string, error) {
-		return references(json.NewDecoder(strings.NewReader(s)), "logical_port", "chassis")
+		rows, err := ovsdb.Parse([]byte(s), 1)
+		require.NoError(t, err)
+		return references(rows[0], "logical_port", "chassis")
 	}
 	r, err := read(input)
 	require.NoError(t, err)

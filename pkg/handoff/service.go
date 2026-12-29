@@ -10,7 +10,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -21,6 +20,7 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
 )
 
@@ -308,13 +308,21 @@ func (l *listener) run(ctx context.Context) (err error) {
 
 func (l *listener) realized(ctx context.Context, seq int64) error {
 	c, s := l.cfg, l.cfg.Edge.Service
-	data, err := southbound(ctx, c.Southbound, "get", "Port_Binding", s.Port(l.index), "chassis", "up",
-		"--", "get", "Chassis", c.Edge.Chassis[l.index], "_uuid")
+	data, err := southbound(ctx, c.Southbound,
+		sbSelect("Port_Binding", "logical_port,chassis", ovsdb.Equal("logical_port", s.Port(l.index)), ovsdb.Equal("up", true)),
+		sbSelect("Chassis", "name,_uuid", ovsdb.Equal("name", c.Edge.Chassis[l.index])))
 	if err != nil {
 		return err
 	}
-	fields := strings.Fields(data)
-	if len(fields) != 3 || fields[0] != fields[2] || fields[1] != "true" {
+	port, err := references(data[0], "logical_port", "chassis")
+	if err != nil {
+		return err
+	}
+	chassis, err := references(data[1], "name", "_uuid")
+	if err != nil {
+		return err
+	}
+	if id := port[s.Port(l.index)]; id == "" || id != chassis[c.Edge.Chassis[l.index]] {
 		return errors.New("wrong or down service binding")
 	}
 	if seq > 0 {

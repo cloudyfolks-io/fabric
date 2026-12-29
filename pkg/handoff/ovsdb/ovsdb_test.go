@@ -1,0 +1,251 @@
+package ovsdb
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// A member of a cluster. Its role is asked before and behind each read.
+type server struct {
+	name           string
+	leader         atomic.Bool
+	loses, silent  bool
+	model, refusal string
+	reads          atomic.Int32
+}
+
+func (s *server) serve(t *testing.T, l net.Listener) string {
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go s.talk(conn)
+		}
+	}()
+	return l.Addr().String()
+}
+
+func (s *server) talk(conn net.Conn) {
+	defer conn.Close()
+	if s.silent {
+		_, _ = conn.Read(make([]byte, 1))
+		time.Sleep(10 * time.Second)
+		return
+	}
+	dec, enc := json.NewDecoder(conn), json.NewEncoder(conn)
+	for {
+		var r struct {
+			ID     any
+			Method string
+			Params []any
+		}
+		if dec.Decode(&r) != nil {
+			return
+		}
+		if r.Method == "" {
+			continue // the answer to our echo
+		}
+		var result any = []any{map[string]any{"rows": []any{map[string]any{"name": s.name, "n": 12345678901234567}}}}
+		if r.Params[0] == "_Server" {
+			model := s.model
+			if model == "" {
+				model = "clustered"
+			}
+			result = []any{map[string]any{"rows": []any{map[string]any{"model": model, "connected": true, "leader": s.leader.Load()}}}}
+		} else {
+			s.reads.Add(1)
+			if s.loses {
+				s.leader.Store(false)
+			}
+			if s.refusal != "" {
+				result = []any{map[string]any{"error": s.refusal}}
+			}
+			_ = enc.Encode(map[string]any{"id": "echo", "method": "echo", "params": []any{}})
+		}
+		if enc.Encode(map[string]any{"id": r.ID, "result": result, "error": nil}) != nil {
+			return
+		}
+	}
+}
+
+func cluster(t *testing.T, members ...*server) string {
+	t.Helper()
+	var all []string
+	for _, m := range members {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		all = append(all, "tcp:"+m.serve(t, l))
+	}
+	return strings.Join(all, ",")
+}
+
+func lead(s *server) *server { s.leader.Store(true); return s }
+
+func read(t *testing.T, remotes string, budget time.Duration) (string, time.Duration, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
+	defer cancel()
+	start := time.Now()
+	rows, err := Read(ctx, remotes, Northbound, Select{Table: "T", Columns: []string{"name", "n"}})
+	if err != nil {
+		return "", time.Since(start), err
+	}
+	require.Equal(t, json.Number("12345678901234567"), rows[0][0]["n"])
+	return rows[0][0]["name"].(string), time.Since(start), nil
+}
+
+func TestOnlyTheLeaderAnswers(t *testing.T) {
+	follower, leader := &server{name: "a"}, lead(&server{name: "b"})
+	remotes := cluster(t, follower, leader)
+	name, _, err := read(t, remotes, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "b", name)
+	require.Zero(t, follower.reads.Load(), "loaded a follower")
+	require.True(t, strings.HasSuffix(Ordered(remotes), strings.Split(remotes, ",")[0]), "leader not first")
+	// It moves. The remembered one must not be believed.
+	leader.leader.Store(false)
+	follower.leader.Store(true)
+	name, _, err = read(t, remotes, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "a", name)
+	// A single address is no exception.
+	_, _, err = read(t, cluster(t, &server{name: "alone"}), 300*time.Millisecond)
+	require.ErrorContains(t, err, "not the leader")
+	name, _, err = read(t, cluster(t, &server{name: "alone", model: "standalone"}), time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "alone", name)
+	_, _, err = read(t, cluster(t, lead(&server{name: "copy", model: "relay"})), 300*time.Millisecond)
+	require.Error(t, err)
+}
+
+func TestRowsFromBeforeALostLeadership(t *testing.T) {
+	_, _, err := read(t, cluster(t, lead(&server{name: "old", loses: true})), 300*time.Millisecond)
+	require.ErrorContains(t, err, "not the leader")
+}
+
+func TestADeadHostCostsNoRound(t *testing.T) {
+	for _, order := range []string{"dead first", "dead leader"} {
+		dead, live := &server{silent: true}, lead(&server{name: "live"})
+		remotes := cluster(t, dead, &server{name: "follower"}, live)
+		if order == "dead leader" {
+			leaders.Store(remotes, strings.Split(remotes, ",")[0])
+		}
+		name, took, err := read(t, remotes, 2*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, "live", name)
+		require.Less(t, took, 500*time.Millisecond)
+		_, took, err = read(t, remotes, 2*time.Second)
+		require.NoError(t, err)
+		require.Less(t, took, hedge, "did not remember the leader")
+	}
+}
+
+func TestRepeatsUntilALeaderIsElected(t *testing.T) {
+	s := &server{name: "a"}
+	remotes := cluster(t, s)
+	time.AfterFunc(250*time.Millisecond, func() { s.leader.Store(true) })
+	name, _, err := read(t, remotes, 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "a", name)
+	// The leader's own refusal is final.
+	bad := lead(&server{refusal: "unknown table"})
+	_, took, err := read(t, cluster(t, bad), 2*time.Second)
+	var refused *Refused
+	require.ErrorAs(t, err, &refused)
+	require.Less(t, took, time.Second)
+	require.EqualValues(t, 1, bad.reads.Load())
+}
+
+func TestParse(t *testing.T) {
+	const good = `[{"rows":[{"a":1}]},{"rows":[]}]`
+	rows, err := Parse([]byte(good), 2)
+	require.NoError(t, err)
+	require.Len(t, rows[0], 1)
+	for _, bad := range []string{good[:9], good + "{}", "[]", "null", `[{"rows":[]}]`, `[{"rows":[]},null]`, `[{"rows":[]},{}]`,
+		`[{"rows":[]},{"rows":[]},{"rows":[]}]`, `[{"rows":[]},{"error":"x"}]`, `[{"rows":[]},{"rows":[]},{"error":"timed out"}]`} {
+		_, err := Parse([]byte(bad), 2)
+		require.Error(t, err, bad)
+	}
+}
+
+type authority struct {
+	key  *ecdsa.PrivateKey
+	cert *x509.Certificate
+}
+
+func issue(t *testing.T, by *authority) (*authority, []byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	// As written by ovs-pki: no names and no key usages.
+	c := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ovn"}, NotAfter: time.Now().Add(time.Hour)}
+	self := &authority{key, c}
+	if by == nil {
+		c.IsCA, c.BasicConstraintsValid, by = true, true, self
+	}
+	der, err := x509.CreateCertificate(rand.Reader, c, by.cert, &key.PublicKey, by.key)
+	require.NoError(t, err)
+	self.cert, err = x509.ParseCertificate(der)
+	require.NoError(t, err)
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	return self, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})
+}
+
+func TestTLSRequiresTheConfiguredCA(t *testing.T) {
+	ca, caPEM, _ := issue(t, nil)
+	_, certPEM, keyPEM := issue(t, ca)
+	other, _, _ := issue(t, nil)
+	_, foreignCert, foreignKey := issue(t, other)
+	dir := t.TempDir()
+	k, c, a := keyFile, certFile, caFile
+	t.Cleanup(func() { keyFile, certFile, caFile = k, c, a })
+	keyFile, certFile, caFile = filepath.Join(dir, "key"), filepath.Join(dir, "cert"), filepath.Join(dir, "cacert")
+	for name, raw := range map[string][]byte{keyFile: keyPEM, certFile: certPEM, caFile: caPEM} {
+		require.NoError(t, os.WriteFile(name, raw, 0o600))
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	for _, trusted := range []bool{true, false} {
+		cert, key := certPEM, keyPEM
+		if !trusted {
+			cert, key = foreignCert, foreignKey
+		}
+		pair, err := tls.X509KeyPair(cert, key)
+		require.NoError(t, err)
+		l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair},
+			ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool})
+		require.NoError(t, err)
+		s := lead(&server{name: "tls"})
+		name, _, err := read(t, "ssl:"+s.serve(t, l), 500*time.Millisecond)
+		if trusted {
+			require.NoError(t, err)
+			require.Equal(t, "tls", name)
+			continue
+		}
+		var unknown x509.UnknownAuthorityError
+		require.True(t, errors.As(err, &unknown), "%v", err)
+		require.Zero(t, s.reads.Load())
+	}
+}
