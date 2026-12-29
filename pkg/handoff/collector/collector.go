@@ -22,6 +22,7 @@ type Config struct {
 	PeerASN   uint32   `json:"peerASN"`
 }
 
+// An empty Path stands for several competing paths. It never forwards.
 type Path struct {
 	NextHop string
 	Peer    string
@@ -174,7 +175,11 @@ func (c Config) selectPaths(local string, r rib, s summary, sessions []session) 
 	paths := make(map[string]Path)
 	for network, entries := range r.Routes {
 		prefix, err := netip.ParsePrefix(network)
-		if err != nil || !prefix.Addr().Is4() || !prefix.Addr().IsGlobalUnicast() || prefix.Bits() != 32 || len(entries) != 1 {
+		if err != nil || !prefix.Addr().Is4() || !prefix.Addr().IsGlobalUnicast() || prefix.Bits() != 32 || len(entries) == 0 {
+			continue
+		}
+		if len(entries) > 1 {
+			paths[prefix.Addr().String()] = Path{}
 			continue
 		}
 		path := entries[0]

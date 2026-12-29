@@ -118,6 +118,13 @@ func Run(ctx context.Context, action, config, namespace, nb, sb string) error {
 	}
 	api.ContentType = "application/json"
 	api.Timeout = 2 * time.Second
+	// The API servers may share the gateway hosts. By default a connection to
+	// a dead one is reused for 45 seconds, with every request on it lost.
+	for _, limit := range []string{"HTTP2_READ_IDLE_TIMEOUT_SECONDS", "HTTP2_PING_TIMEOUT_SECONDS"} {
+		if err := os.Setenv(limit, "1"); err != nil {
+			return err
+		}
+	}
 	if c.Edge.Service != nil {
 		api.QPS, api.Burst = 60, 100
 	}
@@ -327,6 +334,9 @@ func (c Config) advertisements(ctx context.Context, index int) (map[string]edge.
 	for ip, path := range paths {
 		i := slices.Index(c.Collector.Speakers, path.Peer)
 		if svc := c.Edge.Service; svc != nil && ip == svc.IP {
+			// Without a chassis the path names no candidate, but it is no
+			// absence either.
+			routes[ip] = edge.Advertisement{Service: true}
 			if i >= 0 && path.NextHop == path.Peer {
 				routes[ip] = edge.Advertisement{NextHop: path.NextHop, Chassis: c.Edge.Chassis[i], Service: true}
 			}

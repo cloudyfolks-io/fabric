@@ -22,6 +22,10 @@ import (
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/fence"
 )
 
+// ErrConflict means that this host does route the address, but not as the
+// registration allows. Any other failed observation says nothing about it.
+var ErrConflict = errors.New("conflicting host route")
+
 // Registration pins a single classless kube-vip Service. Nodes and Addresses
 // are in the same order as the gateway chassis and the BGP speakers.
 type Registration struct {

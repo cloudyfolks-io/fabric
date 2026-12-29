@@ -1,6 +1,7 @@
 package signal
 
 import (
+	"errors"
 	"net"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestLocalClaim(t *testing.T) {
 	if ok, err := localClaim(link, nic, anchor, []netlink.Route{proper}); !ok || err != nil {
 		t.Fatalf("healthy owner: present %v error %v", ok, err)
 	}
-	if ok, err := localClaim(link, nic, anchor, []netlink.Route{proper, proper}); ok || err == nil {
+	if ok, err := localClaim(link, nic, anchor, []netlink.Route{proper, proper}); ok || !errors.Is(err, ErrConflict) {
 		t.Fatal("duplicate advertisements accepted")
 	}
 	for name, mutate := range map[string]func(*netlink.Route){
@@ -35,13 +36,13 @@ func TestLocalClaim(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			bad := proper
 			mutate(&bad)
-			if ok, err := localClaim(link, nic, anchor, []netlink.Route{bad}); ok || err == nil {
+			if ok, err := localClaim(link, nic, anchor, []netlink.Route{bad}); ok || !errors.Is(err, ErrConflict) {
 				t.Fatal("unexpected route accepted")
 			}
 		})
 	}
 	for _, addrs := range [][]netlink.Addr{nil, {{}}, {anchor[0], anchor[0]}, {{IPNet: anchor[0].IPNet}}, {{IPNet: &net.IPNet{IP: net.IPv4(192, 0, 2, 2), Mask: net.CIDRMask(32, 32)}, Scope: unix.RT_SCOPE_HOST}}, {{IPNet: &net.IPNet{IP: net.IPv4(169, 254, 198, 1), Mask: net.CIDRMask(24, 32)}, Scope: unix.RT_SCOPE_HOST}}} {
-		if ok, err := localClaim(link, nic, addrs, nil); ok || err == nil {
+		if ok, err := localClaim(link, nic, addrs, nil); ok || err == nil || errors.Is(err, ErrConflict) {
 			t.Fatal("unsafe or missing signal anchor")
 		}
 	}
