@@ -45,6 +45,10 @@ func TestLocalClaim(t *testing.T) {
 		if ok, err := localClaim(link, nic, addrs, nil); ok || err == nil || errors.Is(err, ErrConflict) {
 			t.Fatal("unsafe or missing signal anchor")
 		}
+		// Such as the address itself on the dummy.
+		if ok, err := localClaim(link, nic, addrs, []netlink.Route{{Table: unix.RT_TABLE_LOCAL, LinkIndex: 9, Type: unix.RTN_LOCAL}}); ok || !errors.Is(err, ErrConflict) {
+			t.Fatal("an unsafe dummy hides the claim of its host")
+		}
 	}
 	if ok, err := localClaim(&netlink.Veth{LinkAttrs: link.LinkAttrs}, nic, anchor, nil); ok || err == nil {
 		t.Fatal("physical attachment accepted as dummy")
@@ -56,5 +60,30 @@ func TestLocalClaim(t *testing.T) {
 	link.MasterIndex, link.Flags = 0, 0
 	if ok, err := localClaim(link, nic, anchor, nil); ok || err == nil {
 		t.Fatal("down dummy accepted")
+	}
+	if _, err := localClaim(link, nic, anchor, []netlink.Route{proper}); !errors.Is(err, ErrConflict) {
+		t.Fatal("a down dummy hides the claim of its host")
+	}
+}
+
+// The route may be on any other device.
+func TestClaimWithoutDummy(t *testing.T) {
+	const missing = "novip198"
+	if ok, err := Local("192.0.2.77", missing); ok || err == nil || errors.Is(err, ErrConflict) {
+		t.Fatalf("host without any claim: present %v error %v", ok, err)
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := &netlink.Route{LinkIndex: lo.Attrs().Index, Table: 77, Dst: &net.IPNet{IP: net.IPv4(192, 0, 2, 77), Mask: net.CIDRMask(32, 32)}}
+	if err := netlink.RouteAdd(route); errors.Is(err, unix.EPERM) {
+		t.Skip("needs its own network namespace and CAP_NET_ADMIN")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = netlink.RouteDel(route) }()
+	if ok, err := Local("192.0.2.77", missing); ok || !errors.Is(err, ErrConflict) {
+		t.Fatalf("a missing dummy hides the claim of its host: present %v error %v", ok, err)
 	}
 }

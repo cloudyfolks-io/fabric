@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/collector"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
 )
@@ -111,12 +113,14 @@ type panel struct {
 	votes observedLeases
 	e     *elector
 	c     Config
+	last  map[int]string
+	wait  time.Duration
 }
 
 const panelVIP = "192.0.2.2"
 
 func newPanel(t *testing.T, n int) *panel {
-	p := &panel{t: t, votes: observedLeases{newLease(), make(map[string]*coordination.Lease)}}
+	p := &panel{t: t, last: make(map[int]string), wait: 300 * time.Millisecond, votes: observedLeases{newLease(), make(map[string]*coordination.Lease)}}
 	for i := range n {
 		p.c.Gateways = append(p.c.Gateways, fmt.Sprintf("gw%d", i+1))
 		p.c.Edge.Chassis = append(p.c.Edge.Chassis, fmt.Sprintf("ch%d", i+1))
@@ -134,6 +138,7 @@ func newPanel(t *testing.T, n int) *panel {
 }
 
 func (p *panel) write(i int, r serviceReport) {
+	r.Last, p.last[i] = p.last[i], r.Challenge
 	raw, err := json.Marshal(r)
 	require.NoError(p.t, err)
 	l := p.votes.reports[reportName(i)]
@@ -149,9 +154,10 @@ func (p *panel) round(answers ...int) bool {
 	return p.ask()
 }
 
+// The writer waits up to p.wait for the answers it needs.
 func (p *panel) ask() bool {
 	routes := map[string]edge.Advertisement{panelVIP: {Service: true, Chassis: "ch1", NextHop: p.c.Collector.Speakers[0]}}
-	ctx, cancel := context.WithTimeout(p.t.Context(), 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(p.t.Context(), p.wait)
 	defer cancel()
 	granted := p.c.selectService(ctx, p.e, routes, map[string]bool{"ch1": true}) != nil
 	_, published := routes[panelVIP]
@@ -161,7 +167,11 @@ func (p *panel) ask() bool {
 
 func (p *panel) turn(want bool, why string, answers ...int) {
 	p.t.Helper()
+	if !want {
+		p.wait = 10 * time.Millisecond
+	}
 	require.Equal(p.t, want, p.round(answers...), why)
+	p.wait = 300 * time.Millisecond
 	p.votes.now += time.Second
 }
 
@@ -236,10 +246,55 @@ func TestDeadGatewayIsLeftOut(t *testing.T) {
 			p.turn(false, "granted without the listener itself", 1, 2)
 		}
 	})
-	t.Run("new tenure", func(t *testing.T) {
+	t.Run("tenure", func(t *testing.T) {
 		p := left(t)
+		writer := p.e.writer
 		p.votes.now += permit
-		p.turn(false, "kept a wait across an expired tenure", 0, 1)
+		p.turn(true, "forgot a dead gateway although nobody else wrote", 0, 1)
+		require.NotEqual(t, writer, p.e.writer)
+		other := p.votes.candidate("gw2")
+		expect(t, other, 0)
+		p.votes.now += reservation
+		expect(t, other, p.votes.now+permit)
+		expect(t, p.e, 0)
+		p.votes.now += reservation
+		p.turn(false, "kept what it knew from before another writer", 0, 1)
+	})
+	// Nobody waits for the third gateway, so its answers may be seen late.
+	t.Run("probation", func(t *testing.T) {
+		for name, test := range map[string]struct {
+			early, late func(round int) bool
+			ends        bool
+		}{
+			"early":     {early: func(int) bool { return true }, ends: true},
+			"late":      {late: func(int) bool { return true }, ends: true},
+			"alternate": {early: func(i int) bool { return i%2 == 0 }, late: func(i int) bool { return i%2 == 1 }, ends: true},
+			"half":      {early: func(i int) bool { return i%2 == 0 }},
+			"half late": {late: func(i int) bool { return i%2 == 0 }},
+			"most":      {early: func(i int) bool { return i%5 != 0 }},
+		} {
+			t.Run(name, func(t *testing.T) {
+				p := left(t)
+				start, rounds := p.votes.now, 0
+				for ; rounds < 40 && p.e.service.slots[2].optional; rounds++ {
+					answers := []int{0, 1}
+					if test.early != nil && test.early(rounds) {
+						answers = append(answers, 2)
+					}
+					granted := p.round(answers...)
+					require.True(t, granted || !p.e.service.slots[2].optional)
+					p.votes.now += time.Second
+					if test.late != nil && test.late(rounds) {
+						p.write(2, serviceReport{Challenge: p.e.service.challenge, Nonce: "n", Node: 2})
+					}
+				}
+				require.Equal(t, test.ends, rounds < 40)
+				if test.ends {
+					require.GreaterOrEqual(t, p.votes.now-start, 6*time.Second)
+					require.LessOrEqual(t, rounds, 10)
+				}
+			})
+		}
 	})
 	t.Run("lost path", func(t *testing.T) {
 		p := newPanel(t, 3)
@@ -251,6 +306,19 @@ func TestDeadGatewayIsLeftOut(t *testing.T) {
 		p = left(t)
 		require.Nil(t, p.c.selectService(t.Context(), p.e, map[string]edge.Advertisement{}, nil))
 		p.turn(true, "forgot a dead gateway", 0, 1)
+		p.write(2, serviceReport{Challenge: "another", Node: 2, Speaker: 2, Local: true})
+		require.Nil(t, p.c.selectService(t.Context(), p.e, map[string]edge.Advertisement{}, nil))
+		p.turn(false, "missed an objection from the time without a path", 0, 1)
+		// It is asked anew, for the full time.
+		p = newPanel(t, 3)
+		p.turn(true, "", 0, 1, 2)
+		p.turn(false, "", 0, 1)
+		p.turn(false, "", 0, 1)
+		require.Nil(t, p.c.selectService(t.Context(), p.e, map[string]edge.Advertisement{}, nil))
+		p.turn(false, "counted questions from before the lost path", 0, 1)
+		p.turn(false, "", 0, 1)
+		p.turn(false, "", 0, 1)
+		p.turn(true, "", 0, 1)
 	})
 	t.Run("two of five", func(t *testing.T) {
 		p := newPanel(t, 5)
@@ -327,6 +395,14 @@ func TestListenerObjectsToASecondClaim(t *testing.T) {
 				require.Equal(t, r.Nonce, l.nonce)
 				require.Equal(t, time.Second+servicePermit, l.deadline)
 			}
+			require.Equal(t, map[bool]string{true: "c"}[!test.objects], l.last)
+			require.Empty(t, r.Last)
+			if !test.objects {
+				l.challenge = "d"
+				require.NoError(t, l.conclude(t.Context(), &lease, time.Second, test.finding))
+				require.NoError(t, json.Unmarshal([]byte(own.row.Annotations[reportKey]), &r))
+				require.Equal(t, "c", r.Last)
+			}
 			// Closed before the request, because nothing else closes it then.
 			own.fail, shuts, l.nonce = true, 0, ""
 			require.Error(t, l.conclude(t.Context(), &lease, time.Second, test.finding))
@@ -334,6 +410,93 @@ func TestListenerObjectsToASecondClaim(t *testing.T) {
 			require.Empty(t, l.nonce)
 		})
 	}
+}
+
+// Each source counts, whatever happens to the others.
+func TestListenerCollectsEveryClaim(t *testing.T) {
+	const own, other, unknown = "ch2", "ch1", ""
+	fault := errors.New("no database")
+	path := func(chassis, speaker string) map[string]edge.Advertisement {
+		return map[string]edge.Advertisement{panelVIP: {Service: true, Chassis: chassis, NextHop: speaker}}
+	}
+	for _, test := range []struct {
+		name            string
+		local           bool
+		table, bgp, ovs error
+		routes          map[string]edge.Advertisement
+		objects         bool
+	}{
+		{name: "conflict", table: signal.ErrConflict, routes: path(other, "s1"), objects: true},
+		{name: "conflict, no BGP", table: signal.ErrConflict, bgp: fault, objects: true},
+		{name: "conflict, no attachment", table: signal.ErrConflict, ovs: fault, routes: path(other, "s1"), objects: true},
+		{name: "several speakers", routes: path(unknown, ""), objects: true},
+		{name: "several speakers, no attachment", ovs: fault, routes: path(unknown, ""), objects: true},
+		{name: "own speaker, no table", table: fault, routes: path(own, "s2"), objects: true},
+		{name: "own speaker, no attachment", ovs: fault, routes: path(own, "s2"), objects: true},
+		{name: "own route, no attachment", local: true, ovs: fault, routes: path(own, "s2"), objects: true},
+		{name: "own route, no BGP", local: true, bgp: fault, objects: true},
+		{name: "no claim, no table", table: fault, routes: path(other, "s1")},
+		{name: "no claim, no attachment", ovs: fault, routes: path(other, "s1")},
+		{name: "no claim, no BGP", bgp: fault},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			row := newLease()
+			holder := "writer"
+			row.row.Spec.HolderIdentity = &holder
+			row.row.Annotations[challengeKey] = "c"
+			l := &listener{client: timely{row}, generation: "active", index: 1, shut: func() error { return nil }}
+			l.cfg.Edge.Service = &edge.Service{IP: panelVIP, Device: "dummy"}
+			l.cfg.Edge.Chassis, l.cfg.Collector.Speakers = []string{other, own}, []string{"s1", "s2"}
+			l.table = func(ip, device string) (bool, error) {
+				require.Equal(t, []string{panelVIP, "dummy"}, []string{ip, device})
+				return test.local, test.table
+			}
+			l.paths = func(context.Context) (map[string]edge.Advertisement, error) { return test.routes, test.bgp }
+			objection := func() bool {
+				var r serviceReport
+				raw, written := row.row.Annotations[reportKey]
+				require.True(t, !written || json.Unmarshal([]byte(raw), &r) == nil && r.Challenge == "c" && r.Nonce == "")
+				delete(row.row.Annotations, reportKey)
+				return written
+			}
+			lease := row.row
+			require.Error(t, l.witness(t.Context(), &lease, 0, func(also func() error) error { return errors.Join(test.ovs, also()) }))
+			require.Equal(t, test.objects, objection())
+			if test.ovs != nil {
+				// The same before there is any attachment.
+				l.shut = func() error { return errors.New("closed filter") }
+				require.ErrorIs(t, l.protest(t.Context(), test.ovs), test.ovs)
+				require.Equal(t, test.objects, objection())
+			}
+		})
+	}
+}
+
+func TestSeveralPathsAreNoAbsence(t *testing.T) {
+	c := Config{}
+	c.Edge.Service = &edge.Service{IP: panelVIP}
+	c.Edge.Chassis, c.Collector.Speakers = []string{"ch1", "ch2"}, []string{"s1", "s2"}
+	require.Empty(t, c.advertised(nil))
+	for path, want := range map[collector.Path]edge.Advertisement{
+		{Peer: "s2", NextHop: "s2"}: {Service: true, Chassis: "ch2", NextHop: "s2"},
+		{}:                          {Service: true},
+		{Peer: "s2", NextHop: "s1"}: {Service: true},
+		{Peer: "s3", NextHop: "s3"}: {Service: true},
+	} {
+		routes := c.advertised(map[string]collector.Path{panelVIP: path, "192.0.2.3": {}})
+		require.Equal(t, map[string]edge.Advertisement{panelVIP: want}, routes)
+		require.Equal(t, want.Chassis != "", c.candidate(routes) >= 0)
+	}
+}
+
+// client-go reads both when it makes its transport.
+func TestDeadConnectionsAreGivenUp(t *testing.T) {
+	for _, limit := range []string{"HTTP2_READ_IDLE_TIMEOUT_SECONDS", "HTTP2_PING_TIMEOUT_SECONDS"} {
+		t.Setenv(limit, "")
+	}
+	require.NoError(t, impatient())
+	require.Equal(t, "1", os.Getenv("HTTP2_READ_IDLE_TIMEOUT_SECONDS"))
+	require.Equal(t, "1", os.Getenv("HTTP2_PING_TIMEOUT_SECONDS"))
 }
 
 // timely fails like a client whose context is over.

@@ -18,14 +18,6 @@ func Local(ip, device string) (bool, error) {
 	if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() || device == "" {
 		return false, errors.New("invalid public route observation")
 	}
-	link, err := netlink.LinkByName(device)
-	if err != nil {
-		return false, fmt.Errorf("lookup kube-vip dummy: %w", err)
-	}
-	addresses, err := netlink.AddrList(link, netlink.FAMILY_V4)
-	if err != nil {
-		return false, fmt.Errorf("list kube-vip dummy addresses: %w", err)
-	}
 	// The explicit unspecified table is essential. Omitting RT_FILTER_TABLE
 	// silently restricts the netlink library to the main table. A second
 	// exact prefix can be collapsed into a single path by the BGP speaker.
@@ -34,6 +26,14 @@ func Local(ip, device string) (bool, error) {
 		&netlink.Route{Dst: want, Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
 	if err != nil {
 		return false, fmt.Errorf("list public routes: %w", err)
+	}
+	link, err := netlink.LinkByName(device)
+	if err != nil {
+		return false, claimed(routes, fmt.Errorf("lookup kube-vip dummy: %w", err))
+	}
+	addresses, err := netlink.AddrList(link, netlink.FAMILY_V4)
+	if err != nil {
+		return false, claimed(routes, fmt.Errorf("list kube-vip dummy addresses: %w", err))
 	}
 	return localClaim(link, device, addresses, routes)
 }
@@ -50,11 +50,20 @@ func signalAddress(addresses []netlink.Addr) bool {
 	return a.IP.To4() != nil && a.IP.IsLinkLocalUnicast() && bits == 32 && size == 32 && a.Scope == unix.RT_SCOPE_HOST && a.Peer == nil
 }
 
+// claimed adds that this host still holds the address in some way. Only a host
+// without any route for it may be treated as absent.
+func claimed(routes []netlink.Route, err error) error {
+	if len(routes) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrConflict, err)
+}
+
 func localClaim(link netlink.Link, device string, addresses []netlink.Addr, routes []netlink.Route) (bool, error) {
 	a := link.Attrs()
 	if link.Type() != "dummy" || a.Name != device || a.Index <= 0 || a.MasterIndex != 0 ||
 		a.Flags&net.FlagUp == 0 || !signalAddress(addresses) {
-		return false, errors.New("kube-vip signal requires an up, standalone dummy with a host-scope IPv4 link-local /32")
+		return false, claimed(routes, errors.New("kube-vip signal requires an up, standalone dummy with a host-scope IPv4 link-local /32"))
 	}
 	switch len(routes) {
 	case 0:
