@@ -37,17 +37,27 @@ func TestProviderHandoffDisabled(t *testing.T) {
 	require.False(t, h.matches("public"))
 	p := providerTrunks{physical: []string{"0", "31", "101"}}
 	require.Equal(t, []string{"add-br", "br-public"}, p.restrictLocal([]string{"add-br", "br-public"}, "br-public"))
-	require.Equal(t, []string{ovs.MayExist, "add-port", "br-public", "bond0",
-		"--", "set", "port", "bond0", "trunks=0,31,101", "external_ids:vendor=" + util.VendorTag}, p.addPort("br-public", "bond0"))
+	require.Equal(t, []string{
+		ovs.MayExist, "add-port", "br-public", "bond0",
+		"--", "set", "port", "bond0", "trunks=0,31,101", "external_ids:vendor=" + util.VendorTag,
+	}, p.addPort("br-public", "bond0"))
 }
 
 func TestProviderHandoffRejectsIncompleteSettings(t *testing.T) {
 	testProviderHandoff(t, "gw1")
 	for _, tc := range [][2]string{
-		{"CONTROL_VLAN", "31"}, {"CONTROL_VLAN", "101"}, {"CONTROL_VLAN", ""},
-		{"PROVIDER", ""}, {"GATEWAYS", ""}, {"GATEWAYS", "gw1,,gw2"},
-		{"TRANSIT_VLAN", "101"}, {"TRANSIT_VLAN", "0"}, {"DC_VLAN", "4095"},
-		{"DC_VLAN", "12,31"}, {"DC_VLAN", "031"}, {"DC_VLAN", "-3"},
+		{"CONTROL_VLAN", "31"},
+		{"CONTROL_VLAN", "101"},
+		{"CONTROL_VLAN", ""},
+		{"PROVIDER", ""},
+		{"GATEWAYS", ""},
+		{"GATEWAYS", "gw1,,gw2"},
+		{"TRANSIT_VLAN", "101"},
+		{"TRANSIT_VLAN", "0"},
+		{"DC_VLAN", "4095"},
+		{"DC_VLAN", "12,31"},
+		{"DC_VLAN", "031"},
+		{"DC_VLAN", "-3"},
 	} {
 		t.Run(tc[0]+tc[1], func(t *testing.T) {
 			t.Setenv("FABRIC_HANDOFF_"+tc[0], tc[1])
@@ -61,12 +71,16 @@ func TestProviderHandoffTrunks(t *testing.T) {
 	h := testProviderHandoff(t, "gw2")
 	for _, tags := range [][]string{{"0", "20"}, {"0", "20", "30"}, {"0", "20", "30", "31", "101"}} {
 		p := h.trunks(tags)
-		guard := []string{"--", "set", "Port", "br-public", "vlan_mode=trunk", "tag=[]", "trunks=0,20,30",
-			"--", "set", "Bridge", "br-public", "flood_vlans=31"}
+		guard := []string{
+			"--", "set", "Port", "br-public", "vlan_mode=trunk", "tag=[]", "trunks=0,20,30",
+			"--", "set", "Bridge", "br-public", "flood_vlans=31",
+		}
 		require.Equal(t, guard, p.restrictLocal(nil, "br-public"))
-		require.Equal(t, append([]string{ovs.MayExist, "add-port", "br-public", "bond0",
+		require.Equal(t, append([]string{
+			ovs.MayExist, "add-port", "br-public", "bond0",
 			"--", "set", "port", "bond0", "trunks=0,20,30,31", "external_ids:vendor=" + util.VendorTag,
-			"vlan_mode=trunk", "tag=[]", "external_ids:fabric-handoff-dc=101"}, guard...), p.addPort("br-public", "bond0"))
+			"vlan_mode=trunk", "tag=[]", "external_ids:fabric-handoff-dc=101",
+		}, guard...), p.addPort("br-public", "bond0"))
 	}
 	compute := testProviderHandoff(t, "gw22")
 	p := compute.trunks([]string{"30", "31", "101"})

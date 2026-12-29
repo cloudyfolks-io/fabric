@@ -228,7 +228,7 @@ func (c Config) serve(ctx context.Context, e *elector, nb, sb string) error {
 	if dir == "" {
 		dir = "/var/run/openvswitch"
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "fabric-handoff.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := os.OpenFile(filepath.Join(dir, "fabric-handoff.lock"), os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // The operator sets the run directory of OVS.
 	if err != nil {
 		return err
 	}

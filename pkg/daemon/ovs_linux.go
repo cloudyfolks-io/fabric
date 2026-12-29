@@ -1538,7 +1538,7 @@ func (c *Controller) configProviderNic(nicName, brName string, ports providerTru
 		klog.V(3).Infof("ovs port %s has been added to bridge %s", nicName, brName)
 	} else {
 		if ports.local != nil {
-			return 0, fmt.Errorf("gateway handoff requires a kernel OVS datapath")
+			return 0, errors.New("gateway handoff requires a kernel OVS datapath")
 		}
 		mtu = c.config.MTU
 	}

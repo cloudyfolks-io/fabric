@@ -24,7 +24,7 @@ type uplink struct {
 }
 
 func command(ctx context.Context, tool string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd := exec.CommandContext(ctx, tool, args...) //nolint:gosec // The tools are constants of this package, and no shell is involved.
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError

@@ -438,7 +438,7 @@ func TestVerifyIsolation(t *testing.T) {
 			drop = drop || r.one("match") == "1" && r.one("action") == "drop"
 		}
 	}
-	if !(arp && redirected && hairpin && source && drop && protectSource && protectDestination) {
+	if !arp || !redirected || !hairpin || !source || !drop || !protectSource || !protectDestination {
 		t.Fatalf("missing dataplane rule: %+v", p)
 	}
 	edge, _ := s.named(router, c.Name)

@@ -144,7 +144,7 @@ func TestHandoffChart(t *testing.T) {
 				}
 			}
 			path := t.TempDir() + "/config.json"
-			if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			for _, test := range []struct{ node, nb, sb string }{

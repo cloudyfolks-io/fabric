@@ -11,10 +11,14 @@ import (
 func TestIndex(t *testing.T) {
 	const ip = "192.0.2.38"
 	svc := corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: "rlr-web", Namespace: "customer", UID: "12345abc-1234-1234-1234-0123456789ab",
-			Annotations: map[string]string{routerVIP: ip, router: "tenant-a", vpc: "tenant-a"}},
-		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, ClusterIP: "None", ClusterIPs: []string{"None"},
-			Ports: []corev1.ServicePort{{Protocol: "TCP", Port: 80, TargetPort: intstr.FromInt32(8000)}, {Protocol: "TCP", Port: 443, TargetPort: intstr.FromInt32(8443)}}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "rlr-web", Namespace: "customer", UID: "12345abc-1234-1234-1234-0123456789ab",
+			Annotations: map[string]string{routerVIP: ip, router: "tenant-a", vpc: "tenant-a"},
+		},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeClusterIP, ClusterIP: "None", ClusterIPs: []string{"None"},
+			Ports: []corev1.ServicePort{{Protocol: "TCP", Port: 80, TargetPort: intstr.FromInt32(8000)}, {Protocol: "TCP", Port: 443, TargetPort: intstr.FromInt32(8443)}},
+		},
 	}
 	items := &corev1.ServiceList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}, Items: []corev1.Service{svc}}
 	owner := Index(items)[ip]
