@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -506,7 +507,13 @@ func TestObjectsUntilAttached(t *testing.T) {
 	l := &listener{client: counted{row, writes}, generation: "active", index: 1}
 	l.cfg.Edge.Service = &edge.Service{IP: panelVIP}
 	l.table = func(string, string) (bool, error) { return false, signal.ErrConflict }
-	l.paths = func(context.Context) (map[string]edge.Advertisement, error) { return nil, errors.New("none") }
+	var busy atomic.Bool
+	l.paths = func(context.Context) (map[string]edge.Advertisement, error) {
+		busy.Store(true)
+		defer busy.Store(false)
+		time.Sleep(5 * time.Millisecond)
+		return nil, errors.New("none")
+	}
 	attached := l.protesting(t.Context(), time.Millisecond)
 	for range 5 {
 		var r serviceReport
@@ -514,7 +521,11 @@ func TestObjectsUntilAttached(t *testing.T) {
 		require.Equal(t, "c", r.Challenge)
 		require.Empty(t, r.Nonce)
 	}
+	for !busy.Load() {
+		time.Sleep(time.Millisecond)
+	}
 	attached()
+	require.False(t, busy.Load(), "a late objection may follow the first report")
 	for len(writes) > 0 {
 		<-writes
 	}
