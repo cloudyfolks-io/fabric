@@ -255,7 +255,7 @@ func (s *session) send(requests ...any) error {
 	return err
 }
 
-// The server answers in order. It may ask for an echo in between.
+// Only one request is outstanding. The server may ask for an echo in between.
 func (s *session) result(id int) (json.RawMessage, error) {
 	for {
 		var m struct {
@@ -345,24 +345,19 @@ func ask(ctx context.Context, server, database string, last Version, selects []S
 	if version.known() && version == last {
 		return nil, version, nil
 	}
-	requests := []any{transaction(1, database, selects)}
-	// A cluster answers a write once it is committed, which proves more than
-	// a role. Answers to later requests would overtake it.
-	writes := slices.ContainsFunc(selects, func(s Select) bool { return s.mutations != nil })
-	if !writes {
-		requests = append(requests, role(2))
-	}
-	if err = s.send(requests...); err != nil {
+	if err = s.send(transaction(1, database, selects)); err != nil {
 		return nil, Version{}, err
 	}
 	raw, err := s.result(1)
 	if err != nil {
 		return nil, Version{}, err
 	}
-	if !writes {
-		if _, err = s.leads(2); err != nil {
-			return nil, Version{}, err
-		}
+	// Only now. A clustered server may answer this one first.
+	if err = s.send(role(2)); err != nil {
+		return nil, Version{}, err
+	}
+	if _, err = s.leads(2); err != nil {
+		return nil, Version{}, err
 	}
 	rows, err := Parse(raw, len(selects))
 	return rows, version, err

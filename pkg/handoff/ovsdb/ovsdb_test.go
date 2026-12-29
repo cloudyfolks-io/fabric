@@ -86,14 +86,6 @@ func (s *server) talk(conn net.Conn) {
 			if op := r.Params[1].(map[string]any); op["op"] == "mutate" {
 				s.bumps.Add(1)
 				result = append([]any{map[string]any{"count": 1}}, result.([]any)...)
-				if s.refusal != "" {
-					result = []any{map[string]any{"error": s.refusal}}
-				}
-				// The cluster commits it first. Other answers overtake it.
-				time.AfterFunc(20*time.Millisecond, func() {
-					_ = json.NewEncoder(conn).Encode(map[string]any{"id": r.ID, "result": result, "error": nil})
-				})
-				continue
 			}
 			if s.commits {
 				s.index.Add(1)
@@ -105,6 +97,12 @@ func (s *server) talk(conn net.Conn) {
 				result = []any{map[string]any{"error": s.refusal}}
 			}
 			_ = enc.Encode(map[string]any{"id": "echo", "method": "echo", "params": []any{}})
+			// A cluster may finish it later. Answers about the server
+			// itself overtake it.
+			time.AfterFunc(5*time.Millisecond, func() {
+				_ = json.NewEncoder(conn).Encode(map[string]any{"id": r.ID, "result": result, "error": nil})
+			})
+			continue
 		}
 		if enc.Encode(map[string]any{"id": r.ID, "result": result, "error": nil}) != nil {
 			return
