@@ -163,6 +163,11 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 	return cutoff, nil
 }
 
+// abandon ends the tenure of the writer after a write that may have succeeded
+// without its sequence number. Under the same writer the next round would find
+// nothing to write, and take an older number that every chassis has reached.
+func (e *elector) abandon() { e.lastPermit = 0 }
+
 func before(clock func() (time.Duration, error), deadline time.Duration) error {
 	now, err := clock()
 	if err != nil {
