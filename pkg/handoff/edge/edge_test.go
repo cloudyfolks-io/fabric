@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 func sample() Config {
@@ -294,9 +296,16 @@ func TestBindings(t *testing.T) {
 func TestOVNRead(t *testing.T) {
 	const raw = `[{"rows":[{"_uuid":["uuid","x"],"ports":["set",[["uuid","p1"],["uuid","p2"]]],"tag":31,"options":["map",[["network_name","public"]]]}]},
 {"rows":[{"_uuid":["uuid","y"],"ports":["uuid","only"],"tag":["set",[]],"options":["map",[]]}]}]`
-	q := query{lsp, "_uuid,ports,tag,options", ""}
+	q := query{lsp, "_uuid,ports,tag,options", nil}
 	queries := []query{q, q}
-	db, err := decode(queries, []byte(raw))
+	parse := func(raw string) (snapshot, error) {
+		rows, err := ovsdb.Parse([]byte(raw), len(queries))
+		if err != nil {
+			return nil, err
+		}
+		return decode(queries, rows)
+	}
+	db, err := parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +321,7 @@ func TestOVNRead(t *testing.T) {
 		`[{"rows":[]},{"error":"unknown table","details":"x"}]`, `[{"rows":[]},{"rows":[]},{"error":"timed out"}]`,
 		strings.Replace(raw, `,"tag":31`, "", 1), strings.Replace(raw, `"tag":31`, `"tag":31,"more":1`, 1),
 	} {
-		if _, err := decode(queries, []byte(input)); err == nil {
+		if _, err := parse(input); err == nil {
 			t.Fatalf("invalid result accepted: %s", input)
 		}
 	}
@@ -723,6 +732,43 @@ func TestRevisionCAS(t *testing.T) {
 		}
 		if slices.Contains(args, "create") != (bindings == nil) {
 			t.Fatalf("promotion rewrote routes or withdrawal skipped graph: %v", args)
+		}
+	}
+}
+
+// Another revision fails even if everything else agrees. A write that did
+// not certainly succeed leaves nothing for Check to accept.
+func TestCheckRequiresTheExpectedRevision(t *testing.T) {
+	c := sample()
+	routes, owners := advertisements()
+	view := func(revision string) *Snapshot {
+		sorted := tenants()
+		slices.Reverse(sorted) // by address, as project returns them
+		s := fixture(t, c, sorted)
+		s[global]["g"] = row{"_uuid": {"g"}, "nb_cfg": {"7"}}
+		p, sw, _, err := c.inspect(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.revision, p.writer = revision, writerID("writer")
+		return &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: revision}
+	}
+	v := view("one")
+	if err := v.Sync(t.Context(), "", "writer", routes, owners); err != nil {
+		t.Fatalf("no-op Sync wrote: %v", err)
+	}
+	if seq, err := v.Check(view("one"), "writer", routes, owners); err != nil || seq != 7 {
+		t.Fatalf("matching revision refused: %d %v", seq, err)
+	}
+	if _, err := v.Check(view("two"), "writer", routes, owners); err == nil {
+		t.Fatal("foreign revision accepted")
+	}
+	if err := v.Sync(t.Context(), "", "writer", nil, owners); err == nil {
+		t.Fatal("write without a database succeeded")
+	}
+	for _, revision := range []string{"one", ""} {
+		if _, err := v.Check(view(revision), "writer", nil, owners); err == nil {
+			t.Fatal("accepted a graph after a failed write")
 		}
 	}
 }
