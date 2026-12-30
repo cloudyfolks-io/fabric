@@ -162,7 +162,20 @@ func TestRoundtrip(t *testing.T) {
 	if withdrawn.plan.preferred != "gw3" {
 		t.Fatal("Sync reverted DC election")
 	}
-	beforeLoss := sync(withdrawn, "writer2", 2)
+	// OVN moved the edge to gw2 without a promotion.
+	owners[c.Name+"-dc"] = "gw2"
+	kept := sync(withdrawn, "writer2", 2)
+	for i, ch := range []string{"gw2", "gw1", "gw3"} {
+		before, _ := active.state.named(gateway, "edge-dc_"+ch)
+		after, _ := kept.state.named(gateway, "edge-dc_"+ch)
+		if kept.plan.preferred != "gw2" || before.one("_uuid") != after.one("_uuid") || after.one("priority") != strconv.Itoa(3-i) {
+			t.Fatalf("failover to gw2 not kept, preferred %s, %s: %v", kept.plan.preferred, ch, after)
+		}
+	}
+	beforeLoss := sync(kept, "writer2", 2)
+	if beforeLoss.plan.revision != kept.plan.revision {
+		t.Fatal("kept edge written again")
+	}
 	b := tenants()[0]
 	// Change NB after a no-op Sync while FRR and SB still show the old path.
 	if err := beforeLoss.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
@@ -906,6 +919,44 @@ func TestGatewayPreference(t *testing.T) {
 	attachment[preferredKey] = []string{"other"}
 	if _, _, _, err := c.inspect(s); err == nil {
 		t.Fatal("foreign preference accepted")
+	}
+}
+
+// A returning host must not take the edge back from the one that replaced it.
+func TestFailoverKeepsTheEdge(t *testing.T) {
+	c := sample()
+	routes, owners := advertisements()
+	view := func(preferred string) *Snapshot {
+		sorted := tenants()
+		slices.Reverse(sorted) // by address, as project returns them
+		s := fixture(t, c, sorted)
+		s[global]["g"] = row{"_uuid": {"g"}, "nb_cfg": {"7"}}
+		p, sw, _, err := c.inspect(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.revision, p.writer, p.preferred = "one", writerID("writer"), preferred
+		return &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: "one"}
+	}
+	for holder, writes := range map[string]bool{"": false, "gw1": false, "stranger": false, "gw2": true} {
+		owners[c.Name+"-dc"] = holder
+		v := view("gw1")
+		if err := v.Sync(t.Context(), "", "writer", routes, owners); (err != nil) != writes {
+			t.Fatalf("edge on %q, preferred gw1: %v", holder, err)
+		}
+	}
+	owners[c.Name+"-dc"] = "gw2"
+	v := view("gw2")
+	if err := v.Sync(t.Context(), "", "writer", routes, owners); err != nil {
+		t.Fatalf("kept edge written again: %v", err)
+	}
+	// What a Sync that moved the preference from gw1 to gw2 leaves behind.
+	v.plan.preferred = "gw1"
+	if seq, err := v.Check(view("gw2"), "writer", routes, owners); err != nil || seq != 7 {
+		t.Fatalf("own preference refused: %d %v", seq, err)
+	}
+	if _, err := v.Check(view("gw1"), "writer", routes, owners); err == nil {
+		t.Fatal("old preference accepted")
 	}
 }
 
