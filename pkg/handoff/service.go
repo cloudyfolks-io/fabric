@@ -39,6 +39,12 @@ const (
 	// permit from after that observation has reached the writer. Stay below
 	// it by more than any difference between two boot clocks.
 	servicePermit = permit - 200*time.Millisecond
+
+	// A gateway is silent after this many different questions and a full
+	// permit without any write. It has to answer for as long as a new writer
+	// waits before the service depends on it again.
+	unansweredQuestions = 3
+	probation           = reservation
 )
 
 func newChallenge() string        { return rand.Text() }
@@ -58,13 +64,71 @@ type serviceAuthority struct {
 	challenge      string
 	last           signal.Election
 	drainUntil     time.Duration
+	// What each gateway wrote, for as long as nobody else wrote the Lease.
+	slots []slot
 }
 
+// slot follows the observation Lease of one gateway. Only the writer's own
+// clock counts, never a time in the Lease.
+type slot struct {
+	version string
+	since   time.Duration // of the last write, or of the first question
+	asked   int           // questions since then, with the current one
+	// A gateway that was silent stays optional until it answered every
+	// question for a while. Otherwise one that fails again and again would
+	// withdraw the address each time.
+	optional bool
+	trial    time.Duration
+	// Nobody waits for an optional gateway, so its answer to one question may
+	// only be seen during the next.
+	current, previous question
+}
+
+type question struct {
+	challenge string
+	answered  bool
+}
+
+// next begins a question to this gateway and judges the one before the last.
+func (s *slot) next(now time.Duration, challenge string) {
+	s.asked++
+	switch {
+	case !s.optional || s.previous.challenge == "":
+	case !s.previous.answered:
+		s.trial = 0
+	case s.trial == 0:
+		s.trial = now
+	case now-s.trial >= probation:
+		s.optional = false
+	}
+	s.previous, s.current = s.current, question{challenge: challenge}
+}
+
+// wrote notes a new version of the Lease. It counts even if it is too late for
+// its question. Anything but agreement makes the gateway necessary at once.
+func (s *slot) wrote(version string, now time.Duration, r serviceReport, index, owner int) {
+	s.version, s.since, s.asked = version, now, 0
+	if !r.valid(r.Challenge, index, owner) {
+		s.optional = false
+		return
+	}
+	for _, q := range []*question{&s.current, &s.previous} {
+		q.answered = q.answered || q.challenge == r.Challenge || q.challenge == r.Last
+	}
+}
+
+func (s *slot) silent(now time.Duration) bool {
+	return s.optional || s.asked >= unansweredQuestions && now-s.since >= permit
+}
+
+// A report without a nonce is an objection. It is never valid.
 type serviceReport struct {
 	Challenge, Nonce string
-	Node             int
-	Speaker          int
-	Local            bool
+	// The one it answered before. That answer may be gone before it was read.
+	Last    string
+	Node    int
+	Speaker int
+	Local   bool
 }
 
 type serviceRound struct {
@@ -104,14 +168,35 @@ func (r serviceReport) valid(challenge string, index, owner int) bool {
 }
 
 // Wait only for this challenge. Even the current DC host must submit a
-// fresh local observation. Absence, conflicting tables and asymmetric BGP
-// views withdraw just the reserved /32. An old report cannot be replayed.
+// fresh local observation. An objection and any disagreement on the listener
+// withdraw just the reserved /32. An old report cannot be replayed.
+//
+// A dead gateway must not withdraw the address for as long as it is away. One
+// that wrote nothing at all to several questions of the same writer, for a
+// full permit, is left out. Any deadline from its last report is over by then,
+// and it can only arm again from a grant for a new report of its own. The
+// listener itself and a strict majority must always answer.
 func (e *elector) reports(ctx context.Context, n, owner int) string {
-	pending := make([]bool, n)
-	remaining := n
+	s := e.service
+	start, err := e.now()
+	if err != nil {
+		return ""
+	}
+	if len(s.slots) != n {
+		s.slots = make([]slot, n)
+	}
+	for i := range s.slots {
+		was := s.slots[i].optional
+		if s.slots[i].next(start, s.challenge); was && !s.slots[i].optional {
+			log.Printf("service depends on gateway %d again", i+1)
+		}
+	}
+	answered := make([]bool, n)
+	count := 0
 	var nonce string
-	for remaining > 0 {
-		for i, done := range pending {
+	for {
+		waiting := false
+		for i, done := range answered {
 			if done {
 				continue
 			}
@@ -119,34 +204,67 @@ func (e *elector) reports(ctx context.Context, n, owner int) string {
 			if err != nil || l.UID == "" || l.ResourceVersion == "" || l.DeletionTimestamp != nil || l.Annotations[generationKey] != e.generation {
 				return ""
 			}
-			var r serviceReport
-			if json.Unmarshal([]byte(l.Annotations[reportKey]), &r) != nil || r.Challenge != e.service.challenge {
-				continue
-			}
-			if !r.valid(e.service.challenge, i, owner) {
+			now, err := e.now()
+			if err != nil {
 				return ""
 			}
-			pending[i] = true
-			remaining--
+			var r serviceReport
+			if json.Unmarshal([]byte(l.Annotations[reportKey]), &r) != nil {
+				r = serviceReport{}
+			}
+			q := &s.slots[i]
+			if q.version == "" {
+				// What it holds is older than the first question.
+				q.version = l.ResourceVersion
+			}
+			if q.since == 0 {
+				q.since = now
+			}
+			if q.version != l.ResourceVersion {
+				was := q.optional
+				if q.wrote(l.ResourceVersion, now, r, i, owner); was && !q.optional {
+					log.Printf("gateway %d objects to the service listener", i+1)
+				}
+			}
+			if r.Challenge != s.challenge {
+				silent := i != owner && q.silent(start)
+				if silent && !q.optional {
+					log.Printf("service continues without silent gateway %d", i+1)
+					q.optional = true
+				}
+				waiting = waiting || !silent
+				continue
+			}
+			if !r.valid(s.challenge, i, owner) {
+				return ""
+			}
+			q.asked, q.current.answered = 0, true
+			answered[i] = true
+			count++
 			if i == owner {
 				nonce = r.Nonce
 			}
 		}
-		if remaining > 0 {
-			select {
-			case <-ctx.Done():
-				return ""
-			case <-time.After(60 * time.Millisecond):
-			}
+		if !waiting && count > n/2 {
+			return nonce
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(60 * time.Millisecond):
 		}
 	}
-	return nonce
 }
 
 func (c Config) selectService(ctx context.Context, e *elector, routes map[string]edge.Advertisement, listeners map[string]bool) *serviceRound {
 	ip := c.Edge.Service.IP
 	i := c.candidate(routes)
 	if i < 0 || !listeners[c.Edge.Chassis[i]] {
+		// Without a path no gateway has anything to report. What one wrote
+		// meanwhile still counts later.
+		for i, s := range e.service.slots {
+			e.service.slots[i] = slot{version: s.version, optional: s.optional}
+		}
 		delete(routes, ip)
 		return nil
 	}
@@ -245,7 +363,11 @@ type listener struct {
 	generation                    string
 	index                         int
 	filter                        *fence.Filter
+	shut                          func() error
+	table                         func(ip, device string) (bool, error)
+	paths                         func(context.Context) (map[string]edge.Advertisement, error)
 	challenge, uid, holder, nonce string
+	last                          string
 	deadline                      time.Duration
 }
 
@@ -258,22 +380,44 @@ func (c Config) startListener(ctx context.Context, e *elector) (func(), error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for worker.Err() == nil {
+		supervise(worker, time.Second, func() *listener {
 			// New identity, no old nonce or deadline. A replacement is
 			// never attached until the previous device is detached and a
 			// new, closed pair of filters has been installed.
-			l := &listener{cfg: c, index: index, client: e.client, generation: e.generation}
-			if err := l.run(worker); err != nil && worker.Err() == nil {
-				log.Printf("service attachment closed, retrying: %v", err)
-			}
-			select {
-			case <-worker.Done():
-				return
-			case <-time.After(time.Second):
-			}
-		}
+			paths := func(ctx context.Context) (map[string]edge.Advertisement, error) { return c.advertisements(ctx, index) }
+			return &listener{cfg: c, index: index, client: e.client, generation: e.generation, table: signal.Local, paths: paths}
+		})
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+// supervise replaces a listener that ended. From its last report until the next
+// one is attached this host objects, also while OVS hangs in the cleanup and
+// while attempt after attempt fails at once.
+func supervise(ctx context.Context, pause time.Duration, next func() *listener) {
+	var objecting func()
+	attached := func() {
+		if objecting != nil {
+			objecting()
+		}
+		objecting = nil
+	}
+	detached := func() {
+		if objecting == nil {
+			objecting = next().protesting(ctx, pause)
+		}
+	}
+	defer attached()
+	for ctx.Err() == nil {
+		detached()
+		if err := next().run(ctx, attached, detached); err != nil && ctx.Err() == nil {
+			log.Printf("service attachment closed, retrying: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(pause):
+		}
+	}
 }
 
 // silence is a request without any answer from the API server. It extends no
@@ -290,7 +434,8 @@ func unanswered(err error) error {
 	return silence{err}
 }
 
-func (l *listener) run(ctx context.Context) (err error) {
+func (l *listener) run(ctx context.Context, attached, detached func()) (err error) {
+	// Each step until then may wait for a hanging OVS.
 	if err = l.detach(ctx); err != nil {
 		return err
 	}
@@ -299,12 +444,15 @@ func (l *listener) run(ctx context.Context) (err error) {
 		return fmt.Errorf("arm closed service port: %w", err)
 	}
 	l.filter = f
+	l.shut = func() error { return f.Set(0) }
 	defer func() {
+		detached()
 		err = errors.Join(err, f.Close(), l.detach(context.WithoutCancel(ctx)))
 	}()
 	if err = l.attach(ctx); err != nil {
 		return err
 	}
+	attached()
 	var previous string
 	for ctx.Err() == nil {
 		round, stop := context.WithTimeout(ctx, 650*time.Millisecond)
@@ -313,7 +461,7 @@ func (l *listener) run(ctx context.Context) (err error) {
 		if err != nil {
 			l.nonce = ""
 			if _, quiet := errors.AsType[silence](err); !quiet {
-				if closeErr := f.Set(0); closeErr != nil {
+				if closeErr := l.shut(); closeErr != nil {
 					return errors.Join(err, closeErr)
 				}
 			}
@@ -331,6 +479,38 @@ func (l *listener) run(ctx context.Context) (err error) {
 		}
 	}
 	return nil
+}
+
+// protesting objects in every round for as long as this host has a claim to the
+// address but no attachment. The returned function ends it, and waits for the
+// last report, because the listener itself writes the next one.
+func (l *listener) protesting(ctx context.Context, pause time.Duration) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	other := *l
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			_ = other.protest(ctx, errors.New("no service attachment"))
+			select {
+			case <-ctx.Done():
+			case <-time.After(pause):
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// protest never arms anything and never writes a valid report.
+func (l *listener) protest(ctx context.Context, cause error) error {
+	ctx, cancel := context.WithTimeout(ctx, 650*time.Millisecond)
+	defer cancel()
+	lease, err := l.client.Get(ctx, leaseName, metav1.GetOptions{})
+	if err != nil || !validLease(lease, l.generation) || lease.Annotations[challengeKey] == "" {
+		return cause
+	}
+	l.shut = func() error { return nil } // the listener closes its own port
+	return l.witness(ctx, lease, 0, func(also func() error) error { return errors.Join(cause, also()) })
 }
 
 func (l *listener) realized(ctx context.Context, seq int64) error {
@@ -370,51 +550,88 @@ func (l *listener) ready(ctx context.Context, seq int64, also func() error) erro
 	return g.Wait()
 }
 
+// finding is what this host knows about the address.
+type finding struct {
+	local     bool // in the host table, as registered
+	contested bool // there in another way, or with several speakers in BGP
+	speaker   int  // the only one that BGP names, or -1
+	broken    error
+}
+
 func (l *listener) observe(ctx context.Context, lease *leasev1.Lease, started time.Duration) error {
-	c, s := l.cfg, l.cfg.Edge.Service
+	return l.witness(ctx, lease, started, func(also func() error) error { return l.ready(ctx, 0, also) })
+}
+
+// witness collects every trace of the address on this host. No failure hides
+// what the other sources know.
+func (l *listener) witness(ctx context.Context, lease *leasev1.Lease, started time.Duration, with func(also func() error) error) error {
+	s := l.cfg.Edge.Service
 	l.challenge, l.nonce = lease.Annotations[challengeKey], ""
-	local, err := signal.Local(s.IP, s.Device)
-	if err != nil {
-		return err
+	local, err := l.table(s.IP, s.Device)
+	f := finding{local: local, contested: errors.Is(err, signal.ErrConflict), speaker: -1}
+	f.broken = errors.Join(err, with(func() error {
+		routes, err := l.paths(ctx)
+		if err != nil {
+			return err
+		}
+		_, seen := routes[s.IP]
+		f.speaker = l.cfg.candidate(routes)
+		f.contested = f.contested || seen && f.speaker < 0
+		return nil
+	}))
+	return l.conclude(ctx, lease, started, f)
+}
+
+// The writer may leave out a silent gateway. So a host with any claim to the
+// address never stays silent. It objects when something else is wrong with it.
+func (l *listener) conclude(ctx context.Context, lease *leasev1.Lease, started time.Duration, f finding) error {
+	broken := f.broken
+	if broken == nil && (f.speaker < 0 || f.local != (f.speaker == l.index)) {
+		broken = fmt.Errorf("local table and BGP disagree or missing (node %d local %t speaker %d)", l.index, f.local, f.speaker)
 	}
-	var routes map[string]edge.Advertisement
-	err = l.ready(ctx, 0, func() (err error) {
-		routes, err = c.advertisements(ctx, l.index)
-		return err
-	})
-	if err != nil {
-		return err
+	if broken != nil && !f.local && !f.contested && f.speaker != l.index {
+		return broken
 	}
-	speaker := c.candidate(routes)
-	if local != (speaker == l.index) || speaker < 0 {
-		return fmt.Errorf("local table and BGP disagree or missing (node %d local %t speaker %d)", l.index, local, speaker)
-	}
-	if !local {
+	if !f.local || broken != nil {
 		// Before any request that may stay unanswered.
-		if err = l.filter.Set(0); err != nil {
+		if err := l.shut(); err != nil {
 			return err
 		}
 	}
-	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Node: l.index, Speaker: speaker, Local: local}
-	slot, err := l.client.Get(ctx, reportName(l.index), metav1.GetOptions{})
+	r := serviceReport{Challenge: l.challenge, Nonce: newChallenge(), Last: l.last, Node: l.index, Speaker: f.speaker, Local: f.local}
+	if broken != nil {
+		// The fault may have used up all the time. A late objection counts.
+		r.Nonce = ""
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+		defer cancel()
+	}
+	if err := l.report(ctx, r); err != nil || broken != nil {
+		l.last = ""
+		return errors.Join(broken, err)
+	}
+	l.last = l.challenge
+	if f.local {
+		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
+	}
+	return nil
+}
+
+func (l *listener) report(ctx context.Context, r serviceReport) error {
+	own, err := l.client.Get(ctx, reportName(l.index), metav1.GetOptions{})
 	if err != nil {
 		return unanswered(err)
 	}
-	if slot.UID == "" || slot.ResourceVersion == "" || slot.DeletionTimestamp != nil || slot.Annotations[generationKey] != l.generation {
+	if own.UID == "" || own.ResourceVersion == "" || own.DeletionTimestamp != nil || own.Annotations[generationKey] != l.generation {
 		return errors.New("wrong gateway observation slot")
 	}
 	raw, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	slot.Annotations[reportKey] = string(raw)
-	if _, err = l.client.Update(ctx, slot, metav1.UpdateOptions{}); err != nil {
-		return unanswered(err)
-	}
-	if local {
-		l.uid, l.holder, l.nonce, l.deadline = string(lease.UID), *lease.Spec.HolderIdentity, r.Nonce, started+servicePermit
-	}
-	return nil
+	own.Annotations[reportKey] = string(raw)
+	_, err = l.client.Update(ctx, own, metav1.UpdateOptions{})
+	return unanswered(err)
 }
 
 func (l *listener) step(ctx context.Context) error {

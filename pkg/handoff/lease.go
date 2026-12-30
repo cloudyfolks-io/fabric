@@ -135,6 +135,11 @@ func (e *elector) acquire(ctx context.Context) (time.Duration, error) {
 	delete(l.Annotations, challengeKey)
 	delete(l.Annotations, grantKey)
 	if e.service != nil {
+		if !renewed {
+			// Another writer may have asked since. Not after the write, whose
+			// answer may be lost.
+			e.service.slots = nil
+		}
 		e.service.challenge = newChallenge()
 		l.Annotations[challengeKey] = e.service.challenge
 	}
