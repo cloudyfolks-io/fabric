@@ -202,6 +202,46 @@ func serviceView(t *testing.T, c Config, s snapshot) *Snapshot {
 	return v
 }
 
+// After a failover the preference can be all that changes. The priorities have
+// to follow it in the same write, and so has the ingress router while no
+// service is granted. Otherwise the next read refuses the graph on every host.
+func TestPreferenceAloneIsWrittenCompletely(t *testing.T) {
+	granted := serviceBinding{Owner: "gw1", DC: "gw2", Speaker: "100.70.0.21"}
+	for name, test := range map[string]struct {
+		cfg     Config
+		service serviceBinding
+		anchor  string
+	}{
+		"no service": {cfg: sample()},
+		"withdrawn":  {cfg: serviceConfig(), anchor: "gw3"},
+		"granted":    {cfg: serviceConfig(), service: granted, anchor: granted.DC},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := serviceView(t, test.cfg, fixtureWithService(t, test.cfg, tenants(), test.service))
+			next := v.plan.projection
+			next.preferred, next.revision = "gw3", "replacement"
+			priorities, anchor := map[string]string{}, ""
+			for op := range strings.SplitSeq(strings.Join(v.updateArgs(next), "\n"), "\n--\n") {
+				f := strings.Split(op, "\n")
+				if f[0] != "set" {
+					continue
+				}
+				for _, field := range f[3:] {
+					if value, ok := strings.CutPrefix(field, "priority="); ok && f[1] == gateway {
+						priorities[v.state[gateway][f[2]].one("chassis_name")] = value
+					}
+					if value, ok := strings.CutPrefix(field, "options:chassis="); ok && f[1] == router {
+						anchor = strings.Trim(value, `"`)
+					}
+				}
+			}
+			if want := map[string]string{"gw3": "3", "gw1": "2", "gw2": "1"}; !maps.Equal(priorities, want) || anchor != test.anchor {
+				t.Fatalf("wrote priorities %v and ingress anchor %q, want %v and %q", priorities, anchor, want, test.anchor)
+			}
+		})
+	}
+}
+
 func TestServiceRequiresIndependentOwnership(t *testing.T) {
 	c := serviceConfig()
 	ip := c.Service.IP
