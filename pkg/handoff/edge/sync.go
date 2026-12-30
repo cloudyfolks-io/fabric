@@ -141,7 +141,11 @@ func (v *Snapshot) Check(current *Snapshot, writer string, routes map[string]Adv
 	if v.expected == "" || current.plan.revision != v.expected {
 		return 0, errors.New("handoff revision changed before verification")
 	}
-	if current.plan.writer != writerID(writer) || current.plan.preferred != v.plan.preferred {
+	preferred := v.plan.preferred
+	if v.synced != nil {
+		preferred = v.synced.preferred
+	}
+	if current.plan.writer != writerID(writer) || current.plan.preferred != preferred {
 		return 0, errors.New("edge writer or gateway preference changed after synchronization")
 	}
 	sameService := current.plan.service == current.projectService(routes, owners)
@@ -193,8 +197,14 @@ func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[strin
 		bindings: v.project(routes, owners),
 		service:  v.projectService(routes, owners),
 	}
+	// OVN moves the edge off a dead chassis by itself, and would move it back
+	// as soon as that one returns. That closes the link for another full
+	// reservation, so prefer the chassis that has the edge now.
+	if holder := owners[v.cfg.Name+"-dc"]; slices.Contains(v.cfg.Chassis, holder) {
+		next.preferred = holder
+	}
 	v.synced = nil
-	if v.plan.writer == next.writer && v.plan.service == next.service && slices.Equal(v.plan.bindings, next.bindings) {
+	if v.plan.writer == next.writer && v.plan.preferred == next.preferred && v.plan.service == next.service && slices.Equal(v.plan.bindings, next.bindings) {
 		v.synced = &next
 		return nil
 	}
