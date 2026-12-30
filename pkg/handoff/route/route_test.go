@@ -31,8 +31,10 @@ func TestHandoffNames(t *testing.T) {
 	if !Isolated("carrier") {
 		t.Fatal("custom DC switch was not protected")
 	}
-	for _, name := range []string{"", "tenant", "private-edge-vip-1", edge + "-dc", edge + "-vip-01", edge + "-vip-0",
-		edge + "-vip-64", edge + "-vip-1-other", edge + "-ingress-1", edge + "-vip-marketing"} {
+	for _, name := range []string{
+		"", "tenant", "private-edge-vip-1", edge + "-dc", edge + "-vip-01", edge + "-vip-0",
+		edge + "-vip-64", edge + "-vip-1-other", edge + "-ingress-1", edge + "-vip-marketing",
+	} {
 		if Reserved(name) {
 			t.Errorf("ordinary name %q reserved", name)
 		}

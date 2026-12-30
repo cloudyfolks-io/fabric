@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 // Only add a VLAN to the exact operator-labelled port and bridge just
@@ -21,11 +24,10 @@ type uplink struct {
 }
 
 func command(ctx context.Context, tool string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd := exec.CommandContext(ctx, tool, args...) //nolint:gosec // The tools are constants of this package, and no shell is involved.
 	out, err := cmd.Output()
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			return "", fmt.Errorf("%s: %w: %.400s", tool, err, exit.Stderr)
 		}
 		return "", err
@@ -119,19 +121,21 @@ func (u uplink) parse(data string) (portState, error) {
 			return portState{}, errors.New("unexpected physical trunk")
 		}
 	}
-	guard := []string{"wait-until", "Bridge", u.bridge, "ports=" + strings.ReplaceAll(strings.Trim(lines[4], "[]"), " ", ""), "flood_vlans=" + u.transit,
+	guard := []string{
+		"wait-until", "Bridge", u.bridge, "ports=" + strings.ReplaceAll(strings.Trim(lines[4], "[]"), " ", ""), "flood_vlans=" + u.transit,
 		"--", "wait-until", "Port", lines[15], "trunks=" + strings.Join(local, ","), "vlan_mode=trunk", "tag=[]",
 		"--", "wait-until", "Port", lines[11], "trunks=" + strings.Join(physical, ","), "vlan_mode=trunk", "tag=[]", "external_ids:fabric-handoff-dc=" + u.dc,
-		"--", "add", "Port", lines[11], "trunks", u.dc}
+		"--", "add", "Port", lines[11], "trunks", u.dc,
+	}
 	return portState{chassis: lines[1], tagged: slices.Contains(physical, u.dc), guard: guard}, nil
 }
 
-func southbound(ctx context.Context, db string, args ...string) (string, error) {
-	base := []string{"--db=" + db, "--timeout=2"}
-	if strings.HasPrefix(db, "ssl:") {
-		base = append(base, "-p", "/var/run/tls/key", "-c", "/var/run/tls/cert", "-C", "/var/run/tls/cacert")
-	}
-	return command(ctx, "ovn-sbctl", append(base, args...)...)
+func sbSelect(table, columns string, where ...ovsdb.Condition) ovsdb.Select {
+	return ovsdb.Select{Table: table, Columns: strings.Split(columns, ","), Where: where}
+}
+
+func southbound(ctx context.Context, db string, selects ...ovsdb.Select) ([][]ovsdb.Row, error) {
+	return ovsdb.Read(ctx, db, ovsdb.Southbound, selects...)
 }
 
 // Wait for the local controller's flows, including on promotion after a
@@ -141,13 +145,17 @@ func applied(ctx context.Context, db, local string, seq int64) error {
 		return errors.New("missing OVN synchronization barrier")
 	}
 	for {
-		raw, err := southbound(ctx, db, "--bare", "--columns=nb_cfg", "find", "Chassis_Private", "name="+strconv.Quote(local))
+		rows, err := southbound(ctx, db, sbSelect("Chassis_Private", "nb_cfg", ovsdb.Equal("name", local)))
 		if err != nil {
 			return err
 		}
-		n, err := strconv.ParseInt(raw, 10, 64)
+		if len(rows[0]) != 1 {
+			return errors.New("missing or duplicate chassis acknowledgement")
+		}
+		number, _ := rows[0][0]["nb_cfg"].(json.Number)
+		n, err := number.Int64()
 		if err != nil {
-			return fmt.Errorf("invalid local chassis acknowledgement: %w", err)
+			return fmt.Errorf("invalid chassis acknowledgement: %w", err)
 		}
 		if n >= seq {
 			return nil
@@ -163,92 +171,100 @@ func applied(ctx context.Context, db, local string, seq int64) error {
 // Use one SB snapshot for all redirects, including the edge itself. A
 // missing or unreachable tenant port revokes just that port's publications.
 func (c Config) eligible(ctx context.Context, sb, local string, listeners map[string]bool) (map[string]string, error) {
-	args := []string{"--format=json",
-		"--columns=name,_uuid", "list", "Chassis",
-		"--", "--columns=logical_port,chassis", "find", "Port_Binding", "type=chassisredirect", "up=true",
-		"--", "--columns=chassis_name,ip", "find", "Encap", "type=geneve"}
+	up := ovsdb.Equal("up", true)
+	selects := []ovsdb.Select{
+		sbSelect("Chassis", "name,_uuid"),
+		sbSelect("Port_Binding", "logical_port,chassis", ovsdb.Equal("type", "chassisredirect"), up),
+		sbSelect("Encap", "chassis_name,ip", ovsdb.Equal("type", "geneve")),
+	}
 	if svc := c.Edge.Service; svc != nil {
 		for i := range c.Edge.Chassis {
-			args = append(args, "--", "--columns=logical_port,chassis", "find", "Port_Binding", "logical_port="+strconv.Quote(svc.Port(i)), `type=""`, "up=true")
+			selects = append(selects, sbSelect("Port_Binding", "logical_port,chassis", ovsdb.Equal("logical_port", svc.Port(i)), ovsdb.Equal("type", ""), up))
 		}
 	}
-	data, err := southbound(ctx, sb, args...)
+	var data [][]ovsdb.Row
+	var links string
+	g, both := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		data, err = southbound(both, sb, selects...)
+		return err
+	})
+	g.Go(func() (err error) {
+		links, err = ovs(both, "--format=json", "--columns=options,bfd_status", "find", "Interface", "type=geneve")
+		return err
+	})
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	ids, err := references(data[0], "name", "_uuid")
 	if err != nil {
 		return nil, err
 	}
-	d := json.NewDecoder(strings.NewReader(data))
-	ids, err := references(d, "name", "_uuid")
-	if err != nil {
-		return nil, err
-	}
-	ports, err := references(d, "logical_port", "chassis")
+	ports, err := references(data[1], "logical_port", "chassis")
 	if err != nil {
 		return nil, err
 	}
 	if ids[local] == "" {
 		return nil, errStandby
 	}
-	var peers struct{ Data [][2]string }
-	if err = d.Decode(&peers); err != nil {
-		return nil, err
+	var peers [][2]string
+	for _, row := range data[2] {
+		name, _ := row["chassis_name"].(string)
+		ip, _ := row["ip"].(string)
+		if name == "" || ip == "" {
+			return nil, errors.New("invalid southbound encapsulation")
+		}
+		peers = append(peers, [2]string{name, ip})
 	}
 	bindings := make(map[string]string)
 	if svc := c.Edge.Service; svc != nil {
 		for i, chassis := range c.Edge.Chassis {
-			binding, err := references(d, "logical_port", "chassis")
+			binding, err := references(data[3+i], "logical_port", "chassis")
 			if err != nil {
 				return nil, err
 			}
 			bindings[chassis] = binding[svc.Port(i)]
 		}
 	}
-	if _, err = d.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing southbound data")
-	}
-	links, err := ovs(ctx, "--format=json", "--columns=options,bfd_status", "find", "Interface", "type=geneve")
-	if err != nil {
-		return nil, err
-	}
-	up, err := c.connected(local, ids, peers.Data, links)
+	alive, err := c.connected(local, ids, peers, links)
 	if err != nil {
 		return nil, err
 	}
 	clear(listeners)
 	for ch, id := range bindings {
-		if id != "" && up[id] == ch {
+		if id != "" && alive[id] == ch {
 			listeners[ch] = true
 		}
 	}
-	return c.redirects(ports, up)
+	return c.redirects(ports, alive)
 }
 
-// Decode a named UUID or an empty optional reference from OVSDB JSON.
-func references(d *json.Decoder, key, column string) (map[string]string, error) {
-	var table struct {
-		Headings []string
-		Data     [][]json.RawMessage
+// uuid decodes one reference, or an empty optional one.
+func uuid(cell any) (string, error) {
+	if ref, ok := cell.([]any); ok && len(ref) == 2 {
+		if id, ok := ref[1].(string); ok && ref[0] == "uuid" && id != "" {
+			return id, nil
+		}
+		if set, ok := ref[1].([]any); ok && ref[0] == "set" && len(set) == 0 {
+			return "", nil
+		}
 	}
-	if err := d.Decode(&table); err != nil {
-		return nil, err
-	}
-	if !slices.Equal(table.Headings, []string{key, column}) {
-		return nil, errors.New("unexpected southbound columns")
-	}
-	out := make(map[string]string, len(table.Data))
-	for _, row := range table.Data {
-		var name, kind, id string
-		var ref []json.RawMessage
-		if len(row) != 2 || json.Unmarshal(row[0], &name) != nil || name == "" || json.Unmarshal(row[1], &ref) != nil || len(ref) != 2 || json.Unmarshal(ref[0], &kind) != nil {
+	return "", errors.New("invalid southbound UUID")
+}
+
+// Only the chassis of a port may be missing.
+func references(rows []ovsdb.Row, key, column string) (map[string]string, error) {
+	out := make(map[string]string, len(rows))
+	for _, row := range rows {
+		name, _ := row[key].(string)
+		if name == "" {
 			return nil, errors.New("invalid southbound reference")
 		}
 		if _, ok := out[name]; ok {
 			return nil, fmt.Errorf("duplicate southbound reference for %q", name)
 		}
-		if kind == "set" && string(ref[1]) == "[]" && column == "chassis" {
-			out[name] = ""
-			continue
-		}
-		if kind != "uuid" || json.Unmarshal(ref[1], &id) != nil || id == "" {
+		id, err := uuid(row[column])
+		if err != nil || id == "" && column != "chassis" {
 			return nil, fmt.Errorf("invalid southbound UUID for %q", name)
 		}
 		out[name] = id

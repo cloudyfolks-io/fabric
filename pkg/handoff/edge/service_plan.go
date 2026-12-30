@@ -23,8 +23,10 @@ func (c Config) attachService(p *plan) (string, []string) {
 			fields["options:reside-on-redirect-chassis"] = []string{"true"}
 		}
 		id := p.add(lrp, c.Name, fields)
-		lspID := p.add(lsp, c.Name, row{"name": {port + "-patch"}, "type": {"router"},
-			"addresses": {"router"}, "options:router-port": {port}})
+		lspID := p.add(lsp, c.Name, row{
+			"name": {port + "-patch"}, "type": {"router"},
+			"addresses": {"router"}, "options:router-port": {port},
+		})
 		return id, lspID
 	}
 	outside, edgePatch := leg(link+"-edge", s.GatewayMAC(-1), s.Gateway(-1))
@@ -114,6 +116,8 @@ func (c Config) routeService(p *plan, ports, pools, tenants []string, addRoute f
 			addPolicy("2200", path(edgeLeg, transit)+"ip4.dst"+members+reply, "allow", "")
 		}
 	}
-	p.add(router, c.Name, row{"name": {handoff.ServiceRouter(c.Name)}, "options:chassis": {anchor},
-		"ports": ports, "static_routes": routes, "policies": policies})
+	p.add(router, c.Name, row{
+		"name": {handoff.ServiceRouter(c.Name)}, "options:chassis": {anchor},
+		"ports": ports, "static_routes": routes, "policies": policies,
+	})
 }

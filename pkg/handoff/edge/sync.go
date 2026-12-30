@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/claims"
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 // Advertisement is a single unambiguous BGP path. Chassis identifies the
@@ -33,6 +34,14 @@ type Snapshot struct {
 	sw           row
 	plan         plan
 	serviceOwner string
+	// The only revision a later Check may accept.
+	expected string
+	// The projection of the last successful Sync, from evidence that its
+	// caller had just read. Nil before.
+	synced *projection
+	// The sequence number that follows the write of that Sync, if it wrote.
+	advanced int64
+	version  ovsdb.Version
 }
 
 // project intersects BGP, live chassisredirect bindings, the CGNAT transit
@@ -112,28 +121,44 @@ func writerID(writer string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(writer)))
 }
 
-// ErrProjectionChanged signals a concurrent withdrawal or new route. A
-// retry needs new observations and a new Lease update.
+// ErrProjectionChanged signals a concurrent withdrawal or new route.
 var ErrProjectionChanged = errors.New("tenant ownership or advertised routes changed after synchronization")
 
-// Check takes a fresh NB snapshot after Sync, including on a no-op. Compare
-// it with newly observed BGP and SB ownership before granting any permit.
-func (v *Snapshot) Check(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+// Check needs a fresh NB snapshot started after Sync, including on a no-op.
+// Compare it with newly observed BGP and SB ownership before granting any
+// permit. This is also the only verification of the revision Sync wrote.
+//
+// ErrProjectionChanged with a sequence number means that the graph is exactly
+// what Sync established, and only the tenants or routes have changed since the
+// evidence for it. Then a permit that ends within its full length from BEFORE
+// that evidence still outlasts no withdrawal by more than that length, like one
+// from just before a change. There is no service owner if its part changed.
+func (v *Snapshot) Check(current *Snapshot, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
 	v.serviceOwner = ""
 	if writer == "" {
 		return 0, errors.New("missing lease writer identity")
 	}
-	current, err := v.cfg.Snapshot(ctx, db)
-	if err != nil {
-		return 0, err
+	if v.expected == "" || current.plan.revision != v.expected {
+		return 0, errors.New("handoff revision changed before verification")
 	}
 	if current.plan.writer != writerID(writer) || current.plan.preferred != v.plan.preferred {
 		return 0, errors.New("edge writer or gateway preference changed after synchronization")
 	}
-	if !slices.Equal(current.plan.bindings, current.project(routes, owners)) || current.plan.service != current.projectService(routes, owners) {
+	sameService := current.plan.service == current.projectService(routes, owners)
+	if sameService && slices.Equal(current.plan.bindings, current.project(routes, owners)) {
+		return v.confirm(current)
+	}
+	if v.synced == nil || current.plan.service != v.synced.service || !slices.Equal(current.plan.bindings, v.synced.bindings) {
 		return 0, ErrProjectionChanged
 	}
-	return v.confirm(current)
+	seq, err := v.confirm(current)
+	if err != nil {
+		return 0, err
+	}
+	if !sameService {
+		v.serviceOwner = ""
+	}
+	return seq, ErrProjectionChanged
 }
 
 // Promote changes OVN's preferred DC chassis under a new lease tenure.
@@ -149,28 +174,41 @@ func (v *Snapshot) Promote(ctx context.Context, db, writer, local string) error 
 	// and a separate Sync must first agree on the new DC chassis.
 	next.service = serviceBinding{}
 	next.preferred, next.writer, next.revision = local, writerID(writer), rand.Text()
-	_, err := v.apply(ctx, db, next)
-	return err
+	return v.write(ctx, db, "--wait=sb", next)
 }
 
 // Sync may be called only after acquiring or renewing the lease. A new
 // tenure must use a fresh writer nonce even if the same chassis takes over.
 // A promotion always changes the revision, including when routes agree.
-func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+// Success alone grants nothing, only a Check of a later snapshot does. The
+// databases still compute the flows of a write when it returns. The sequence
+// number from Check covers it, and a permit must wait for a chassis to reach it.
+func (v *Snapshot) Sync(ctx context.Context, db, writer string, routes map[string]Advertisement, owners map[string]string) error {
 	v.serviceOwner = ""
 	if writer == "" {
-		return 0, errors.New("missing lease writer identity")
+		return errors.New("missing lease writer identity")
 	}
 	next := projection{
 		writer: writerID(writer), preferred: v.plan.preferred,
 		bindings: v.project(routes, owners),
 		service:  v.projectService(routes, owners),
 	}
+	v.synced = nil
 	if v.plan.writer == next.writer && v.plan.service == next.service && slices.Equal(v.plan.bindings, next.bindings) {
-		return v.confirm(v)
+		v.synced = &next
+		return nil
 	}
 	next.revision = rand.Text()
-	return v.apply(ctx, db, next)
+	err := v.write(ctx, db, "--wait=none", next)
+	if err == nil {
+		v.advanced, err = ovsdb.Advance(ctx, db)
+	}
+	if err != nil {
+		v.expected = ""
+		return err
+	}
+	v.synced = &next
+	return nil
 }
 
 // A wait-until alone checks only nbctl's local IDL. Removing a map key
@@ -184,7 +222,7 @@ func revisionGuard(port row) []string {
 func (v *Snapshot) updateArgs(next projection) []string {
 	c, s := v.cfg, v.state
 	attachment, _ := s.named(lsp, c.TransitSwitch+"-"+c.Name)
-	args := append([]string{"--wait=sb"}, revisionGuard(attachment)...)
+	args := revisionGuard(attachment)
 	encoded := c.build(v.plan.wire, next)
 	args = append(args, "--", "set", lsp, attachment.one("_uuid"))
 	fields := row{
@@ -239,16 +277,15 @@ func (v *Snapshot) updateArgs(next projection) []string {
 		"--", "add", ls, v.sw.one("_uuid"), "acls", strings.Join(encoded.transitACLs, ","))
 }
 
-func (v *Snapshot) apply(ctx context.Context, db string, next projection) (int64, error) {
-	if _, err := nb(ctx, db, v.updateArgs(next)...); err != nil {
-		return 0, err
+// Advanced is the least sequence number that covers the write of the last Sync,
+// or zero without one. The number from any later Check can be older.
+func (v *Snapshot) Advanced() int64 { return v.advanced }
+
+func (v *Snapshot) write(ctx context.Context, db, wait string, next projection) error {
+	v.expected = ""
+	if _, err := nb(ctx, db, append([]string{wait}, v.updateArgs(next)...)...); err != nil {
+		return err
 	}
-	updated, err := v.cfg.Snapshot(ctx, db)
-	if err != nil {
-		return 0, err
-	}
-	if updated.plan.revision != next.revision || updated.plan.writer != next.writer || updated.plan.preferred != next.preferred || !slices.Equal(updated.plan.bindings, next.bindings) || updated.plan.service != next.service {
-		return 0, errors.New("handoff revision changed before verification")
-	}
-	return v.confirm(updated)
+	v.expected = next.revision
+	return nil
 }

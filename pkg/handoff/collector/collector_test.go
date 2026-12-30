@@ -60,10 +60,12 @@ const (
 
 func TestFailClosed(t *testing.T) {
 	const network = "192.0.2.38/32"
-	for _, test := range []string{"wrong receiver", "wrong local AS", "foreign peer", "foreign AS", "changed table", "missing table", "other VRF",
+	for _, test := range []string{
+		"wrong receiver", "wrong local AS", "foreign peer", "foreign AS", "changed table", "missing table", "other VRF",
 		"BGP down", "BFD missing", "BFD down", "BFD wrong receiver", "multihop", "ambiguous BFD", "two paths",
 		"foreign origin", "recursive AS", "invalid", "not best", "stale", "removed", "damped", "suppressed", "history",
-		"non-host prefix", "wrong prefix", "ambiguous next hop", "inactive next hop", "IPv6 next hop"} {
+		"non-host prefix", "wrong prefix", "ambiguous next hop", "inactive next hop", "IPv6 next hop",
+	} {
 		t.Run(test, func(t *testing.T) {
 			var r rib
 			var s summary

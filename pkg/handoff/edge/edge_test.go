@@ -3,12 +3,16 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 func sample() Config {
@@ -95,13 +99,12 @@ func TestRoundtrip(t *testing.T) {
 	routes, owners := advertisements()
 	sync := func(view *Snapshot, writer string, expected int) *Snapshot {
 		t.Helper()
-		cfg, err := view.Sync(t.Context(), db, writer, routes, owners)
-		if err != nil || cfg < 1 {
-			t.Fatalf("sync failed: barrier=%d, error=%v", cfg, err)
+		if err := view.Sync(t.Context(), db, writer, routes, owners); err != nil {
+			t.Fatalf("sync failed: %v", err)
 		}
-		checked, err := view.Check(t.Context(), db, writer, routes, owners)
-		if err != nil || checked < cfg {
-			t.Fatalf("fresh check barrier=%d after %d: %v", checked, cfg, err)
+		checked, err := fresh(t, view, db, writer, routes, owners)
+		if err != nil || checked < 1 {
+			t.Fatalf("fresh check barrier=%d: %v", checked, err)
 		}
 		now := read(expected)
 		for _, name := range []string{"edge-transit", "edge-dc"} {
@@ -118,13 +121,13 @@ func TestRoundtrip(t *testing.T) {
 	if active.plan.revision != unchanged.plan.revision {
 		t.Fatal("no-op rotated revision")
 	}
-	if _, err := active.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, active, db, "writer2", routes, owners); err == nil {
 		t.Fatal("different lease writer passed check")
 	}
-	if _, err := active.Check(t.Context(), db, "writer1", nil, owners); err == nil {
+	if _, err := fresh(t, active, db, "writer1", nil, owners); err == nil {
 		t.Fatal("withdrawn BGP paths passed check")
 	}
-	if _, err := active.Check(t.Context(), db, "writer1", routes, nil); err == nil {
+	if _, err := fresh(t, active, db, "writer1", routes, nil); err == nil {
 		t.Fatal("lost SB owners passed check")
 	}
 	if err := active.Promote(t.Context(), db, "writer2", "gw3"); err != nil {
@@ -141,7 +144,7 @@ func TestRoundtrip(t *testing.T) {
 			t.Fatalf("changed gateway identity or wrong priority on %s: %v", ch, after)
 		}
 	}
-	if _, err := active.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, active, db, "writer2", routes, owners); err == nil {
 		t.Fatal("old snapshot accepted after a gateway promotion")
 	}
 	if active.plan.revision == promoted.plan.revision {
@@ -149,7 +152,7 @@ func TestRoundtrip(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := active.Sync(ctx, db, "writer1", nil, nil); err == nil {
+	if err := active.Sync(ctx, db, "writer1", nil, nil); err == nil {
 		t.Fatal("stale writer succeeded")
 	}
 	if read(2).plan.revision != promoted.plan.revision {
@@ -162,11 +165,11 @@ func TestRoundtrip(t *testing.T) {
 	beforeLoss := sync(withdrawn, "writer2", 2)
 	b := tenants()[0]
 	// Change NB after a no-op Sync while FRR and SB still show the old path.
-	if _, err := beforeLoss.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
+	if err := beforeLoss.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
 		t.Fatal(err)
 	}
 	run("lr-nat-del", b.Router, "dnat_and_snat", b.IP)
-	if _, err := beforeLoss.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, beforeLoss, db, "writer2", routes, owners); err == nil {
 		t.Fatal("withdrawn tenant NAT passed fresh check")
 	}
 	sync(read(2), "writer2", 1)
@@ -175,10 +178,10 @@ func TestRoundtrip(t *testing.T) {
 	run("--gateway-port="+b.Port, "lr-nat-add", b.Router, "dnat_and_snat", b.IP, "10.0.0.10")
 	stale := read(1)
 	run("lr-nat-del", b.Router, "dnat_and_snat", b.IP)
-	if _, err := stale.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
+	if err := stale.Sync(t.Context(), db, "writer2", routes, owners); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stale.Check(t.Context(), db, "writer2", routes, owners); err == nil {
+	if _, err := fresh(t, stale, db, "writer2", routes, owners); err == nil {
 		t.Fatal("tenant deleted before a writing Sync still passed Check")
 	}
 	sync(read(2), "writer2", 1)
@@ -212,9 +215,20 @@ func TestRoundtrip(t *testing.T) {
 	t.Run("isolated service", func(t *testing.T) { serviceRoundtrip(t, db) })
 }
 
+// Check against a snapshot read after the call, as the agent does.
+func fresh(t *testing.T, v *Snapshot, db, writer string, routes map[string]Advertisement, owners map[string]string) (int64, error) {
+	t.Helper()
+	current, err := v.cfg.Snapshot(t.Context(), db)
+	if err != nil {
+		v.serviceOwner = ""
+		return 0, err
+	}
+	return v.Check(current, writer, routes, owners)
+}
+
 func syncAfterLoss(t *testing.T, db string, v *Snapshot) *Snapshot {
 	t.Helper()
-	if _, err := v.Sync(t.Context(), db, "writer2", nil, nil); err != nil {
+	if err := v.Sync(t.Context(), db, "writer2", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	idle, err := v.cfg.Snapshot(t.Context(), db)
@@ -282,11 +296,18 @@ func TestBindings(t *testing.T) {
 }
 
 func TestOVNRead(t *testing.T) {
-	const raw = `{"headings":["_uuid","ports","tag","options"],"data":[[["uuid","x"],["set",[["uuid","p1"],["uuid","p2"]]],31,["map",[["network_name","public"]]]]]}
-{"headings":["_uuid","ports","tag","options"],"data":[[["uuid","y"],["uuid","only"],["set",[]],["map",[]]]]}`
-	q := query{lsp, "_uuid,ports,tag,options", ""}
+	const raw = `[{"rows":[{"_uuid":["uuid","x"],"ports":["set",[["uuid","p1"],["uuid","p2"]]],"tag":31,"options":["map",[["network_name","public"]]]}]},
+{"rows":[{"_uuid":["uuid","y"],"ports":["uuid","only"],"tag":["set",[]],"options":["map",[]]}]}]`
+	q := query{lsp, "_uuid,ports,tag,options", nil}
 	queries := []query{q, q}
-	db, err := decode(queries, []byte(raw))
+	parse := func(raw string) (snapshot, error) {
+		rows, err := ovsdb.Parse([]byte(raw), len(queries))
+		if err != nil {
+			return nil, err
+		}
+		return decode(queries, rows)
+	}
+	db, err := parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,9 +318,12 @@ func TestOVNRead(t *testing.T) {
 	}
 	for _, input := range []string{
 		raw[:len(raw)-1], raw + "{}", strings.Replace(raw, `"x"`, `"y"`, 1),
-		strings.Replace(raw, "options", "extra", 1), strings.Replace(raw, "uuid", "bad", 1),
+		strings.Replace(raw, "options", "extra", 1), strings.Replace(raw, `["uuid"`, `["bad"`, 1),
+		"[]", `[{"rows":[]}]`, `[{"rows":[]},null]`, `[{"rows":[]},{}]`, `[{"rows":[]},{"rows":[]},{"rows":[]}]`,
+		`[{"rows":[]},{"error":"unknown table","details":"x"}]`, `[{"rows":[]},{"rows":[]},{"error":"timed out"}]`,
+		strings.Replace(raw, `,"tag":31`, "", 1), strings.Replace(raw, `"tag":31`, `"tag":31,"more":1`, 1),
 	} {
-		if _, err := decode(queries, []byte(input)); err == nil {
+		if _, err := parse(input); err == nil {
 			t.Fatalf("invalid result accepted: %s", input)
 		}
 	}
@@ -319,22 +343,28 @@ func fixtureWithService(t *testing.T, c Config, bindings []binding, service serv
 	}
 	sw := row{"_uuid": {"ts"}, "name": {c.TransitSwitch}, "ports": {"wire"}}
 	s[ls]["ts"] = sw
-	s[lsp]["wire"] = row{"_uuid": {"wire"}, "name": {"localnet.transit"}, "type": {"localnet"}, "addresses": {"unknown"},
-		"tag": {"31"}, "tag_request": {"31"}, "options:network_name": {c.Provider}, "external_ids:vendor": {"fabric"}}
+	s[lsp]["wire"] = row{
+		"_uuid": {"wire"}, "name": {"localnet.transit"}, "type": {"localnet"}, "addresses": {"unknown"},
+		"tag": {"31"}, "tag_request": {"31"}, "options:network_name": {c.Provider}, "external_ids:vendor": {"fabric"},
+	}
 	for i, b := range bindings {
 		idx := strconv.Itoa(i)
 		v, p, peer := "v"+idx, "p"+idx, "peer"+idx
 		sw["ports"] = append(sw["ports"], peer)
-		s[lsp][peer] = row{"_uuid": {peer}, "name": {c.TransitSwitch + "-" + b.Router}, "type": {"router"},
-			"addresses": {"router"}, "options:router-port": {b.Port}, "options:nat-addresses": {"router"}}
+		s[lsp][peer] = row{
+			"_uuid": {peer}, "name": {c.TransitSwitch + "-" + b.Router}, "type": {"router"},
+			"addresses": {"router"}, "options:router-port": {b.Port}, "options:nat-addresses": {"router"},
+		}
 		s[lrp][p] = row{"_uuid": {p}, "name": {b.Port}, "networks": {b.NextHop + "/16"}, "mac": {b.MAC}}
 		for _, ch := range c.Chassis {
 			s[gateway][p+ch] = row{"_uuid": {p + ch}, "chassis_name": {ch}}
 			s[lrp][p]["gateway_chassis"] = append(s[lrp][p]["gateway_chassis"], p+ch)
 		}
 		s[lrp]["lan"+idx] = row{"_uuid": {"lan" + idx}, "name": {b.Router + "-lan"}, "options:dynamic-routing-redistribute": {"nat,lb"}}
-		s[router][v] = row{"_uuid": {v}, "name": {b.Router}, "ports": {p, "lan" + idx}, "static_routes": {"r" + idx},
-			"options:dynamic-routing": {"true"}, "options:dynamic-routing-vrf-id": {strconv.Itoa(i + 177)}, "options:dynamic-routing-redistribute-local-only": {"true"}}
+		s[router][v] = row{
+			"_uuid": {v}, "name": {b.Router}, "ports": {p, "lan" + idx}, "static_routes": {"r" + idx},
+			"options:dynamic-routing": {"true"}, "options:dynamic-routing-vrf-id": {strconv.Itoa(i + 177)}, "options:dynamic-routing-redistribute-local-only": {"true"},
+		}
 		if b.LoadBalancer {
 			s[lb]["a"+idx] = row{"_uuid": {"a" + idx}, "protocol": {"tcp"}, "vips:" + b.IP + ":443": {"10.0.0.10:443"}}
 			s[router][v]["load_balancer"] = []string{"a" + idx}
@@ -368,6 +398,21 @@ func fixtureWithService(t *testing.T, c Config, bindings []binding, service serv
 	return s
 }
 
+// With a chassis MAC mapping the receiving gateway sees the MAC of an
+// arbitrary router as the source of the edge's frames. The rule for the wire
+// must not depend on it. The rule for the edge's own port must.
+func TestWireAcceptsRewrittenEdgeMAC(t *testing.T) {
+	c := sample()
+	b := tenants()[0]
+	want := fmt.Sprintf(`((inport == "transit-edge" && eth.src == %s) || inport == "localnet.transit") && eth.dst == %s && ip4.dst == %s`, c.TransitMAC, b.MAC, b.IP)
+	for _, obj := range c.build("localnet.transit", projection{bindings: tenants()}).parts {
+		if obj.table == acl && obj.fields.one("match") == want {
+			return
+		}
+	}
+	t.Fatalf("missing rule %s", want)
+}
+
 func TestVerifyIsolation(t *testing.T) {
 	c := sample()
 	s := fixture(t, c, tenants())
@@ -393,7 +438,7 @@ func TestVerifyIsolation(t *testing.T) {
 			drop = drop || r.one("match") == "1" && r.one("action") == "drop"
 		}
 	}
-	if !(arp && redirected && hairpin && source && drop && protectSource && protectDestination) {
+	if !arp || !redirected || !hairpin || !source || !drop || !protectSource || !protectDestination {
 		t.Fatalf("missing dataplane rule: %+v", p)
 	}
 	edge, _ := s.named(router, c.Name)
@@ -691,7 +736,7 @@ func TestRevisionCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &Snapshot{cfg: c, state: s, sw: sw, plan: p}
-	if _, err := v.Sync(t.Context(), "", "", nil, nil); err == nil {
+	if err := v.Sync(t.Context(), "", "", nil, nil); err == nil {
 		t.Fatal("accepted empty writer")
 	}
 	if _, err := v.barrier(); err == nil {
@@ -704,12 +749,63 @@ func TestRevisionCAS(t *testing.T) {
 	for _, bindings := range [][]binding{nil, tenants()} {
 		args := v.updateArgs(projection{writer: "new", revision: "next", bindings: bindings})
 		id := strings.TrimPrefix(p.transitPort, "@")
-		want := []string{"--wait=sb", "--", "wait-until", lsp, id, revisionKey + "=revision", "--", "remove", lsp, id, "external_ids", "fabric_handoff_revision", "--", "set", lsp, id}
+		want := []string{"--", "wait-until", lsp, id, revisionKey + "=revision", "--", "remove", lsp, id, "external_ids", "fabric_handoff_revision", "--", "set", lsp, id}
 		if len(args) < len(want) || !slices.Equal(want, args[:len(want)]) || !slices.Contains(args, revisionKey+`="next"`) {
 			t.Fatalf("no atomic CAS: %v", args)
 		}
 		if slices.Contains(args, "create") != (bindings == nil) {
 			t.Fatalf("promotion rewrote routes or withdrawal skipped graph: %v", args)
+		}
+	}
+}
+
+// Another revision fails even if everything else agrees. A write that did
+// not certainly succeed leaves nothing for Check to accept.
+func TestCheckRequiresTheExpectedRevision(t *testing.T) {
+	c := sample()
+	routes, owners := advertisements()
+	view := func(revision string) *Snapshot {
+		sorted := tenants()
+		slices.Reverse(sorted) // by address, as project returns them
+		s := fixture(t, c, sorted)
+		s[global]["g"] = row{"_uuid": {"g"}, "nb_cfg": {"7"}}
+		p, sw, _, err := c.inspect(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.revision, p.writer = revision, writerID("writer")
+		return &Snapshot{cfg: c, state: s, sw: sw, plan: p, expected: revision}
+	}
+	v := view("one")
+	changed := func(want int64, current *Snapshot, routes map[string]Advertisement) {
+		t.Helper()
+		if seq, err := v.Check(current, "writer", routes, owners); !errors.Is(err, ErrProjectionChanged) || seq != want {
+			t.Fatalf("changed projection: %d %v, want %d", seq, err, want)
+		}
+	}
+	changed(0, view("one"), nil) // nothing established yet
+	if err := v.Sync(t.Context(), "", "writer", routes, owners); err != nil {
+		t.Fatalf("no-op Sync wrote: %v", err)
+	}
+	// Withdrawn since the evidence for Sync, but still the graph it left.
+	changed(7, view("one"), nil)
+	// The same revision with any other graph was not left by Sync.
+	other := view("one")
+	other.plan.bindings = other.plan.bindings[1:]
+	changed(0, other, routes)
+	changed(0, other, nil)
+	if seq, err := v.Check(view("one"), "writer", routes, owners); err != nil || seq != 7 {
+		t.Fatalf("matching revision refused: %d %v", seq, err)
+	}
+	if _, err := v.Check(view("two"), "writer", routes, owners); err == nil {
+		t.Fatal("foreign revision accepted")
+	}
+	if err := v.Sync(t.Context(), "", "writer", nil, owners); err == nil {
+		t.Fatal("write without a database succeeded")
+	}
+	for _, revision := range []string{"one", ""} {
+		if _, err := v.Check(view(revision), "writer", nil, owners); err == nil {
+			t.Fatal("accepted a graph after a failed write")
 		}
 	}
 }
@@ -810,5 +906,13 @@ func TestGatewayPreference(t *testing.T) {
 	attachment[preferredKey] = []string{"other"}
 	if _, _, _, err := c.inspect(s); err == nil {
 		t.Fatal("foreign preference accepted")
+	}
+}
+
+func TestMaintenanceOutlastsARecompute(t *testing.T) {
+	round, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if a, b := patience(round), patience(context.WithoutCancel(round)); a != "8" || b != "60" {
+		t.Fatalf("a round gives up after %s s and maintenance after %s s", a, b)
 	}
 }

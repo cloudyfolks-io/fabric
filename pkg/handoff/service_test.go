@@ -3,12 +3,17 @@ package handoff
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	coordination "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/edge"
 	"github.com/cloudyfolks-io/fabric/pkg/handoff/signal"
@@ -60,9 +65,11 @@ func TestServiceRequiresMatchingFreshEvidence(t *testing.T) {
 	grant := c.selectService(t.Context(), e, r, up)
 	require.NotNil(t, grant)
 	require.Equal(t, "gw2", grant.Nonce)
-	require.True(t, c.recheckService(t.Context(), e, grant, r, up))
+	require.True(t, c.recheckService(grant, e.service.election(t.Context()), r, up))
+	require.False(t, c.recheckService(grant, nil, fresh(), up), "accepted an unread election")
+	require.False(t, c.recheckService(nil, e.service.election(t.Context()), fresh(), up))
 	reader.term.Transitions++
-	require.False(t, c.recheckService(t.Context(), e, grant, r, up))
+	require.False(t, c.recheckService(grant, e.service.election(t.Context()), r, up))
 	require.NotContains(t, r, ip)
 	require.Contains(t, r, "192.0.2.3")
 
@@ -139,6 +146,13 @@ func TestServiceLeaseCASAndLostReply(t *testing.T) {
 			require.Equal(t, *round, grant.serviceRound)
 			require.Equal(t, seq, grant.Sequence)
 			m.fail = false
+			if fault == "unknown outcome" {
+				// The next round continues, but the drain still counts.
+				m.now += time.Second
+				expect(t, e, m.now+permit)
+				require.NotContains(t, m.row.Annotations, grantKey)
+				m.now -= time.Second
+			}
 			round.Transitions++
 			m.now += servicePermit
 			require.ErrorContains(t, e.issue(t.Context(), round, seq, cutoff), "draining")
@@ -150,4 +164,23 @@ func TestServiceLeaseCASAndLostReply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only a request that got no answer may leave the last grant to its deadline.
+func TestSilenceIsNoAnswer(t *testing.T) {
+	var quiet silence
+	require.NoError(t, unanswered(nil))
+	for _, err := range []error{context.DeadlineExceeded, &net.OpError{Op: "dial", Err: errors.New("refused")}} {
+		require.ErrorAs(t, unanswered(err), &quiet)
+		require.ErrorIs(t, unanswered(err), err)
+	}
+	lease := schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"}
+	for _, err := range []error{
+		apierrors.NewNotFound(lease, leaseName), apierrors.NewConflict(lease, leaseName, errors.New("changed")),
+		apierrors.NewForbidden(lease, leaseName, errors.New("denied")),
+	} {
+		require.False(t, errors.As(unanswered(fmt.Errorf("get: %w", err)), &quiet), "%v", err)
+	}
+	l := &listener{client: observedLeases{newLease(), nil}, generation: "other"}
+	require.False(t, errors.As(l.step(t.Context()), &quiet), "a contradicting Lease must close")
 }

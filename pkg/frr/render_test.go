@@ -507,8 +507,10 @@ func TestPasswordReachesEveryPeerAndStaysOutOfStatus(t *testing.T) {
 }
 
 func TestRegisteredServiceHostRoute(t *testing.T) {
-	input := RenderInput{LocalASN: 65001, ServiceVIP: "192.0.2.2", HostTables: []uint32{198, 201},
-		Vpcs: []VpcAdvertisement{{VpcName: "tenant", TableID: 177, LrpIP: "100.65.1.131"}}}
+	input := RenderInput{
+		LocalASN: 65001, ServiceVIP: "192.0.2.2", HostTables: []uint32{198, 201},
+		Vpcs: []VpcAdvertisement{{VpcName: "tenant", TableID: 177, LrpIP: "100.65.1.131"}},
+	}
 	if err := ValidateRenderInput(input); err != nil {
 		t.Fatal(err)
 	}

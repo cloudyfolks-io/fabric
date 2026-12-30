@@ -180,7 +180,7 @@ func (s snapshot) listeners(vpc row, b binding, claim *claims.Owner, edgeName st
 					return fmt.Errorf("invalid port on %s", listener)
 				}
 			}
-			if !(b.LoadBalancer || b.PortForward) || seen[listener] || !s.attachedOnly(vpc, "load_balancer", id) {
+			if (!b.LoadBalancer && !b.PortForward) || seen[listener] || !s.attachedOnly(vpc, "load_balancer", id) {
 				return fmt.Errorf("unexpected or shared public VIP %s", listener)
 			}
 			for _, group := range s[lbGroup] {

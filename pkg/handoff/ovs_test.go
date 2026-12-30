@@ -1,11 +1,12 @@
 package handoff
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/cloudyfolks-io/fabric/pkg/handoff/ovsdb"
 )
 
 func TestUplinkGuard(t *testing.T) {
@@ -33,10 +34,25 @@ func TestUplinkGuard(t *testing.T) {
 		index int
 		value string
 	}{
-		{0, "br-other"}, {2, "other:br-public"}, {3, `{hw-offload="true"}`}, {4, "[nic, patch]"},
-		{5, "netdev"}, {6, "[20, 31]"}, {7, "[]"}, {7, "[0, 20]"}, {7, "[0, 20, 31, 32]"},
-		{8, "native-tagged"}, {9, "101"}, {10, "102"}, {12, "[]"}, {12, "[0, 20, 31]"},
-		{7, "[0, 31]"}, {12, "[0]"}, {12, "[0, 20, 101]"}, {13, "access"}, {14, "31"},
+		{0, "br-other"},
+		{2, "other:br-public"},
+		{3, `{hw-offload="true"}`},
+		{4, "[nic, patch]"},
+		{5, "netdev"},
+		{6, "[20, 31]"},
+		{7, "[]"},
+		{7, "[0, 20]"},
+		{7, "[0, 20, 31, 32]"},
+		{8, "native-tagged"},
+		{9, "101"},
+		{10, "102"},
+		{12, "[]"},
+		{12, "[0, 20, 31]"},
+		{7, "[0, 31]"},
+		{12, "[0]"},
+		{12, "[0, 20, 101]"},
+		{13, "access"},
+		{14, "31"},
 	} {
 		_, err := parse(unsafe.index, unsafe.value)
 		require.Errorf(t, err, "field %d=%q", unsafe.index, unsafe.value)
@@ -95,9 +111,11 @@ func TestGatewayConnectivity(t *testing.T) {
 }
 
 func TestRedirectReferences(t *testing.T) {
-	const input = `{"headings":["logical_port","chassis"],"data":[["cr-live",["uuid","B"]],["cr-absent",["set",[]]]]}`
+	const input = `[{"rows":[{"logical_port":"cr-live","chassis":["uuid","B"]},{"logical_port":"cr-absent","chassis":["set",[]]}]}]`
 	read := func(s string) (map[string]string, error) {
-		return references(json.NewDecoder(strings.NewReader(s)), "logical_port", "chassis")
+		rows, err := ovsdb.Parse([]byte(s), 1)
+		require.NoError(t, err)
+		return references(rows[0], "logical_port", "chassis")
 	}
 	r, err := read(input)
 	require.NoError(t, err)

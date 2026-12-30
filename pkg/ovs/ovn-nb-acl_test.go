@@ -3162,3 +3162,35 @@ func (suite *OvnClientTestSuite) testSgBaseACLPriority() {
 	require.NoError(t, err)
 	require.Len(t, acls, 5*2+1, "the base ACLs exist once")
 }
+
+func (suite *OvnClientTestSuite) testMigrateACLTier() {
+	t := suite.T()
+	nbClient := suite.ovnNBClient
+
+	lsName := "test_migrate_acl_tier_ls"
+	require.NoError(t, nbClient.CreateBareLogicalSwitch(lsName))
+	old, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, "1001", "ip4", ovnnb.ACLActionAllow, 0)
+	require.NoError(t, err)
+	require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, old))
+	for priority, row := range map[string]struct {
+		owner string
+		tier  int
+	}{"1002": {"fabric_handoff", 0}, "1003": {"fabric_handoff", util.NetpolACLTier}, "1004": {util.NetworkOwnerKey, 0}} {
+		foreign, err := nbClient.newACL(lsName, ovnnb.ACLDirectionFromLport, priority, "ip4", ovnnb.ACLActionAllow, row.tier, func(acl *ovnnb.ACL) {
+			acl.ExternalIDs[row.owner] = "other"
+		})
+		require.NoError(t, err)
+		require.NoError(t, nbClient.CreateAcls(lsName, LogicalSwitchKey, foreign))
+	}
+
+	for range 2 {
+		require.NoError(t, nbClient.MigrateACLTier())
+	}
+	acls, err := nbClient.ListAcls(ovnnb.ACLDirectionFromLport, map[string]string{aclParentKey: lsName})
+	require.NoError(t, err)
+	tiers := map[int]int{}
+	for _, acl := range acls {
+		tiers[acl.Priority] = acl.Tier
+	}
+	require.Equal(t, map[int]int{1001: util.NetpolACLTier, 1002: 0, 1003: 0, 1004: 0}, tiers, "other owners keep their ACLs")
+}

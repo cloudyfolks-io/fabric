@@ -19,8 +19,9 @@ func main() {
 	sb := flag.String("sb", os.Getenv("OVN_SB_ADDR"), "southbound endpoint")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := handoff.Run(ctx, *action, *config, *namespace, *nb, *sb); err != nil {
+	err := handoff.Run(ctx, *action, *config, *namespace, *nb, *sb)
+	stop()
+	if err != nil {
 		log.Fatal(err)
 	}
 }

@@ -104,8 +104,10 @@ func TestHandoffNetwork(t *testing.T) {
 	pool := h.externalNetwork(t, "public", "203.0.113.0/24", "203.0.113.1")
 	n.Spec.ExternalNetworkRefs = []netv1.LocalRef{{Name: pool.Name}}
 	leg := h.api.Handoff(t, pool.Name)
-	h.api.Create(t, &fabricv1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: leg},
-		Spec: fabricv1.SubnetSpec{CIDRBlock: "100.65.0.0/16", Gateway: "100.65.0.1", Vlan: "vlan30"}}, n)
+	h.api.Create(t, &fabricv1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: leg},
+		Spec:       fabricv1.SubnetSpec{CIDRBlock: "100.65.0.0/16", Gateway: "100.65.0.1", Vlan: "vlan30"},
+	}, n)
 	vpc := h.record(t, n)
 	h.api.Eventually(t, vpc, func() bool { return vpc.Spec.EnableExternal })
 	require.Equal(t, []string{leg}, vpc.Spec.ExtraExternalSubnets)

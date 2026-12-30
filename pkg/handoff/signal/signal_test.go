@@ -60,9 +60,11 @@ func validObjects() (*corev1.ServiceList, *corev1.Endpoints, *discoveryv1.Endpoi
 		}},
 	}
 	sl := discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{Name: "public-1", Namespace: r.Namespace,
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "public-1", Namespace: r.Namespace,
 			Labels:          map[string]string{discoveryv1.LabelServiceName: r.Name},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: r.Name, UID: types.UID(r.UID), Controller: new(true)}}},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: r.Name, UID: types.UID(r.UID), Controller: new(true)}},
+		},
 		AddressType: discoveryv1.AddressTypeIPv4,
 		Ports: []discoveryv1.EndpointPort{
 			{Name: new("http"), Protocol: new(corev1.ProtocolTCP), Port: new(int32(80))},
